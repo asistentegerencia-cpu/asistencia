@@ -547,7 +547,7 @@ function ico(n, extra){
           <input class="input" id="inpId" type="text" inputmode="numeric" placeholder="12345678" autocomplete="off">
         </div>
         <button class="btn" id="btnId">Continuar</button>
-        <div id="idHint" class="hintbox"><span id="idHintIco"></span><span>Tu celular te pedirá permiso para compartir tu ubicación. Toca <b>Permitir</b> — se usa solo para confirmar que estás en la oficina.</span></div>
+        <div id="idHint" class="hintbox"><span id="idHintIco"></span><span>Tu celular te pedirá permiso para compartir tu ubicación. Elige <b>Precisa</b> (no «Aproximada») y toca <b>Permitir</b>: se usa solo para confirmar que estás en la oficina.</span></div>
         <div id="instalar"></div>
       </div>
       <div class="note">
@@ -3660,7 +3660,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-10-30.1';
+const APP_VERSION = '2026-12-03.3';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -5123,48 +5123,142 @@ function coordsDeTexto(t){
   return null;
 }
 
-/* ---------- 5. ESTADO DE UBICACIÓN ---------- */
+/* ---------- 5. ESTADO DE UBICACIÓN ----------
+   La primera posición que da el celular suele ser la del wifi o la antena (±65 a
+   ±150 m) o una guardada de cuando aún venía por la calle. Por eso no se decide
+   con una sola lectura: se escucha al GPS hasta 20 s y vale la primera que caiga
+   dentro del radio. Un «fuera» se da por bueno con una lectura precisa, al acabarse
+   el tiempo o si a esa persona el «fuera» no le impide marcar. La precisión nunca
+   agranda el radio (y el servidor vuelve a medir con lat/lng). */
 let GEO = {estado:'pendiente', lat:null, lng:null, dist:null, precision:null, msg:'Verificando ubicación…'};
+let GEO_N = 0, GEO_WATCH = null, GEO_FIN = null, GEO_ESPERAS = [];
+const GEO_AFINAR_MS = 20000, GEO_PRECISA_M = 30, GEO_VIEJA_MS = 60000;
 
+function geoDesde(lat, lng, acc, ts){
+  // Se mide contra la sede más cercana de las que le tocan a esta persona
+  const emp = DEV ? EMP.find(x=>x.id===DEV.empId) : null;
+  const sd = sedeMasCercana(emp, lat, lng);
+  const d = sd.dist, prec = Math.round(acc||0);
+  const varias = todasLasSedes().length > 1;
+  const lugar = varias ? sd.nombre : 'la oficina';
+  return {
+    lat, lng, dist:d, precision:prec, ts, sede: sd.id, sedeNombre: sd.nombre,
+    estado: d <= sd.radio ? 'dentro' : 'fuera',
+    msg: (prec >= 1000 && d > sd.radio) ? 'Ubicación aproximada (±'+(prec/1000).toFixed(1)+' km)' :
+         d <= sd.radio ? (varias ? 'Estás en '+sd.nombre : 'Estás en la oficina')
+                       : 'Estás a '+(d>=1000?(d/1000).toFixed(1)+' km':d+' m')+' de '+lugar+(prec ? ' (±'+prec+' m)' : '')
+  };
+}
+function pararGeo(){
+  if(GEO_WATCH!==null){ try{ navigator.geolocation.clearWatch(GEO_WATCH); }catch(e){} GEO_WATCH = null; }
+  clearTimeout(GEO_FIN); GEO_FIN = null;
+}
+const ubicacionVieja = ()=> !GEO.ts || Date.now() - GEO.ts > GEO_VIEJA_MS;
+// ¿Un «fuera» le impide marcar ahora mismo? (entrada presencial en modo bloquear)
+const fueraBloquea = ()=> !gpsPermite(($('#btnMark') && $('#btnMark').dataset.tipo) || 'ENTRADA', 'fuera');
+
+/* Devuelve una promesa que se cumple cuando la lectura terminó; cb se llama en cada cambio */
 function pedirUbicacion(cb, forzar){
   if(CFG.gpsModo==='off'){
+    pararGeo();
     GEO = {estado:'off', lat:null,lng:null,dist:null,precision:null, msg:'Validación de ubicación desactivada'};
-    return cb&&cb();
+    cb&&cb(); return Promise.resolve();
   }
   if(!navigator.geolocation || !window.isSecureContext){
     GEO = {estado:'error', lat:null,lng:null,dist:null,precision:null,
            msg: window.isSecureContext ? 'Este equipo no soporta GPS' : 'Se requiere conexión segura (https) para el GPS'};
-    return cb&&cb();
+    cb&&cb(); return Promise.resolve();
   }
-  GEO.estado='pendiente'; GEO.msg='Obteniendo tu ubicación…'; cb&&cb();
-  navigator.geolocation.getCurrentPosition(
+  pararGeo();
+  const n = ++GEO_N, t0 = Date.now();
+  let ultima = null;
+  const espera = new Promise(r=>GEO_ESPERAS.push(r));
+  GEO.estado='pendiente'; GEO.afinando=false; GEO.msg='Obteniendo tu ubicación…'; cb&&cb();
+  const cerrar = msgError=>{
+    if(n!==GEO_N) return;            // una lectura más nueva ya tomó su lugar
+    pararGeo();
+    if(ultima) ultima = geoDesde(ultima.lat, ultima.lng, ultima.precision, ultima.ts);
+    GEO = ultima || {estado:'error', lat:null,lng:null,dist:null,precision:null, ts:Date.now(),
+                     msg: msgError || 'La ubicación tardó demasiado'};
+    cb&&cb();
+    GEO_ESPERAS.splice(0).forEach(r=>r());
+  };
+  const limite = ()=>{
+    if(n!==GEO_N) return;
+    const resta = GEO_AFINAR_MS - (Date.now() - t0);
+    if(ultima && resta > 0){ GEO_FIN = setTimeout(limite, resta); return; }
+    cerrar();
+  };
+  GEO_WATCH = navigator.geolocation.watchPosition(
     p=>{
-      // Se mide contra la sede más cercana de las que le tocan a esta persona
-      const emp = DEV ? EMP.find(x=>x.id===DEV.empId) : null;
-      const sd = sedeMasCercana(emp, p.coords.latitude, p.coords.longitude);
-      const d = sd.dist;
-      const varias = todasLasSedes().length > 1;
-      const lugar = varias ? sd.nombre : 'la oficina';
-      GEO = {
-        lat:p.coords.latitude, lng:p.coords.longitude, dist:d,
-        precision:Math.round(p.coords.accuracy||0),
-        sede: sd.id, sedeNombre: sd.nombre,
-        estado: d <= sd.radio ? 'dentro' : 'fuera',
-        msg: d <= sd.radio ? (varias ? 'Estás en '+sd.nombre : 'Estás en la oficina')
-                           : 'Estás a '+(d>=1000?(d/1000).toFixed(1)+' km':d+' m')+' de '+lugar
-      };
+      if(n!==GEO_N) return;
+      ultima = geoDesde(p.coords.latitude, p.coords.longitude, p.coords.accuracy, Date.now());
+      if(ultima.estado==='dentro' || ultima.precision<=GEO_PRECISA_M || !fueraBloquea()) return cerrar();
+      // Fuera con una lectura gruesa: se muestra y se sigue escuchando
+      GEO = Object.assign({}, ultima, {afinando:true, msg:'Afinando tu ubicación… '+ultima.msg});
       cb&&cb();
     },
     err=>{
-      const m = err.code===1 ? 'Permiso de ubicación denegado'
-              : err.code===2 ? 'No se pudo obtener la ubicación'
-              : 'La ubicación tardó demasiado';
-      GEO = {estado:'error', lat:null,lng:null,dist:null,precision:null, msg:m};
-      cb&&cb();
+      if(n!==GEO_N || (ultima && err.code!==1)) return;   // con una lectura ya en mano se sigue escuchando
+      if(err.code===1) ultima = null;
+      cerrar(err.code===1 ? 'Permiso de ubicación denegado'
+           : err.code===2 ? 'No se pudo obtener la ubicación' : 'La ubicación tardó demasiado');
     },
-    {enableHighAccuracy:true, timeout:forzar?20000:12000, maximumAge:forzar?0:30000}
+    {enableHighAccuracy:true, maximumAge:0}
   );
+  GEO_FIN = setTimeout(limite, forzar?20000:12000);
+  return espera;
 }
+/* Con la ubicación «aproximada» el celular redondea la posición a 1 a 3 km a propósito:
+   así la app nunca puede saber si estás dentro de los 150 m. Se avisa cómo activar la exacta. */
+function avisoAproximada(){
+  if(!GEO || !(GEO.precision >= 1000)) return '';
+  const ios = /iPhone|iPad|iPod/i.test(navigator.userAgent||'');
+  const pasos = ios
+    ? 'En el iPhone: <b>Ajustes → Privacidad y seguridad → Localización → Safari</b> (o «Sitios web de Safari») y activa <b>Ubicación exacta</b>.'
+    : 'En el celular: <b>Ajustes → Aplicaciones → Chrome → Permisos → Ubicación</b> y activa <b>Usar ubicación precisa</b>. Si usas la app instalada, revisa lo mismo en <b>Ajustes → Aplicaciones → Asistencia</b>.';
+  return '<div class="alert alert-warn" style="text-align:left"><b>Tu celular comparte una ubicación aproximada</b> (±'+
+    (GEO.precision>=1000 ? (GEO.precision/1000).toFixed(1)+' km' : GEO.precision+' m')+'), así no se puede saber si estás en la oficina. '+pasos+' Luego vuelve a abrir esta página.</div>';
+}
+function repintarUbicacion(){
+  pintarGps();
+  const emp = DEV ? EMP.find(x=>x.id===DEV.empId) : null;
+  if(emp && !$('#viewMark').classList.contains('hidden')) pintarBoton(emp);
+}
+/* Si hay una lectura en curso se espera esa; si la última tiene menos de 30 s solo
+   se vuelve a medir (pudo llegar la configuración del servidor); si no, se lee. */
+function refrescarUbicacion(forzar){
+  if(GEO_WATCH!==null){
+    // Llegó la configuración con una lectura en curso: se vuelve a medir lo que ya hay
+    if(GEO.lat!=null && GEO.afinando){
+      const g = geoDesde(GEO.lat, GEO.lng, GEO.precision, GEO.ts);
+      GEO = g.estado==='dentro' ? g : Object.assign(g, {afinando:true, msg:'Afinando tu ubicación… '+g.msg});
+    }
+    repintarUbicacion();
+    return new Promise(r=>GEO_ESPERAS.push(r));
+  }
+  if(!forzar && CFG.gpsModo!=='off' && GEO.lat!=null && GEO.ts && Date.now() - GEO.ts < 30000){
+    const g = geoDesde(GEO.lat, GEO.lng, GEO.precision, GEO.ts);
+    if(g.estado==='dentro' || g.precision<=GEO_PRECISA_M || !fueraBloquea()){
+      GEO = g; repintarUbicacion(); return Promise.resolve();
+    }
+  }
+  return pedirUbicacion(repintarUbicacion, forzar);
+}
+/* Volver a la app no recarga la página: quedaba la ubicación de cuando se abrió,
+   en la calle o en casa. Y con la pantalla a la vista y el botón bloqueado por
+   «fuera», se vuelve a mirar cada 30 s: quien abrió en la puerta y entró se
+   desbloquea solo. Nada de esto corre con la app en segundo plano. */
+function marcarVisible(){
+  return !!DEV && document.visibilityState !== 'hidden' && !$('#viewMark').classList.contains('hidden');
+}
+document.addEventListener('visibilitychange', ()=>{
+  if(marcarVisible() && GEO_WATCH===null && GEO.estado!=='off' && ubicacionVieja()) refrescarUbicacion(true);
+});
+setInterval(()=>{
+  if(marcarVisible() && GEO_WATCH===null && GEO.estado==='fuera' && $('#btnMark').disabled &&
+     Date.now() - (GEO.ts||0) > 30000) refrescarUbicacion(true);
+}, 30000);
 
 /* ¿Esa persona tenía que estar en la oficina a esa hora? Teletrabajo, exentos,
    un tramo programado como REMOTO o un permiso "desde casa" aprobado dicen que no. */
@@ -5189,8 +5283,9 @@ function fueraRelevante(m){
    olvidó marcar no tenía cómo hacerlo, y al día siguiente la declaraba de memoria.
    Es mejor una salida real marcada desde la calle —con su distancia a la vista—
    que una hora inventada. Queda señalada como "fuera de zona" para revisión. */
-function gpsPermite(tipo){
-  if(tipo === 'SALIDA') return GEO.estado !== 'pendiente';
+function gpsPermite(tipo, estado){
+  estado = estado || GEO.estado;       // con estado se pregunta «¿y si saliera…?»
+  if(tipo === 'SALIDA') return estado !== 'pendiente';
   const e = DEV ? EMP.find(x=>x.id===DEV.empId) : null;
   // Teletrabajo y exentos marcan sin validación de ubicación, sea cual sea el modo
   if(e && e.modalidad !== 'PRESENCIAL') return true;
@@ -5204,8 +5299,8 @@ function gpsPermite(tipo){
     if(permisoAprobado(e.id, hoyISO(), 'CASA')) return true;
   }
   if(CFG.gpsModo==='off') return true;
-  if(CFG.gpsModo==='advertir') return GEO.estado!=='pendiente';
-  return GEO.estado==='dentro';                 // modo bloquear
+  if(CFG.gpsModo==='advertir') return estado!=='pendiente';
+  return estado==='dentro';                     // modo bloquear
 }
 
 /* ---------- 6. VISTAS ---------- */
@@ -5407,7 +5502,7 @@ function renderMark(){
     const jh = jornadaDe(emp.id, hoyISO());
     insigniaSalida(!!(jh.entrada && !jh.salida));
   }
-  pedirUbicacion(()=>{ pintarGps(); pintarBoton(emp); });
+  refrescarUbicacion();
 
   // Preguntar al servidor qué marcó esta persona de verdad. Si administración le
   // borró un marcaje, aquí es donde este celular se entera y se vuelve a pintar.
@@ -6204,6 +6299,7 @@ function pintarGps(){
   const chip=$('#gpsChip'), txt=$('#gpsTxt');
   if(!chip) return;
   chip.className = 'chip ' + (
+    GEO.afinando          ? 'chip-idle' :
     GEO.estado==='dentro' ? 'chip-ok' :
     GEO.estado==='fuera'  ? (CFG.gpsModo==='bloquear'?'chip-bad':'chip-warn') :
     GEO.estado==='error'  ? 'chip-warn' :
@@ -6260,6 +6356,13 @@ function pintarBoton(emp){
 
   if(!gpsPermite(btn.dataset.tipo)){
     btn.disabled = true;
+    if(GEO.afinando){
+      btn.className='markbtn mb-wait';
+      if(icn) icn.innerHTML = '<span class="spin"></span>';
+      lab.textContent = 'AFINANDO UBICACIÓN';
+      hint.textContent = 'Un momento: tu celular todavía está calculando dónde estás.';
+      return;
+    }
     if(icn) icn.innerHTML = ico('lock');
     if(GEO.estado==='error'){
       // el problema es el permiso o la señal, no la distancia
@@ -6278,9 +6381,9 @@ function pintarBoton(emp){
     } else {
       const sd = GEO.sedeNombre && todasLasSedes().length > 1 ? GEO.sedeNombre : 'la oficina';
       hint.textContent = 'Disponible dentro de '+(CFG.radio||150)+' m de '+sd;
-      al.innerHTML =
+      al.innerHTML = (avisoAproximada() ||
         '<div class="alert alert-bad"><b>Fuera de zona.</b> '+esc(GEO.msg)+'. Acércate para marcar. '+
-        'Si hoy trabajas desde casa, pide el permiso <b>Trabajar desde casa</b>.</div>'+
+        'Si hoy trabajas desde casa, pide el permiso <b>Trabajar desde casa</b>.</div>')+
         '<button class="btn btn-line" id="gpsRetry" style="margin-bottom:14px">Reintentar</button>';
       const r=$('#gpsRetry');
       if(r) r.onclick = ()=>{ GEO.estado='pendiente'; GEO.msg='Obteniendo tu ubicación…'; pintarGps(); pintarBoton(emp); pedirUbicacion(()=>{ pintarGps(); pintarBoton(emp); }, true); };
@@ -6293,7 +6396,7 @@ function pintarBoton(emp){
      debiaEstarEnOficina(emp, hoyISO(), hhmm())){
     hint.textContent = 'Se registrará como salida fuera de la oficina';
     al.innerHTML = '<div class="alert alert-warn">'+esc(GEO.msg)+'. Puedes marcar tu salida igual: '+
-                   'queda registrada con tu ubicación para que Administración la vea.</div>';
+                   'queda registrada con tu ubicación para que Administración la vea.</div>'+avisoAproximada();
   } else if(GEO.estado==='fuera' && CFG.gpsModo==='advertir'){
     hint.textContent = 'Se registrará como marcaje fuera de zona';
     al.innerHTML = '<div class="alert alert-warn">'+esc(GEO.msg)+'. Tu marcaje quedará señalado para revisión.</div>';
@@ -6368,7 +6471,7 @@ function ayudaUbicacion(){
     'Mantén pulsado el <b>ícono de la app</b> en tu pantalla',
     'Toca <b>Información de la aplicación</b> (o la ⓘ)',
     'Entra a <b>Permisos</b> → <b>Ubicación</b>',
-    'Elige <b>Permitir</b> (o "Permitir solo mientras se usa la app")',
+    'Elige <b>Permitir</b> (o "Permitir solo mientras se usa la app") y activa <b>Usar ubicación precisa</b>',
     'Vuelve aquí y toca <b>Reintentar</b>'
   ], esAndroid && inst);
 
@@ -6376,19 +6479,20 @@ function ayudaUbicacion(){
     'Toca el <b>candado 🔒</b> junto a la dirección, arriba',
     'Entra a <b>Permisos</b> o <b>Configuración del sitio</b>',
     'Cambia <b>Ubicación</b> a <b>Permitir</b>',
+    'En <b>Ajustes → Aplicaciones → Chrome → Permisos → Ubicación</b>, activa <b>Usar ubicación precisa</b>',
     'Vuelve aquí y toca <b>Reintentar</b>'
   ], esAndroid && !inst);
 
   const iosApp = bloque('🍎 iPhone · app instalada', [
     'Ve a <b>Ajustes</b> del iPhone y baja hasta encontrar <b>Asistencia</b>',
-    'Toca <b>Ubicación</b> y elige <b>Al usar la app</b>',
+    'Toca <b>Ubicación</b>, elige <b>Al usar la app</b> y activa <b>Ubicación exacta</b>',
     'Si no aparece: <b>Ajustes → Privacidad y seguridad → Localización</b> y actívala',
     'Vuelve aquí y toca <b>Reintentar</b>'
   ], esIOS && inst);
 
   const iosSafari = bloque('🍎 iPhone · desde Safari', [
     '<b>Ajustes → Safari → Ubicación</b> y elige <b>Preguntar</b> o <b>Permitir</b>',
-    'Revisa también <b>Ajustes → Privacidad → Localización</b> y que <b>Safari</b> esté activado',
+    'Revisa también <b>Ajustes → Privacidad → Localización → Safari</b>: que esté activado y con <b>Ubicación exacta</b>',
     'Vuelve aquí y toca <b>Reintentar</b>'
   ], esIOS && !inst);
 
@@ -6580,6 +6684,11 @@ function confirmarEntradaTardia(emp, fecha, hora){
 async function marcar(){
   const emp = EMP.find(e=>e.id===DEV.empId);
   if(!emp) return;
+  // Una entrada que depende de la zona no se envía con una lectura de hace más de
+  // un minuto (la app quedó abierta): se vuelve a leer y se decide con esa.
+  if(CFG.gpsModo!=='off' && GEO.estado==='dentro' && ubicacionVieja() && fueraBloquea()){
+    await refrescarUbicacion(true);
+  }
   if(!gpsPermite($('#btnMark').dataset.tipo || 'ENTRADA')){ toast('No se puede marcar fuera de la oficina'); return; }
 
   const now = new Date();
