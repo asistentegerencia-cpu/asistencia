@@ -1463,7 +1463,7 @@ function pedirPermiso(p) {
                aviso: 'Ya tienes una solicitud pendiente para ese día.' };
     }
 
-    if (casa) {
+    if (casa && numeroCfg(cfgPer, 'casaTopeMes', 0, false) > 0) {
       var errTope2 = topeCasa(emp, fecha, cfgPer, leerPermisosDeHoja());
       if (errTope2) return { ok: false, motivo: 'tope_casa', error: errTope2 };
     }
@@ -2466,8 +2466,10 @@ function nombreDeEmp(emps, id, cels) {
 /* Con el control apagado: ¿ese celular es el que esta persona tiene esperando? */
 function celularEsperando(empId, deviceId) {
   if (!deviceId) return false;
-  var c = leerCelulares()[String(empId)];
-  return !!(c && c.pend && c.pend === deviceId);
+  var cels = leerCelulares();
+  var c = cels[String(empId)];
+  if (!(c && c.pend && c.pend === deviceId)) return false;
+  return !duenoDeCelular(cels, deviceId, empId);       // si ya es el aprobado de otro, no
 }
 
 /* Escribe solo los campos dados de la fila de esa persona; los demás se conservan. */
@@ -2586,7 +2588,18 @@ function resolverCelular(p) {
                             dispositivo_pendiente: '', pendiente_desde: '', aprobado_por: firma, aprobado_el: new Date() });
       marcas = quitarMotivoRevision(function (f) {
         return String(f.emp_id) === empId && String(f.dispositivo) === pend;
-      }, 'CELULAR_NUEVO', 'celular aprobado por ' + firma);
+      }, ['CELULAR_NUEVO', 'CELULAR_COMPARTIDO'], 'celular aprobado por ' + firma);
+      // Ya tiene dueño: nadie más puede tenerlo «esperando» (ni siquiera con el
+      // control apagado, ver celularEsperando).
+      var todos = leerCelulares();
+      for (var oid in todos) {
+        if (!todos.hasOwnProperty(oid) || oid === empId || todos[oid].pend !== pend) continue;
+        guardarCelular({ id: oid, nombre: todos[oid].nombre },
+                       { dispositivo_pendiente: '', pendiente_desde: '', estado: todos[oid].disp ? 'APROBADO' : '' });
+        registrarAlerta('CELULAR RECHAZADO', { id: oid, nombre: todos[oid].nombre },
+          'El celular que tenía esperando se aprobó para ' + emp.nombre + ' (por ' + firma + '). Sus marcas desde él siguen por revisar.',
+          { deviceId: pend }, '');
+      }
     } else {
       guardarCelular(emp, { dispositivo_pendiente: '', pendiente_desde: '', estado: cel.disp ? 'APROBADO' : '' });
     }
@@ -2825,13 +2838,14 @@ function marcar(p) {
     // DECLARADO (salida de un día pasado): el mismo plazo de 15 días que un
     // diferido y, si llega con más de diferidoHorasMax de retraso, por revisar.
     if (ctlDif && p.origen === 'DECLARADO') {
+      // Más de 15 días: se guarda con SU fecha y por revisar. Pasarlo a hoy (como
+      // un diferido) inventaba una salida de hoy y la salida real salía duplicada.
       var limiteD = new Date(new Date(t.fecha + 'T12:00:00').getTime() - 15 * 86400000);
-      if (fecha < Utilities.formatDate(limiteD, TZ, 'yyyy-MM-dd')) {
-        fecha = t.fecha; hora = t.hora; revision.push('DIFERIDO_VIEJO');
-      }
+      var declViejo = fecha < Utilities.formatDate(limiteD, TZ, 'yyyy-MM-dd');
+      if (declViejo) revision.push('DECLARADO_VIEJO');
       retrasoMin = minutosDeRetraso(fecha, hora, t);
       if (retrasoMin === '') revision.push('DIFERIDO_ILEGIBLE');
-      else if (retrasoMin > numeroCfg(cfg, 'diferidoHorasMax', 12, true) * 60) revision.push('DECLARADO_TARDE');
+      else if (!declViejo && retrasoMin > numeroCfg(cfg, 'diferidoHorasMax', 12, true) * 60) revision.push('DECLARADO_TARDE');
     }
 
     var tipo = String(p.tipo || '').toUpperCase() === 'SALIDA' ? 'SALIDA' : 'ENTRADA';
@@ -2849,9 +2863,9 @@ function marcar(p) {
     // reconoce porque la hora del celular borra una tardanza que la de llegada sí
     // tendría. No se rechaza: queda por revisar.
     if (ctlDif && diferido && tipo === 'ENTRADA' && fecha === t.fecha && revision.indexOf('DIFERIDO_TARDE') < 0 &&
-        retrasoMin !== '' && retrasoMin > minutosParaRevisar(cfg)) {
+        retrasoMin !== '' && retrasoMin >= minutosParaRevisar(cfg)) {
       var evLlegada = evaluarEntrada(emp, t.fecha, t.hora, cfg, prog);
-      if ((evLlegada.tardanza || 0) > (ev.tardanza || 0)) revision.push('DIFERIDO_HORA');
+      if (evLlegada.estado !== ev.estado || (evLlegada.tardanza || 0) > (ev.tardanza || 0)) revision.push('DIFERIDO_HORA');
     }
     if (celularNuevo) revision.push('CELULAR_NUEVO');
     if (celularNuevo && celularNuevo.compartidoCon) revision.push('CELULAR_COMPARTIDO');
@@ -3579,13 +3593,14 @@ function avisarCasa(cfg, emp, fecha, motivo, casa) {
 
 /* ── Marcas por revisar (controlDiferidos y controlCelulares) ── */
 
-/* Desde cuántos minutos de retraso se compara con la hora de llegada. Nunca más
-   que la tolerancia: si no, atrasar el reloj menos que ese margen borraría una
-   tardanza sin que nadie lo revise. */
+/* Desde cuántos minutos de retraso se compara con la hora de llegada: 2 por
+   defecto (lo que tarda la cola en reintentar). Si con la hora de llegada el
+   estado sería otro (puntual, en tolerancia, tardanza), queda por revisar. Nunca
+   más que la tolerancia: un umbral mayor dejaría atrasar el reloj sin revisión. */
 function minutosParaRevisar(cfg) {
   var tol = Number(cfg.tolerancia);
   if (isNaN(tol) || tol < 0) tol = 10;
-  return Math.min(numeroCfg(cfg, 'diferidoMinRevisar', tol, false), tol);
+  return Math.min(numeroCfg(cfg, 'diferidoMinRevisar', 2, false), tol);
 }
 
 /* Minutos entre la hora del celular (fecha + hora) y la llegada. '' si ilegible. */
@@ -3605,6 +3620,7 @@ var TEXTO_REVISION = {
   DIFERIDO_VIEJO: 'llegó con más de 15 días de retraso, vale la hora de llegada',
   DIFERIDO_ILEGIBLE: 'no se pudo leer la hora del celular',
   DECLARADO_TARDE: 'salida declarada con {h} h de retraso',
+  DECLARADO_VIEJO: 'salida declarada de hace más de 15 días',
   CELULAR_COMPARTIDO: 'ese celular ya marcó hoy por otra persona',
   MOTIVO_FUERA_DE_LISTA: 'motivo fuera de la lista',
   MOTIVO_SIN_DETALLE: '«Otro» sin detalle suficiente',
@@ -3636,15 +3652,16 @@ function marcasRecientes(n) {
 
 /* Quita un motivo de revisión a las marcas que cumplan `coincide`. Sin motivos
    pendientes, la marca queda APROBADA. Devuelve cuántas quedaron aprobadas. */
-function quitarMotivoRevision(coincide, codigo, nota) {
+function quitarMotivoRevision(coincide, codigos, nota) {
+  if (typeof codigos === 'string') codigos = [codigos];
   var m = marcasRecientes(3000), n = 0;
   var col = function (k) { return m.cab.indexOf(k) + 1; };
   if (!col('revision') || !col('revision_motivo')) return 0;
   m.filas.forEach(function (o) {
     if (String(o.revision) !== 'POR_REVISAR' || !coincide(o)) return;
     var antes = String(o.revision_motivo || '').split(',').filter(function (c) { return c; });
-    if (antes.indexOf(codigo) < 0) return;
-    var quedan = antes.filter(function (c) { return c !== codigo; });
+    var quedan = antes.filter(function (c) { return codigos.indexOf(c) < 0; });
+    if (quedan.length === antes.length) return;
     m.h.getRange(o._fila, col('revision_motivo')).setValue(quedan.join(','));
     m.h.getRange(o._fila, col('motivo')).setValue(String(o.motivo || '') + ' · ' + nota + ' el ' + ahoraISO().fecha);
     if (!quedan.length) { m.h.getRange(o._fila, col('revision')).setValue('APROBADA'); n++; }
