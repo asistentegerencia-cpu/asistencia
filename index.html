@@ -3660,7 +3660,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-10-30.1';
+const APP_VERSION = '2026-12-03.1';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -4822,6 +4822,32 @@ function entradaNocturna(empId, ms, fechaTurno){
   const emp = EMP.find(e=>e.id===empId);
   const h = emp && horarioDe(emp, fechaTurno);
   return (h && toMin(h.in) <= 120) ? ent : null;
+}
+
+/* Tramo de la noche (de 19:00 a 23:59) cuya salida se marca pasada la medianoche.
+   Misma regla que el servidor (tramoNocturnoAbierto en Codigo.gs): hoy no hay una
+   entrada anterior a esta hora, lo último de ayer es una entrada que no abre un
+   turno de madrugada de hoy, y no venció el margen de cierre desde el fin de su
+   horario de ayer (sin horario, desde la medianoche). El servidor escribe esa
+   salida en el día de ayer a las 23:59. Devuelve {fecha, entrada} o null. */
+function salidaDeAnoche(emp, ahora){
+  ahora = ahora || new Date();
+  const hoy = hoyISO(ahora), min = toMin(hhmm(ahora));
+  if(marcajesDe(emp.id, hoy).some(m=>m.tipo==='ENTRADA' && toMin(m.hora) <= min)) return null;
+  const ayer = diaISO(hoy, -1);
+  const ms = marcajesDe(emp.id, ayer);
+  const orden = ms.slice().sort((a,b)=>toMin(a.hora)-toMin(b.hora) || (a.ts||0)-(b.ts||0));
+  const ult = orden[orden.length-1];
+  if(!ult || ult.tipo!=='ENTRADA') return null;
+  if(entradaNocturna(emp.id, ms, hoy) === ult) return null;   // turno de madrugada: ya funciona
+  const h = horarioDe(emp, ayer);
+  let fin = 1440;
+  if(h && h.out){ fin = toMin(h.out); if(h.in && toMin(h.in) > fin) fin += 1440; }
+  const c = CFG.cierreMargenMin;
+  let margen = (c==='' || c==null || isNaN(Number(c))) ? 120 : Number(c);
+  margen = Math.max(0, Math.min(margen, 360));
+  if(1440 + min > fin + margen) return null;
+  return {fecha: ayer, entrada: ult};
 }
 
 /* ---------- 3b. ESTADO CONSOLIDADO DEL DÍA ----------
@@ -6119,12 +6145,14 @@ function solicitarPermiso(emp, tipoInicial, pre){
    guardado como DECLARADO, distinguible de una salida marcada en el momento. */
 function salidaPendiente(emp){
   const hoy = hoyISO();
+  const anoche = salidaDeAnoche(emp);   // todavía puede marcarla con el botón
   for(let i=1; i<=7; i++){
     const f = hoyISO(new Date(Date.now() - i*86400000));
     if(f >= hoy) continue;
     const j = jornadaDe(emp.id, f);
     // Con la corrección ya aprobada el día está resuelto, aunque este celular
     // todavía no haya traído la salida que escribió el servidor.
+    if(anoche && f === anoche.fecha) continue;
     if(j.entrada && !j.salida && !permisoAprobado(emp.id, f, 'SALIDA_OLVIDO'))
       return {fecha:f, entrada:j.entrada, hor:horarioDe(emp,f)};
   }
@@ -6216,6 +6244,8 @@ function pintarBoton(emp){
   const btn=$('#btnMark'), lab=$('#mkBtnLabel'), hint=$('#mkBtnHint'), al=$('#mkAlert'), icn=$('#mkBtnIcon');
   al.innerHTML='';
   const llegada = !j.entrada ? llegadaRegistrada(emp.id, hoyISO()) : null;
+  // Pasada la medianoche, la salida del tramo de anoche que quedó abierto
+  const anoche = (!j.entrada && !llegada) ? salidaDeAnoche(emp) : null;
 
   // Jornada partida: terminado un tramo, si queda otro se marca su entrada
   let sig = null;
@@ -6239,14 +6269,14 @@ function pintarBoton(emp){
     }
   }
 
-  const esSalida = !sig && (!!j.entrada || !!llegada);
+  const esSalida = !sig && (!!j.entrada || !!llegada || !!anoche);
   btn.className = 'markbtn ' + (esSalida ? 'mb-out' : 'mb-in');
   if(icn) icn.innerHTML = ico(esSalida ? 'logout' : 'login');
   lab.textContent = esSalida ? 'MARCAR SALIDA' : 'MARCAR ENTRADA';
   btn.dataset.tipo = esSalida ? 'SALIDA' : 'ENTRADA';
 
   const horario = horarioDe(emp, hoyISO());
-  if(!horario){
+  if(!horario && !anoche){
     al.innerHTML = '<div class="alert alert-warn">Hoy no figura como día laborable en tu turno. Si marcas, quedará registrado como día adicional.</div>';
   }
 
@@ -6294,6 +6324,8 @@ function pintarBoton(emp){
     hint.textContent = 'Se registrará como salida fuera de la oficina';
     al.innerHTML = '<div class="alert alert-warn">'+esc(GEO.msg)+'. Puedes marcar tu salida igual: '+
                    'queda registrada con tu ubicación para que Administración la vea.</div>';
+  } else if(anoche){
+    hint.textContent = 'Salida de tu tramo de anoche';
   } else if(GEO.estado==='fuera' && CFG.gpsModo==='advertir'){
     hint.textContent = 'Se registrará como marcaje fuera de zona';
     al.innerHTML = '<div class="alert alert-warn">'+esc(GEO.msg)+'. Tu marcaje quedará señalado para revisión.</div>';
@@ -6601,14 +6633,18 @@ async function marcar(){
     if(olvido === 'jornada'){ renderMark(); return solicitarPermiso(emp, 'JORNADA'); }
   }
 
-  let ev = tipo==='ENTRADA' ? evaluarEntrada(emp,fecha,hora) : evaluarSalida(emp,fecha,hora);
+  // La salida del tramo de anoche va a ese día a las 23:59, como la escribe el
+  // servidor. Si no hay conexión, a la cola va la hora real y el servidor decide.
+  const anoche = (tipo==='SALIDA' && !j.entrada && !llegadaRegistrada(emp.id, fecha)) ? salidaDeAnoche(emp, now) : null;
+  let ev = tipo==='ENTRADA' ? evaluarEntrada(emp,fecha,hora)
+         : anoche ? evaluarSalida(emp, anoche.fecha, '23:59') : evaluarSalida(emp,fecha,hora);
   const cid = nuevoCid();
 
   let reg = {
     id: 'M'+now.getTime()+Math.floor(Math.random()*900+100),
     cid,
     empId: emp.id, nombre: emp.nombre, dni: emp.dni||'', area: emp.area, proyecto: emp.proyecto||'',
-    fecha, hora, ts: now.getTime(), tipo,
+    fecha: anoche ? anoche.fecha : fecha, hora: anoche ? '23:59' : hora, ts: now.getTime(), tipo,
     origen: 'APP',
     estado: ev.estado,
     tardanza: ev.tardanza||0,
@@ -6726,7 +6762,8 @@ async function marcar(){
   const estadoOk = pendiente ? 'off' : tardo ? 'late' : '';
   $('#okTick').className = 'tick' + (estadoOk ? ' '+estadoOk : '');
   $('#okTick').innerHTML = ico(pendiente ? 'wifioff' : tardo ? 'clock' : 'check');
-  $('#okTime').textContent = hora;
+  const deAnoche = !!anoche && reg.fecha < hoyISO(now);
+  $('#okTime').textContent = deAnoche ? hhmm(now) : hora;
   $('#okMsg').textContent = tipo==='ENTRADA' ? 'Entrada registrada' : 'Salida registrada';
 
   let sub;
@@ -6736,7 +6773,8 @@ async function marcar(){
         : ev.estado==='FUERA DE HORARIO' ? 'Registro en día no laborable'
         : '¡Llegaste puntual! Buen día.';
   } else {
-    sub = reg.anticipada>0 ? 'Salida anticipada de '+reg.anticipada+' minutos' : 'Jornada completa. ¡Hasta mañana!';
+    sub = deAnoche ? 'Quedó en tu jornada de anoche, a las 23:59. ¡Hasta mañana!'
+        : reg.anticipada>0 ? 'Salida anticipada de '+reg.anticipada+' minutos' : 'Jornada completa. ¡Hasta mañana!';
   }
   if(fueraRelevante(reg)) sub += ' · Marcado fuera de zona';
   if(pendiente) sub = 'Sin conexión — quedó guardado y se enviará solo. Tu marcaje NO se pierde.';
@@ -9682,6 +9720,11 @@ function resolverPermiso(ids, decision){
     const bt = m.querySelector('#rsG'); bt.disabled = true;
 
     let ok = 0, conJornada = false, err = '';
+    // Pedidos que al aprobarse deberían dejar una marca en el día. Si el servidor
+    // responde que no escribió ninguna, quien aprueba tiene que saberlo: el día
+    // sigue igual que antes y un «Aprobado» a secas lo esconde.
+    const ESCRIBEN = ['JORNADA','ENTRADA_FALLIDA','ENTRADA_OLVIDO','SALIDA_OLVIDO'];
+    const sinMarca = [];
     const avisados = {};   // un correo por pedido, no uno por cada día
     for(const p of ps){
       const clavePedido = p.empId+'|'+p.tipo+'|'+(p.motivo||'');
@@ -9692,6 +9735,7 @@ function resolverPermiso(ids, decision){
         if(r && r.ok){
           p.estado = decision; p.comentario = com; p.resueltoPor = quien; ok++;
           if(r.marcajesCreados) conJornada = true;
+          else if(aprobar && ESCRIBEN.indexOf(p.tipo) >= 0) sinMarca.push(p);
         }else err = (r && r.error) || 'No se pudo guardar';
       }catch(e){ err = 'Sin conexión con el servidor'; break; }
     }
@@ -9707,7 +9751,26 @@ function resolverPermiso(ids, decision){
       ? (aprobar ? (conJornada ? 'Aprobado · se registró su jornada' : 'Aprobado') : 'Rechazado')
       : 'Se guardaron '+ok+' de '+ps.length+'. '+err);
     renderTab();
+    if(sinMarca.length) avisarAprobadoSinMarca(sinMarca);
   };
+}
+
+/* El permiso quedó aprobado pero el servidor no escribió ninguna marca: ese día ya
+   tenía esa marca, o la hora pedida no cierra la jornada. Se dice en una ventana que
+   no se va sola, con el día y la persona, para que se revise y, si falta, se cargue
+   a mano desde Corregir. */
+function avisarAprobadoSinMarca(ps){
+  const m = document.createElement('div'); m.className='modal';
+  m.innerHTML = '<div class="box"><h2>Aprobado, pero sin marca nueva</h2>'+
+    '<p style="font-size:13.5px;line-height:1.55;margin:0 0 12px">El permiso quedó aprobado, pero el servidor '+
+    '<b>no escribió ninguna marca</b> en '+(ps.length===1?'este día':'estos días')+'. Puede que ese día ya la tuviera, '+
+    'o que la hora pedida no cierre la jornada. Revisa el día y, si falta la marca, regístrala a mano.</p>'+
+    '<ul style="font-size:13.5px;line-height:1.6;margin:0 0 14px;padding-left:18px">'+
+      ps.map(p=>'<li><b>'+esc(p.nombre||'')+'</b> · '+esc(tipoReal(p).nombre)+' · '+esc(fechaCorta(p.fecha))+
+                (p.hora ? ' · '+esc(p.hora) : '')+'</li>').join('')+'</ul>'+
+    '<div style="display:flex;gap:10px"><button class="btn" id="asmOk">Entendido</button></div></div>';
+  document.body.appendChild(m);
+  m.querySelector('#asmOk').onclick = ()=>m.remove();
 }
 
 /* Vacaciones y descanso médico aprobados quedan también como ausencia del mismo
