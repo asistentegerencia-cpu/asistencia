@@ -3660,7 +3660,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-03.1';
+const APP_VERSION = '2026-12-03.2';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -5208,6 +5208,17 @@ function pedirUbicacion(cb, forzar){
   GEO_FIN = setTimeout(limite, forzar?20000:12000);
   return espera;
 }
+/* Con la ubicación «aproximada» el celular redondea la posición a 1 a 3 km a propósito:
+   así la app nunca puede saber si estás dentro de los 150 m. Se avisa cómo activar la exacta. */
+function avisoAproximada(){
+  if(!GEO || !(GEO.precision >= 1000)) return '';
+  const ios = /iPhone|iPad|iPod/i.test(navigator.userAgent||'');
+  const pasos = ios
+    ? 'En el iPhone: <b>Ajustes → Privacidad y seguridad → Localización → Safari</b> (o «Sitios web de Safari») y activa <b>Ubicación exacta</b>.'
+    : 'En el celular: <b>Ajustes → Aplicaciones → Chrome → Permisos → Ubicación</b> y activa <b>Usar ubicación precisa</b>.';
+  return '<div class="alert alert-warn" style="text-align:left"><b>Tu celular comparte una ubicación aproximada</b> (±'+
+    (GEO.precision>=1000 ? (GEO.precision/1000).toFixed(1)+' km' : GEO.precision+' m')+'), así no se puede saber si estás en la oficina. '+pasos+' Luego vuelve a abrir esta página.</div>';
+}
 function repintarUbicacion(){
   pintarGps();
   const emp = DEV ? EMP.find(x=>x.id===DEV.empId) : null;
@@ -6371,7 +6382,7 @@ function pintarBoton(emp){
       hint.textContent = 'Disponible dentro de '+(CFG.radio||150)+' m de '+sd;
       al.innerHTML =
         '<div class="alert alert-bad"><b>Fuera de zona.</b> '+esc(GEO.msg)+'. Acércate para marcar. '+
-        'Si hoy trabajas desde casa, pide el permiso <b>Trabajar desde casa</b>.</div>'+
+        'Si hoy trabajas desde casa, pide el permiso <b>Trabajar desde casa</b>.</div>'+avisoAproximada()+
         '<button class="btn btn-line" id="gpsRetry" style="margin-bottom:14px">Reintentar</button>';
       const r=$('#gpsRetry');
       if(r) r.onclick = ()=>{ GEO.estado='pendiente'; GEO.msg='Obteniendo tu ubicación…'; pintarGps(); pintarBoton(emp); pedirUbicacion(()=>{ pintarGps(); pintarBoton(emp); }, true); };
@@ -6384,7 +6395,7 @@ function pintarBoton(emp){
      debiaEstarEnOficina(emp, hoyISO(), hhmm())){
     hint.textContent = 'Se registrará como salida fuera de la oficina';
     al.innerHTML = '<div class="alert alert-warn">'+esc(GEO.msg)+'. Puedes marcar tu salida igual: '+
-                   'queda registrada con tu ubicación para que Administración la vea.</div>';
+                   'queda registrada con tu ubicación para que Administración la vea.</div>'+avisoAproximada();
   } else if(GEO.estado==='fuera' && CFG.gpsModo==='advertir'){
     hint.textContent = 'Se registrará como marcaje fuera de zona';
     al.innerHTML = '<div class="alert alert-warn">'+esc(GEO.msg)+'. Tu marcaje quedará señalado para revisión.</div>';
