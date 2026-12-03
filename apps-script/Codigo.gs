@@ -2647,8 +2647,7 @@ function marcar(p) {
       tardanza: ev.tardanza || 0, anticipada: ev.anticipada || 0,
       lat: p.lat !== undefined ? p.lat : '', lng: p.lng !== undefined ? p.lng : '',
       dist: dist, fuera_zona: fueraZona ? 'SI' : 'NO', gps: p.gps || '',
-      motivo: p.motivo || [motivoCierre, diferido ? 'Enviado con retraso: el celular no tenía conexión al marcar' : '']
-                            .filter(function (x) { return x; }).join('. '),
+      motivo: motivoDeFila(String(p.motivo || ''), motivoCierre, diferido),
       registrado_por: p.registradoPor || '', dispositivo: p.deviceId || '', equipo: p.equipo || '',
       sede: ubic.sede || ''
     });
@@ -2956,14 +2955,28 @@ function esEntradaNocturna(emp, fechaISO, hora, cfg, prog) {
 var CIERRE_NOCHE = 'cierra el tramo de la noche anterior';
 
 /* ¿Esta salida (fecha y hora en que se marca) cierra un tramo que quedó abierto
-   anoche? Devuelve {fecha: ayer} si sí; {yaCerrado: fila} si ese tramo ya se cerró
-   así y la persona vuelve a tocar; null en cualquier otro caso. Condiciones:
+   anoche? Devuelve {fecha: ayer} si sí; {yaCerrado: fila} si dentro de la misma
+   ventana anoche ya terminó en una salida (la cerró este mismo arreglo, una
+   corrección aprobada o una salida a las 23:5x): es la misma salida que llega otra
+   vez, por un segundo toque o desde la cola; null en cualquier otro caso. Condiciones:
      - hoy no hay ninguna entrada suya anterior a esta salida;
      - lo último de ayer, por hora, es una entrada (o la salida que ya la cerró);
      - esa entrada no es la que abre un turno de madrugada de hoy (ese caso ya
        funciona y la salida va con la fecha de hoy);
      - no pasó el margen de cierre (cierreMargenMin) desde el fin de su horario de
        ayer; sin horario ayer, se cuenta desde la medianoche. */
+/* El motivo que se escribe en la fila. El texto del cierre no se pierde aunque el
+   celular mande su propio motivo (la salida de anoche que sale de la cola ya lo
+   trae armado con la hora real): sin él, un segundo toque no se reconocería. Y un
+   motivo que diga que cierra la noche anterior solo se acepta si de verdad la cerró. */
+function motivoDeFila(delCelular, motivoCierre, diferido) {
+  var traeCierre = delCelular.indexOf(CIERRE_NOCHE) >= 0;
+  if (traeCierre && motivoCierre) return delCelular;
+  if (traeCierre) delCelular = '';
+  var propio = delCelular || (diferido ? 'Enviado con retraso: el celular no tenía conexión al marcar' : '');
+  return [motivoCierre, propio].filter(function (x) { return x; }).join('. ');
+}
+
 function tramoNocturnoAbierto(emp, fecha, hora, todos, cfg, prog) {
   var ayer = diaDespues(fecha, -1), deAyer = [];
   for (var i = 0; i < todos.length; i++) {
@@ -2992,9 +3005,9 @@ function tramoNocturnoAbierto(emp, fecha, hora, todos, cfg, prog) {
   margen = Math.max(0, Math.min(margen, 360));
   if (1440 + aMin(hora) > fin + margen) return null;
 
-  if (String(ult.tipo) === 'SALIDA') {
-    return String(ult.motivo || '').indexOf(CIERRE_NOCHE) >= 0 ? { yaCerrado: ult } : null;
-  }
+  // Sin esto, la salida de las 00:02 que llega de la cola a media mañana caía en
+  // hoy, antes de la entrada de la mañana, si anoche ya se había corregido.
+  if (String(ult.tipo) === 'SALIDA') return { yaCerrado: ult };
   if (String(ult.tipo) !== 'ENTRADA') return null;
   if (esEntradaNocturna(emp, ayer, horaTexto(ult.hora), cfg, prog)) return null;
   return { fecha: ayer };

@@ -3513,7 +3513,9 @@ async function enviarCola(){
         // manda marcada como diferida para que el servidor la respete.
         const envio = Object.assign({}, item);
         const local = MAR.find(m=>m.cid === item.cid);
-        if(local && local.fecha && local.hora){
+        // La salida de anoche ya va con su hora real: la local dice 23:59 de ayer
+        const deAnoche = String(item.motivo||'').indexOf(CIERRE_NOCHE) >= 0;
+        if(local && local.fecha && local.hora && !deAnoche){
           envio.fecha = local.fecha; envio.hora = local.hora; envio.diferido = true;
         }
         const r = await api('marcar', envio, {timeout:45000});
@@ -4830,6 +4832,9 @@ function entradaNocturna(empId, ms, fechaTurno){
    turno de madrugada de hoy, y no venció el margen de cierre desde el fin de su
    horario de ayer (sin horario, desde la medianoche). El servidor escribe esa
    salida en el día de ayer a las 23:59. Devuelve {fecha, entrada} o null. */
+/* Mismo texto que CIERRE_NOCHE en Codigo.gs: marca la salida de anoche en la cola. */
+const CIERRE_NOCHE = 'cierra el tramo de la noche anterior';
+
 function salidaDeAnoche(emp, ahora){
   ahora = ahora || new Date();
   const hoy = hoyISO(ahora), min = toMin(hhmm(ahora));
@@ -6634,7 +6639,8 @@ async function marcar(){
   }
 
   // La salida del tramo de anoche va a ese día a las 23:59, como la escribe el
-  // servidor. Si no hay conexión, a la cola va la hora real y el servidor decide.
+  // servidor. Si no hay conexión, en el celular queda así, pero a la cola va la
+  // hora real con su motivo, y enviarCola no la reemplaza: el servidor decide.
   const anoche = (tipo==='SALIDA' && !j.entrada && !llegadaRegistrada(emp.id, fecha)) ? salidaDeAnoche(emp, now) : null;
   let ev = tipo==='ENTRADA' ? evaluarEntrada(emp,fecha,hora)
          : anoche ? evaluarSalida(emp, anoche.fecha, '23:59') : evaluarSalida(emp,fecha,hora);
@@ -6746,7 +6752,8 @@ async function marcar(){
       pendiente = true;
       reg.pendiente = true;
       COLA.push(Object.assign({}, datosMarcaje,
-                {confirmar:true, fecha, hora, diferido:true}));
+                {confirmar:true, fecha, hora, diferido:true},
+                anoche ? {motivo:'Salida marcada a las '+hora+' del '+fecha+': '+CIERRE_NOCHE+'. Enviado con retraso'} : {}));
       saveCola();
       MAR.push(reg); saveMar();
     }
