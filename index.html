@@ -547,7 +547,7 @@ function ico(n, extra){
           <input class="input" id="inpId" type="text" inputmode="numeric" placeholder="12345678" autocomplete="off">
         </div>
         <button class="btn" id="btnId">Continuar</button>
-        <div id="idHint" class="hintbox"><span id="idHintIco"></span><span>Tu celular te pedirá permiso para compartir tu ubicación. Toca <b>Permitir</b> — se usa solo para confirmar que estás en la oficina.</span></div>
+        <div id="idHint" class="hintbox"><span id="idHintIco"></span><span>Tu celular te pedirá permiso para compartir tu ubicación. Elige <b>Precisa</b> (no «Aproximada») y toca <b>Permitir</b>: se usa solo para confirmar que estás en la oficina.</span></div>
         <div id="instalar"></div>
       </div>
       <div class="note">
@@ -3660,7 +3660,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-03.2';
+const APP_VERSION = '2026-12-03.3';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -5144,7 +5144,8 @@ function geoDesde(lat, lng, acc, ts){
   return {
     lat, lng, dist:d, precision:prec, ts, sede: sd.id, sedeNombre: sd.nombre,
     estado: d <= sd.radio ? 'dentro' : 'fuera',
-    msg: d <= sd.radio ? (varias ? 'Estás en '+sd.nombre : 'Estás en la oficina')
+    msg: (prec >= 1000 && d > sd.radio) ? 'Ubicación aproximada (±'+(prec/1000).toFixed(1)+' km)' :
+         d <= sd.radio ? (varias ? 'Estás en '+sd.nombre : 'Estás en la oficina')
                        : 'Estás a '+(d>=1000?(d/1000).toFixed(1)+' km':d+' m')+' de '+lugar+(prec ? ' (±'+prec+' m)' : '')
   };
 }
@@ -5215,7 +5216,7 @@ function avisoAproximada(){
   const ios = /iPhone|iPad|iPod/i.test(navigator.userAgent||'');
   const pasos = ios
     ? 'En el iPhone: <b>Ajustes → Privacidad y seguridad → Localización → Safari</b> (o «Sitios web de Safari») y activa <b>Ubicación exacta</b>.'
-    : 'En el celular: <b>Ajustes → Aplicaciones → Chrome → Permisos → Ubicación</b> y activa <b>Usar ubicación precisa</b>.';
+    : 'En el celular: <b>Ajustes → Aplicaciones → Chrome → Permisos → Ubicación</b> y activa <b>Usar ubicación precisa</b>. Si usas la app instalada, revisa lo mismo en <b>Ajustes → Aplicaciones → Asistencia</b>.';
   return '<div class="alert alert-warn" style="text-align:left"><b>Tu celular comparte una ubicación aproximada</b> (±'+
     (GEO.precision>=1000 ? (GEO.precision/1000).toFixed(1)+' km' : GEO.precision+' m')+'), así no se puede saber si estás en la oficina. '+pasos+' Luego vuelve a abrir esta página.</div>';
 }
@@ -6380,9 +6381,9 @@ function pintarBoton(emp){
     } else {
       const sd = GEO.sedeNombre && todasLasSedes().length > 1 ? GEO.sedeNombre : 'la oficina';
       hint.textContent = 'Disponible dentro de '+(CFG.radio||150)+' m de '+sd;
-      al.innerHTML =
+      al.innerHTML = (avisoAproximada() ||
         '<div class="alert alert-bad"><b>Fuera de zona.</b> '+esc(GEO.msg)+'. Acércate para marcar. '+
-        'Si hoy trabajas desde casa, pide el permiso <b>Trabajar desde casa</b>.</div>'+avisoAproximada()+
+        'Si hoy trabajas desde casa, pide el permiso <b>Trabajar desde casa</b>.</div>')+
         '<button class="btn btn-line" id="gpsRetry" style="margin-bottom:14px">Reintentar</button>';
       const r=$('#gpsRetry');
       if(r) r.onclick = ()=>{ GEO.estado='pendiente'; GEO.msg='Obteniendo tu ubicación…'; pintarGps(); pintarBoton(emp); pedirUbicacion(()=>{ pintarGps(); pintarBoton(emp); }, true); };
@@ -6470,7 +6471,7 @@ function ayudaUbicacion(){
     'Mantén pulsado el <b>ícono de la app</b> en tu pantalla',
     'Toca <b>Información de la aplicación</b> (o la ⓘ)',
     'Entra a <b>Permisos</b> → <b>Ubicación</b>',
-    'Elige <b>Permitir</b> (o "Permitir solo mientras se usa la app")',
+    'Elige <b>Permitir</b> (o "Permitir solo mientras se usa la app") y activa <b>Usar ubicación precisa</b>',
     'Vuelve aquí y toca <b>Reintentar</b>'
   ], esAndroid && inst);
 
@@ -6478,19 +6479,20 @@ function ayudaUbicacion(){
     'Toca el <b>candado 🔒</b> junto a la dirección, arriba',
     'Entra a <b>Permisos</b> o <b>Configuración del sitio</b>',
     'Cambia <b>Ubicación</b> a <b>Permitir</b>',
+    'En <b>Ajustes → Aplicaciones → Chrome → Permisos → Ubicación</b>, activa <b>Usar ubicación precisa</b>',
     'Vuelve aquí y toca <b>Reintentar</b>'
   ], esAndroid && !inst);
 
   const iosApp = bloque('🍎 iPhone · app instalada', [
     'Ve a <b>Ajustes</b> del iPhone y baja hasta encontrar <b>Asistencia</b>',
-    'Toca <b>Ubicación</b> y elige <b>Al usar la app</b>',
+    'Toca <b>Ubicación</b>, elige <b>Al usar la app</b> y activa <b>Ubicación exacta</b>',
     'Si no aparece: <b>Ajustes → Privacidad y seguridad → Localización</b> y actívala',
     'Vuelve aquí y toca <b>Reintentar</b>'
   ], esIOS && inst);
 
   const iosSafari = bloque('🍎 iPhone · desde Safari', [
     '<b>Ajustes → Safari → Ubicación</b> y elige <b>Preguntar</b> o <b>Permitir</b>',
-    'Revisa también <b>Ajustes → Privacidad → Localización</b> y que <b>Safari</b> esté activado',
+    'Revisa también <b>Ajustes → Privacidad → Localización → Safari</b>: que esté activado y con <b>Ubicación exacta</b>',
     'Vuelve aquí y toca <b>Reintentar</b>'
   ], esIOS && !inst);
 
