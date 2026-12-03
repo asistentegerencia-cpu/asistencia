@@ -35,14 +35,7 @@ var HOJA = {
 var COLS = {
   mar: ['ts_servidor','id','cid','emp_id','dni','nombre','area','proyecto','fecha','hora','tipo',
         'origen','estado','tardanza','anticipada','lat','lng','dist','fuera_zona','gps',
-        'motivo','registrado_por','dispositivo','equipo','sede',
-        // v27, siempre al final (ver la REGLA más abajo). Vacías mientras los
-        // controles de Config estén apagados; una fila vieja sin ellas se lee igual.
-        //   autor_usuario   → usuario del panel que cargó o corrigió la marca
-        //   revision        → '' | POR_REVISAR | APROBADA | RECHAZADA
-        //   revision_motivo → por qué quedó por revisar (CELULAR_NUEVO, DIFERIDO_TARDE…)
-        //   retraso_min     → minutos entre la hora del celular y la llegada (diferidos)
-        'autor_usuario','revision','revision_motivo','retraso_min'],
+        'motivo','registrado_por','dispositivo','equipo','sede'],
   emp: ['id','nombre','dni','cargo','area','proyecto','tel','email','turno','activo','modalidad','planilla',
         'sede','vac_dias','vac_desde','dias'],
   cfg: ['clave','valor'],
@@ -50,10 +43,7 @@ var COLS = {
   fer: ['fecha','nombre'],
   /* Un celular por persona. Vive en su propia hoja a propósito: si estuviera en
      Personal, cada vez que el panel sube el padrón se borrarían los vínculos. */
-  /* v27 (control de celulares): el celular nuevo espera aprobación de
-     Administración. Columnas al final; una fila sin estado cuenta como APROBADO. */
-  dev: ['emp_id','nombre','dispositivo','desde','liberado_por',
-        'estado','dispositivo_pendiente','pendiente_desde','aprobado_por','aprobado_el'],
+  dev: ['emp_id','nombre','dispositivo','desde','liberado_por'],
   /* Cada señal de suplantación queda escrita aquí, se haya podido mandar el correo
      o no. El correo puede fallar por mil motivos —permisos, cuota, spam— y sin este
      registro un intento no dejaba ningún rastro: se rechazaba y desaparecía. */
@@ -66,10 +56,7 @@ var COLS = {
      posición. Ya pasó dos veces: con 'equipo' en Marcajes y con 'hora_fin' aquí. */
   per: ['ts_servidor','id','emp_id','nombre','tipo','fecha','hora','motivo',
         'estado','resuelto_por','resuelto_el','comentario','hora_fin',
-        'adjunto','visto_jefe','visto_jefe_por','visto_jefe_el','resuelto_usuario',
-        // v27 (control de casa): pedido con menos anticipación de la exigida
-        // (emergencia) y cuántos días hábiles de aviso tuvo.
-        'sin_aviso','dias_aviso'],
+        'adjunto','visto_jefe','visto_jefe_por','visto_jefe_el','resuelto_usuario'],
   /* Horario asignado a una persona para un día concreto. Manda sobre su turno:
      el equipo de ventas se reparte la jornada y cada quien cubre una franja
      distinta, así que el turno fijo no alcanza. */
@@ -86,6 +73,26 @@ var COLS = {
   // Quienes entran al panel con nombre propio. La clave se guarda como huella, nunca tal cual.
   usu: ['usuario','nombre','rol','pass_hash','activo','actualizado','areas','emp_id']
 };
+
+/* v27: columnas de los controles de Config. NO están en COLS a propósito: con los
+   interruptores apagados la hoja no cambia. Se agregan al final, y solo la
+   primera vez que su interruptor se usa (ver colsV27). Una fila vieja sin ellas
+   se lee igual.
+   OJO con la rejilla: una hoja nueva de Google tiene 26 columnas (A a Z) y
+   Marcajes ya usa 25. asegurarColumnas amplía la rejilla antes de escribir y
+   ninguna lectura pide más columnas que las que la hoja tiene. */
+var COLS_V27 = {
+  //   autor_usuario   → usuario del panel que cargó o corrigió la marca
+  //   revision        → '' | POR_REVISAR | APROBADA | RECHAZADA
+  //   revision_motivo → por qué quedó por revisar (CELULAR_NUEVO, DIFERIDO_TARDE…)
+  //   retraso_min     → minutos entre la hora del celular y la llegada (diferidos)
+  mar: ['autor_usuario','revision','revision_motivo','retraso_min'],
+  // pedido de trabajo desde casa con menos anticipación (emergencia) y días de aviso
+  per: ['sin_aviso','dias_aviso'],
+  // el celular nuevo espera aprobación; una fila sin estado cuenta como APROBADO
+  dev: ['estado','dispositivo_pendiente','pendiente_desde','aprobado_por','aprobado_el']
+};
+function colsV27(k) { return COLS[k].concat(COLS_V27[k]); }
 
 /* ══════════════════════════════════════════════════════════════
    ENTRADA HTTP
@@ -379,6 +386,7 @@ function hoja(nombre, cols) {
   var h = ss.getSheetByName(nombre);
   if (!h) {
     h = ss.insertSheet(nombre);
+    asegurarAncho(h, cols.length);
     h.appendRow(cols);
     h.setFrozenRows(1);
     h.getRange(1, 1, 1, cols.length).setFontWeight('bold');
@@ -427,6 +435,18 @@ function filaSegunCab(cab, obj) {
   return out;
 }
 
+/* La rejilla de una hoja de Google trae 26 columnas (A a Z). Pedir un rango más
+   ancho que la rejilla lanza «The coordinates of the range are outside the
+   dimensions of the sheet». Se lee como mucho lo que la hoja tiene y, antes de
+   escribir títulos nuevos, se amplía. */
+function anchoSeguro(h, n) {
+  return Math.max(1, Math.min(Math.max(h.getLastColumn(), n || 1), h.getMaxColumns()));
+}
+function asegurarAncho(h, n) {
+  var max = h.getMaxColumns();
+  if (n > max) h.insertColumnsAfter(max, n - max);
+}
+
 /** Agrega una fila poniendo cada dato en su columna. */
 function anexar(h, nombre, cols, obj) {
   h.appendRow(filaSegunCab(cabDe(nombre, cols), obj));
@@ -438,7 +458,7 @@ function anexar(h, nombre, cols, obj) {
  */
 function asegurarColumnas(nombre, cols) {
   var h = hoja(nombre, cols);
-  var ancho = Math.max(h.getLastColumn(), cols.length);
+  var ancho = anchoSeguro(h, cols.length);
   var cab = h.getRange(1, 1, 1, ancho).getValues()[0].map(function (x) {
     return String(x == null ? '' : x).trim();
   });
@@ -457,6 +477,7 @@ function asegurarColumnas(nombre, cols) {
     var falta = false;
     for (var j = 0; j < cols.length; j++) if (cab[j] !== cols[j]) falta = true;
     if (falta) {
+      asegurarAncho(h, cols.length);
       h.getRange(1, 1, 1, cols.length).setValues([cols]).setFontWeight('bold');
       for (var q = 0; q < cols.length; q++) cab[q] = cols[q];
     }
@@ -473,6 +494,7 @@ function asegurarColumnas(nombre, cols) {
   // al final lo que falte, y queda a la vista para revisarlo a mano.
   var faltan = cols.filter(function (c) { return cab.indexOf(c) < 0; });
   if (faltan.length) {
+    asegurarAncho(h, ancho + faltan.length);
     h.getRange(1, ancho + 1, 1, faltan.length).setValues([faltan]).setFontWeight('bold');
     cab = cab.concat(faltan);
   }
@@ -566,7 +588,7 @@ function filasDesde(nombre, cols, desde) {
   }
   if (!ini) return [];                       // ninguna fila alcanza el periodo
 
-  var ancho = Math.max(h.getLastColumn(), cab.length);
+  var ancho = anchoSeguro(h, cab.length);
   var datos = h.getRange(ini, 1, ultima - ini + 1, ancho).getValues();
   var out = [];
   for (var j = 0; j < datos.length; j++) {
@@ -582,7 +604,7 @@ function filasUltimas(nombre, cols, n) {
   var total = h.getLastRow();
   if (total < 2) return [];
   var desde = Math.max(2, total - n + 1);
-  var ancho = Math.max(h.getLastColumn(), cols.length);
+  var ancho = anchoSeguro(h, cols.length);
   var cab = h.getRange(1, 1, 1, ancho).getValues()[0];
   var datos = h.getRange(desde, 1, total - desde + 1, ancho).getValues();
   var out = [];
@@ -1441,12 +1463,17 @@ function pedirPermiso(p) {
                aviso: 'Ya tienes una solicitud pendiente para ese día.' };
     }
 
+    if (casa) {
+      var errTope2 = topeCasa(emp, fecha, cfgPer, leerPermisosDeHoja());
+      if (errTope2) return { ok: false, motivo: 'tope_casa', error: errTope2 };
+    }
+
     if (p.adjunto && !adjuntoUrl) {
       try { adjuntoUrl = guardarAdjunto(emp, fecha, String(p.adjunto)); }
       catch (e) { return { ok: false, error: 'No se pudo guardar la foto: ' + (e && e.message ? e.message : e) }; }
     }
 
-    var h = asegurarColumnas(HOJA.per, COLS.per);
+    var h = asegurarColumnas(HOJA.per, casa ? colsV27('per') : COLS.per);
     var id = 'P' + new Date().getTime() + Math.floor(Math.random() * 900 + 100);
     anexar(h, HOJA.per, COLS.per, {
       ts_servidor: new Date(), id: id, emp_id: emp.id, nombre: emp.nombre, tipo: tipo,
@@ -1507,7 +1534,7 @@ function registrarJornada(empId, fecha, entrada, salida, motivo, quien, notaFija
 
   var cfg = leerConfig();
   var prog = leerProgramacion();
-  var h = asegurarColumnas(HOJA.mar, COLS.mar);
+  var h = asegurarColumnas(HOJA.mar, usuario ? colsV27('mar') : COLS.mar);
   var yaHay = filasUltimas(HOJA.mar, COLS.mar, 800).filter(function (m) {
     return String(m.emp_id) === String(empId) && fechaTexto(m.fecha) === fecha;
   });
@@ -1556,7 +1583,7 @@ function entradasDelDia(empId, fecha) {
   var h = hoja(HOJA.mar, COLS.mar);
   var total = h.getLastRow();
   if (total < 2) return { h: h, cab: cabDe(HOJA.mar, COLS.mar), filas: [] };
-  var ancho = Math.max(h.getLastColumn(), COLS.mar.length);
+  var ancho = anchoSeguro(h, COLS.mar.length);
   var cab = h.getRange(1, 1, 1, ancho).getValues()[0];
   var desde = Math.max(2, total - 2000 + 1);
   var datos = h.getRange(desde, 1, total - desde + 1, ancho).getValues();
@@ -1605,6 +1632,7 @@ function validarEntradaOlvido(emp, fecha, hora, hoy) {
  */
 function corregirEntrada(empId, fecha, hora, motivo, quien, usuario) {
   if (!empId || !fecha || !hora) return 0;
+  if (usuario) asegurarColumnas(HOJA.mar, colsV27('mar'));
   var d = entradasDelDia(empId, fecha);
   var obs = motivo ? ': ' + motivo : '';
   if (!d.filas.length) {
@@ -1700,7 +1728,7 @@ function resolverPermiso(p) {
     var cMot = cab.indexOf('motivo');
 
     var cfgR = leerConfig();
-    var usu = quien ? quien.usuario : '';
+    var usu = (quien && controlActivo(cfgR, 'controlManuales')) ? quien.usuario : '';
     for (var i = 1; i < datos.length; i++) {
       if (String(datos[i][cId]) === id) {
         // v27: con los controles encendidos, nadie resuelve lo suyo y cada tipo
@@ -2410,18 +2438,41 @@ function celularesPendientes() {
   return out;
 }
 
-/* De quién es ese celular (aprobado o esperando), sin contar a la persona dada. */
+/* De quién es ese celular APROBADO, sin contar a la persona dada. Un celular que
+   otra persona solo tiene «esperando» no la hace dueña: el verdadero dueño podría
+   ser quien marca ahora, y no puede perder las marcas de su cola. */
 function duenoDeCelular(cels, deviceId, salvo) {
   for (var eid in cels) {
     if (!cels.hasOwnProperty(eid) || eid === String(salvo)) continue;
-    if (cels[eid].disp === deviceId || cels[eid].pend === deviceId) return eid;
+    if (cels[eid].disp === deviceId) return eid;
   }
   return '';
 }
 
+/* Quién más lo tiene esperando (para avisarlo), sin contar a la persona dada. */
+function esperandoPorOtro(cels, deviceId, salvo) {
+  for (var eid in cels) {
+    if (!cels.hasOwnProperty(eid) || eid === String(salvo)) continue;
+    if (cels[eid].pend === deviceId) return eid;
+  }
+  return '';
+}
+
+function nombreDeEmp(emps, id, cels) {
+  for (var q = 0; q < emps.length; q++) if (emps[q].id === id) return emps[q].nombre;
+  return (cels && cels[id] && cels[id].nombre) || id;
+}
+
+/* Con el control apagado: ¿ese celular es el que esta persona tiene esperando? */
+function celularEsperando(empId, deviceId) {
+  if (!deviceId) return false;
+  var c = leerCelulares()[String(empId)];
+  return !!(c && c.pend && c.pend === deviceId);
+}
+
 /* Escribe solo los campos dados de la fila de esa persona; los demás se conservan. */
 function guardarCelular(emp, campos) {
-  var h = asegurarColumnas(HOJA.dev, COLS.dev);
+  var h = asegurarColumnas(HOJA.dev, colsV27('dev'));
   var datos = h.getDataRange().getValues();
   var cab = datos[0].map(function (x) { return String(x == null ? '' : x).trim(); });
   var cEmp = cab.indexOf('emp_id');
@@ -2451,16 +2502,24 @@ function controlCelular(emp, emps, deviceId, p, cfg, cuando) {
   if (mio.disp && mio.disp === deviceId) return {};
   var dueno = duenoDeCelular(cels, deviceId, emp.id);
   if (dueno) {
-    var otroNombre = '';
-    for (var q = 0; q < emps.length; q++) if (emps[q].id === dueno) otroNombre = emps[q].nombre;
-    otroNombre = otroNombre || (cels[dueno] && cels[dueno].nombre) || dueno;
-    return { rechazo: rechazoCelularAjeno(emp, otroNombre, p, cfg, cuando) };
+    var otroNombre = nombreDeEmp(emps, dueno, cels);
+    avisarCelularAjeno(emp, otroNombre, p, cfg, cuando);
+    return { rechazo: respuestaCelularAjeno(emp, otroNombre) };
   }
-  return { nuevo: { deviceId: deviceId, tenia: mio.disp, yaEsperaba: mio.pend === deviceId, reemplaza: mio.pend && mio.pend !== deviceId } };
+  var otro = esperandoPorOtro(cels, deviceId, emp.id);
+  return { nuevo: { deviceId: deviceId, tenia: mio.disp, yaEsperaba: mio.pend === deviceId, reemplaza: mio.pend && mio.pend !== deviceId,
+                    esperaOtro: otro ? nombreDeEmp(emps, otro, cels) : '' } };
 }
 
-/* Celular de otra persona: rechazo definitivo, con alerta y correo. */
-function rechazoCelularAjeno(emp, otroNombre, p, cfg, cuando) {
+/* Celular APROBADO de otra persona: rechazo definitivo (la app vieja lo explica y
+   lo saca de la cola), con alerta y correo. */
+function respuestaCelularAjeno(emp, otroNombre) {
+  return { ok: false, motivo: 'otro_dispositivo',
+           error: 'Este celular es el de ' + otroNombre + '. Marca desde tu propio celular.',
+           nombre: emp.nombre };
+}
+
+function avisarCelularAjeno(emp, otroNombre, p, cfg, cuando) {
   var envio = avisarPorCorreo(cfg, 'Intento de marcar desde el celular de otra persona',
     emp.nombre + ' intentó marcar desde el celular de ' + otroNombre + '.\n\n' +
     'Fecha: ' + ahoraISO().fecha + ' ' + ahoraISO().hora + (cuando ? '\nMarcado en el celular: ' + cuando : '') + '\n' +
@@ -2469,9 +2528,6 @@ function rechazoCelularAjeno(emp, otroNombre, p, cfg, cuando) {
   registrarAlerta('MARCAJE RECHAZADO · celular de otra persona', emp,
     'Intentó marcar desde el celular de ' + otroNombre + (cuando ? ' (enviado con retraso, marcado ' + cuando + ')' : '') +
     '. Rechazado.', p, envio);
-  return { ok: false, motivo: 'otro_dispositivo',
-           error: 'Este celular es el de ' + otroNombre + '. Marca desde tu propio celular.',
-           nombre: emp.nombre };
 }
 
 /* Deja el celular esperando aprobación. Se llama DESPUÉS de escribir la marca,
@@ -2485,6 +2541,10 @@ function guardarCelularNuevo(emp, nuevo) {
 /* El correo y la alerta del celular nuevo, ya fuera del candado. Una sola vez:
    las marcas siguientes desde el mismo celular no vuelven a avisar. */
 function avisarCelularNuevo(emp, nuevo, p, cfg) {
+  if (nuevo.compartidoCon) {
+    registrarAlerta('UN CELULAR, VARIAS PERSONAS', emp, 'Marcó desde un celular que no es el suyo aprobado y que hoy ya marcó por: ' +
+      nuevo.compartidoCon + '. Se registró POR REVISAR.', p, '');
+  }
   if (nuevo.yaEsperaba) return;
   var envio = avisarPorCorreo(cfg, 'Celular nuevo por aprobar',
     emp.nombre + ' marcó desde un celular nuevo' + (nuevo.tenia ? ' (ya tenía otro aprobado)' : '') + '.\n\n' +
@@ -2493,6 +2553,7 @@ function avisarCelularNuevo(emp, nuevo, p, cfg) {
     'La marca se guardó POR REVISAR. Apruébalo o recházalo en el panel.');
   registrarAlerta('CELULAR NUEVO POR APROBAR', emp,
     'Marcó desde un celular nuevo' + (nuevo.reemplaza ? ' (reemplaza a otro que esperaba)' : '') +
+    (nuevo.esperaOtro ? ' (también lo tiene esperando ' + nuevo.esperaOtro + ')' : '') +
     '. La marca quedó por revisar.', p, envio);
 }
 
@@ -2511,6 +2572,7 @@ function resolverCelular(p) {
   for (var i = 0; i < emps.length; i++) if (emps[i].id === empId) emp = emps[i];
   if (!emp) return { ok: false, error: 'No encontramos a esa persona.' };
   var x = usuarioDe(p);
+  if (!x || !x.empId) return { ok: false, motivo: 'no_autorizado', error: MSG_SIN_VINCULO };
   if (mismaPersona(x, emp)) return { ok: false, motivo: 'no_autorizado', error: 'No puedes aprobar tu propio celular.' };
   var firma = firmaDe(x);
   var lock = LockService.getScriptLock();
@@ -2637,7 +2699,9 @@ function marcar(p) {
             p, envio2);
         }
         registrarDispositivo(emp, deviceId);          // primer marcaje: queda vinculado
-      } else if (suyo !== deviceId) {
+      } else if (suyo !== deviceId && !celularEsperando(emp.id, deviceId)) {
+        // (v27: el celular que quedó esperando aprobación mientras controlCelulares
+        // estuvo encendido sigue siendo de esa persona aunque se apague el control)
         var envio1 = avisarPorCorreo(cfg, 'Intento de marcar desde otro celular',
           emp.nombre + ' intentó marcar desde un celular que no es el suyo.\n\n' +
           'Fecha: ' + ahoraISO().fecha + ' ' + ahoraISO().hora + '\n' +
@@ -2652,6 +2716,11 @@ function marcar(p) {
                  nombre: emp.nombre };
       }
     }
+
+    // La hoja se prepara antes de leerla (marTodos) y de hacer cola. Las columnas
+    // v27 solo se agregan si algún control que las usa está encendido.
+    var usaColsV27 = ctlCel || ctlManual || controlActivo(cfg, 'controlDiferidos');
+    var hMar = asegurarColumnas(HOJA.mar, usaColsV27 ? colsV27('mar') : COLS.mar);
 
     // --- Un mismo celular marcando por varias personas el mismo día ---
     // Es la señal más clara de que alguien está marcando por un compañero.
@@ -2674,17 +2743,18 @@ function marcar(p) {
       for (var k in otros) if (otros.hasOwnProperty(k)) nombres.push(otros[k]);
 
       if (nombres.length) {
-        // v27: un celular que no es el aprobado de esta persona y que hoy ya marcó
-        // por otra es el celular de otra persona: se rechaza sin excepción (y
-        // confirmar, que la cola manda siempre, ya no sirve). Si es SU celular
+        // v27: un celular que no es el aprobado de nadie y que hoy ya marcó por otra
+        // persona no se rechaza (podría ser el verdadero dueño, con marcas en su
+        // cola): se guarda POR_REVISAR, sin preguntar, con alerta. Si es SU celular
         // aprobado, sigue lo de siempre: confirmar y aviso.
-        if (ctlCel && celularNuevo) return rechazoCelularAjeno(emp, nombres.join(', '), p, cfg, marcadoEn);
-        if (!p.confirmar) {
+        if (ctlCel && celularNuevo) celularNuevo.compartidoCon = nombres.join(', ');
+        else if (!p.confirmar) {
           return { ok: false, motivo: 'celular_compartido',
                    requiereConfirmar: true,
                    otros: nombres,
                    error: 'Este celular ya marcó hoy por ' + nombres.join(', ') + '.' };
         }
+        if (!(ctlCel && celularNuevo)) {
         var envio3 = avisarPorCorreo(cfg, 'Un celular marcó por varias personas',
           'Se registró un marcaje de ' + emp.nombre + ' desde un celular que hoy ya había\n' +
           'marcado por: ' + nombres.join(', ') + '\n\n' +
@@ -2696,6 +2766,7 @@ function marcar(p) {
         registrarAlerta('UN CELULAR, VARIAS PERSONAS', emp,
           'Marcó desde un celular que hoy ya había marcado por: ' + nombres.join(', ') +
           '. Confirmó en pantalla y se registró.', p, envio3);
+        }
       }
     }
 
@@ -2722,6 +2793,7 @@ function marcar(p) {
     // de hoy sin GPS). Fuera de eso se registra como una marca normal.
     var ctlDif = controlActivo(cfg, 'controlDiferidos');
     var revision = [], retrasoMin = '';
+    if (autorManual && autorManual.revision) revision.push(autorManual.revision);
     if (ctlDif && p.origen === 'DECLARADO' &&
         !(String(p.tipo || '').toUpperCase() === 'SALIDA' && !!p.fecha && String(p.fecha) < t.fecha)) {
       p.origen = 'APP';
@@ -2750,6 +2822,17 @@ function marcar(p) {
       if (retrasoMin === '') revision.push('DIFERIDO_ILEGIBLE');
       else if (retrasoMin > numeroCfg(cfg, 'diferidoHorasMax', 12, true) * 60) revision.push('DIFERIDO_TARDE');
     }
+    // DECLARADO (salida de un día pasado): el mismo plazo de 15 días que un
+    // diferido y, si llega con más de diferidoHorasMax de retraso, por revisar.
+    if (ctlDif && p.origen === 'DECLARADO') {
+      var limiteD = new Date(new Date(t.fecha + 'T12:00:00').getTime() - 15 * 86400000);
+      if (fecha < Utilities.formatDate(limiteD, TZ, 'yyyy-MM-dd')) {
+        fecha = t.fecha; hora = t.hora; revision.push('DIFERIDO_VIEJO');
+      }
+      retrasoMin = minutosDeRetraso(fecha, hora, t);
+      if (retrasoMin === '') revision.push('DIFERIDO_ILEGIBLE');
+      else if (retrasoMin > numeroCfg(cfg, 'diferidoHorasMax', 12, true) * 60) revision.push('DECLARADO_TARDE');
+    }
 
     var tipo = String(p.tipo || '').toUpperCase() === 'SALIDA' ? 'SALIDA' : 'ENTRADA';
     // asegurarColumnas y no hoja(): si el modelo de datos ganó una columna nueva,
@@ -2766,11 +2849,12 @@ function marcar(p) {
     // reconoce porque la hora del celular borra una tardanza que la de llegada sí
     // tendría. No se rechaza: queda por revisar.
     if (ctlDif && diferido && tipo === 'ENTRADA' && fecha === t.fecha && revision.indexOf('DIFERIDO_TARDE') < 0 &&
-        retrasoMin !== '' && retrasoMin > numeroCfg(cfg, 'diferidoMinRevisar', 20, false)) {
+        retrasoMin !== '' && retrasoMin > minutosParaRevisar(cfg)) {
       var evLlegada = evaluarEntrada(emp, t.fecha, t.hora, cfg, prog);
       if ((evLlegada.tardanza || 0) > (ev.tardanza || 0)) revision.push('DIFERIDO_HORA');
     }
     if (celularNuevo) revision.push('CELULAR_NUEVO');
+    if (celularNuevo && celularNuevo.compartidoCon) revision.push('CELULAR_COMPARTIDO');
     // Se mide contra la sede más cercana de las que le corresponden a la persona
     // (oficina, fundo o cualquiera). Sin sedes adicionales, es la oficina de siempre.
     var ubic = ubicacionEnSedes(emp, cfg, p.lat, p.lng);
@@ -2826,7 +2910,6 @@ function marcar(p) {
     var lock = LockService.getScriptLock();
     // La hoja y sus columnas se preparan antes: es una lectura de la cabecera y
     // no tiene por qué hacer cola.
-    var hMar = asegurarColumnas(HOJA.mar, COLS.mar);
     var despues = null;   // correos y alertas que no tienen por qué hacer cola
 
     lock.waitLock(30000);
@@ -2898,6 +2981,26 @@ function marcar(p) {
                x.fecha === fecha && x.estado !== 'RECHAZADO';
       });
       if (!tieneEntrada) return { ok: false, error: 'No hay una entrada registrada hoy.', motivo: 'sin_entrada' };
+    }
+
+    // v27: lo que se decidió del celular fuera del candado puede haber cambiado
+    // (Administración aprobó ese celular para otra persona mientras tanto, u otra
+    // marca de esta persona ya lo dejó esperando). Se vuelve a mirar aquí.
+    if (ctlCel && celularNuevo) {
+      var celsAhora = leerCelulares();
+      var mioAhora = celsAhora[emp.id] || { disp: '', pend: '' };
+      if (mioAhora.disp === celularNuevo.deviceId) {
+        celularNuevo = null;
+        revision = revision.filter(function (c) { return c !== 'CELULAR_NUEVO' && c !== 'CELULAR_COMPARTIDO'; });
+      } else {
+        var duenoAhora = duenoDeCelular(celsAhora, celularNuevo.deviceId, emp.id);
+        if (duenoAhora) {
+          var nomAhora = nombreDeEmp(emps, duenoAhora, celsAhora);
+          despues = avisarCelularAjeno.bind(null, emp, nomAhora, p, cfg, marcadoEn);
+          return respuestaCelularAjeno(emp, nomAhora);
+        }
+        celularNuevo.yaEsperaba = mioAhora.pend === celularNuevo.deviceId;
+      }
     }
 
     // La programación del día manda sobre el turno: sin esto, alguien programado
@@ -2979,7 +3082,8 @@ function borrarMarcajes(p, amb) {
   // una marca y no dejaba rastro. Encendido, queda en Alertas quién borró qué, y
   // nadie borra lo suyo.
   var ctlBorrar = controlActivo(leerConfig(), 'controlManuales');
-  var quienBorra = ctlBorrar ? usuarioDe(p) : null;
+  var quienBorra = ctlBorrar ? quienPide(p) : null;
+  if (ctlBorrar && (!quienBorra || !quienBorra.empId)) return { ok: false, motivo: 'no_autorizado', error: MSG_SIN_VINCULO };
   var propias = 0, rastro = [];
 
   var lock = LockService.getScriptLock();
@@ -3227,6 +3331,16 @@ function quienPide(p) {
   return null;
 }
 
+/* ¿Hay algún control encendido? Con alguno, aprobar o cargar exige un usuario
+   vinculado a su colaborador: sin ese vínculo «nunca lo propio» no se puede
+   comprobar (el nombre no alcanza). */
+function algunControl(cfg) {
+  return ['controlCelulares', 'controlManuales', 'controlCasa', 'controlDiferidos']
+    .some(function (k) { return controlActivo(cfg, k); });
+}
+var MSG_SIN_VINCULO = 'Tu usuario no está vinculado a tu colaborador. Pide a Administración que lo vincule ' +
+                      '(Configuración → Usuarios → «Es este colaborador») para poder aprobar o cargar marcas.';
+
 function firmaDe(x) { return x ? x.nombre + ' (' + x.usuario + ')' : 'clave general'; }
 function esAdministrador(x) { return !!x && x.rol === 'admin'; }
 function apruebaPorRol(x) { return !!x && (x.rol === 'admin' || x.rol === 'permisos'); }
@@ -3284,29 +3398,32 @@ function motivoManual(p) {
     item = codigoDeMotivo(txt);
     if (item && !detalle) detalle = txt.slice(item.texto.length).replace(/^[\s:.,;]+/, '');
   }
+  // Lo que no encaja no se rechaza: se guarda y queda POR_REVISAR con la razón.
+  // Así una marca cargada por quien sí puede nunca se pierde (el panel la manda
+  // a su cola si falla, y un rechazo la borraría de ahí en silencio).
   if (!item) {
-    return { error: 'Elige el motivo de la lista: ' + MOTIVOS_MANUAL.map(function (m) { return m.texto; }).join(', ') +
-                    ' (con detalle). El trabajo desde casa no se carga a mano: va con el permiso «Trabajar desde casa».' };
+    var libre = String(p.motivo || '').trim().replace(/\s+/g, ' ').slice(0, 200);
+    return { codigo: '', texto: libre || '(sin motivo)',
+             revision: RE_CASA.test(sinTildes(libre)) ? 'MOTIVO_CASA' : 'MOTIVO_FUERA_DE_LISTA' };
   }
   detalle = detalle.slice(0, 200);
-  if (item.conDetalle && detalle.length < 10) return { error: 'Con «Otro», escribe el detalle (al menos 10 letras).' };
-  if (RE_CASA.test(sinTildes(detalle))) {
-    return { error: 'El trabajo desde casa no se carga como marca manual: va con el permiso «Trabajar desde casa».' };
-  }
-  return { codigo: item.codigo, texto: item.texto + (detalle ? ': ' + detalle : '') };
+  var texto = item.texto + (detalle ? ': ' + detalle : '');
+  if (item.conDetalle && detalle.length < 10) return { codigo: item.codigo, texto: texto, revision: 'MOTIVO_SIN_DETALLE' };
+  if (RE_CASA.test(sinTildes(detalle))) return { codigo: item.codigo, texto: texto, revision: 'MOTIVO_CASA' };
+  return { codigo: item.codigo, texto: texto };
 }
 
 /* Las reglas de la marca manual del panel. {nombre, usuario, motivo} o {error}. */
 function controlManual(p, emp, cfg) {
   var x = quienPide(p);
   if (!x) return { error: 'Para cargar una marca a mano entra al panel con tu usuario.' };
+  if (!x.empId) return { error: MSG_SIN_VINCULO };
   if (mismaPersona(x, emp)) return { error: 'No puedes cargar tu propia asistencia. La tiene que cargar otra persona.' };
   if (!autorizadoPorLista(cfg, 'manualUsuarios', x, emp, esAdministrador)) {
     return { error: 'Tu usuario no está autorizado para cargar marcas a mano.' };
   }
   var m = motivoManual(p);
-  if (m.error) return m;
-  return { nombre: x.nombre, usuario: x.usuario, motivo: m.texto, codigo: m.codigo };
+  return { nombre: x.nombre, usuario: x.usuario, motivo: m.texto, codigo: m.codigo, revision: m.revision || '' };
 }
 
 /* ── Permisos con control (controlManuales y controlCasa) ── */
@@ -3331,9 +3448,12 @@ function tieneJefe(emp) {
 function controlResolver(cfg, p, tipo, decision, emp, vistoJefe) {
   var ctlMan = controlActivo(cfg, 'controlManuales') && TIPOS_CON_MARCA.indexOf(tipo) >= 0 && decision === 'APROBADO';
   var ctlCasa = controlActivo(cfg, 'controlCasa') && tipo === 'CASA';
-  if (!ctlMan && !ctlCasa) return '';
+  var vinculo = decision === 'APROBADO' && algunControl(cfg);
+  if (!ctlMan && !ctlCasa && !vinculo) return '';
   var x = quienPide(p);
   if (!x) return 'Para resolver este permiso entra al panel con tu usuario.';
+  if (vinculo && !x.empId) return MSG_SIN_VINCULO;
+  if (!ctlMan && !ctlCasa) return mismaPersona(x, emp) ? 'No puedes resolver tu propio permiso. Lo tiene que resolver otra persona.' : '';
   if (mismaPersona(x, emp)) return 'No puedes resolver tu propio permiso. Lo tiene que resolver otra persona.';
   if (ctlMan && !autorizadoPorLista(cfg, 'manualUsuarios', x, emp, esAdministrador)) {
     return 'Aprobar este permiso escribe marcas en la asistencia, y eso solo lo hace quien carga las marcas manuales.';
@@ -3359,7 +3479,7 @@ function puedeResolverPorLista(p) {
   var ctlCasa = controlActivo(cfg, 'controlCasa'), ctlMan = controlActivo(cfg, 'controlManuales');
   if (!ctlCasa && !ctlMan) return false;
   var x = usuarioDe(p);
-  if (!x || x.rol === 'servicio') return false;
+  if (!x || x.rol === 'servicio' || !x.empId) return false;
   var id = String(p.id || '');
   var per = leerPermisos().filter(function (q) { return q.id === id; })[0];
   if (!per) return false;
@@ -3402,21 +3522,25 @@ function reglaCasa(emp, fecha, hoy, p, cfg) {
     }
     sinAviso = true;
   }
-  var tope = numeroCfg(cfg, 'casaTopeMes', 0, false);
-  if (tope > 0) {
-    var mes = fecha.slice(0, 7), usados = {};
-    leerPermisos().forEach(function (x) {
-      if (String(x.empId) === String(emp.id) && x.tipo === 'CASA' && x.estado !== 'RECHAZADO' &&
-          x.fecha.slice(0, 7) === mes && x.fecha !== fecha) usados[x.fecha] = true;
-    });
-    var n = Object.keys(usados).length;
-    if (n >= tope) {
-      return { motivo: 'tope_casa',
-               error: 'Ya tienes ' + n + ' día(s) desde casa en ' + mes + ' y el tope del mes es ' + tope + '. Habla con RR.HH.' };
-    }
-  }
+  var errTope = topeCasa(emp, fecha, cfg, leerPermisos());
+  if (errTope) return { motivo: 'tope_casa', error: errTope };
   return { sinAviso: sinAviso, dias: dias, minimo: minimo,
            aviso: sinAviso ? 'Quedó como pedido sin aviso: tiene menos de ' + minimo + ' días hábiles de anticipación.' : '' };
+}
+
+/* '' o el error si con este día pasa el tope del mes (casaTopeMes; 0 = sin tope).
+   Se mira dos veces: antes, para responder rápido, y dentro del candado con la
+   hoja recién leída, para que dos pedidos a la vez no pasen el tope. */
+function topeCasa(emp, fecha, cfg, permisos) {
+  var tope = numeroCfg(cfg, 'casaTopeMes', 0, false);
+  if (!(tope > 0)) return '';
+  var mes = fecha.slice(0, 7), usados = {};
+  permisos.forEach(function (x) {
+    if (String(x.empId) === String(emp.id) && x.tipo === 'CASA' && x.estado !== 'RECHAZADO' &&
+        x.fecha.slice(0, 7) === mes && x.fecha !== fecha) usados[x.fecha] = true;
+  });
+  var n = Object.keys(usados).length;
+  return n >= tope ? 'Ya tienes ' + n + ' día(s) desde casa en ' + mes + ' y el tope del mes es ' + tope + '. Habla con RR.HH.' : '';
 }
 
 /* Correo a quien aprueba (su colaborador vinculado) y a Gerencia (correoGerencia).
@@ -3455,6 +3579,15 @@ function avisarCasa(cfg, emp, fecha, motivo, casa) {
 
 /* ── Marcas por revisar (controlDiferidos y controlCelulares) ── */
 
+/* Desde cuántos minutos de retraso se compara con la hora de llegada. Nunca más
+   que la tolerancia: si no, atrasar el reloj menos que ese margen borraría una
+   tardanza sin que nadie lo revise. */
+function minutosParaRevisar(cfg) {
+  var tol = Number(cfg.tolerancia);
+  if (isNaN(tol) || tol < 0) tol = 10;
+  return Math.min(numeroCfg(cfg, 'diferidoMinRevisar', tol, false), tol);
+}
+
 /* Minutos entre la hora del celular (fecha + hora) y la llegada. '' si ilegible. */
 function minutosDeRetraso(fecha, hora, t) {
   var f = fechaTexto(fecha), h = String(hora || '');
@@ -3470,7 +3603,12 @@ var TEXTO_REVISION = {
   DIFERIDO_HORA: 'enviado con {m} min de retraso y con la hora de llegada tendría tardanza',
   DIFERIDO_FUTURO: 'la hora del celular iba adelantada, vale la hora de llegada',
   DIFERIDO_VIEJO: 'llegó con más de 15 días de retraso, vale la hora de llegada',
-  DIFERIDO_ILEGIBLE: 'no se pudo leer la hora del celular'
+  DIFERIDO_ILEGIBLE: 'no se pudo leer la hora del celular',
+  DECLARADO_TARDE: 'salida declarada con {h} h de retraso',
+  CELULAR_COMPARTIDO: 'ese celular ya marcó hoy por otra persona',
+  MOTIVO_FUERA_DE_LISTA: 'motivo fuera de la lista',
+  MOTIVO_SIN_DETALLE: '«Otro» sin detalle suficiente',
+  MOTIVO_CASA: 'el motivo habla de trabajo desde casa (va con el permiso «Trabajar desde casa»)'
 };
 
 function textoRevision(rev, retrasoMin) {
@@ -3484,7 +3622,7 @@ function textoRevision(rev, retrasoMin) {
 function marcasRecientes(n) {
   var h = asegurarColumnas(HOJA.mar, COLS.mar);
   var total = h.getLastRow();
-  var ancho = Math.max(h.getLastColumn(), COLS.mar.length);
+  var ancho = anchoSeguro(h, COLS.mar.length);
   var cab = h.getRange(1, 1, 1, ancho).getValues()[0].map(function (x) { return String(x == null ? '' : x).trim(); });
   if (total < 2) return { h: h, cab: cab, filas: [] };
   var desde = Math.max(2, total - n + 1);
@@ -3530,6 +3668,7 @@ function revisarMarcas(p) {
   if (!ids.length) return { ok: false, error: 'Indica qué marcas revisar.' };
   if (decision !== 'APROBADA' && decision !== 'RECHAZADA') return { ok: false, error: 'La decisión debe ser APROBADA o RECHAZADA.' };
   var x = quienPide(p);
+  if (!x || !x.empId) return { ok: false, motivo: 'no_autorizado', error: MSG_SIN_VINCULO };
   var firma = firmaDe(x);
   var emps = leerPersonal(), cfg = leerConfig(), prog = leerProgramacion();
   var lock = LockService.getScriptLock();
