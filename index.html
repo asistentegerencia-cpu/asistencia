@@ -3128,7 +3128,8 @@ function motivoSinMarca(p){
   const t = tipoReal(p);
   const m = t.marca ? String(p.motivo||'').slice(t.marca.length).trim() : String(p.motivo||'');
   // El rango "(del … al …)" solo sirve para agrupar: las fechas ya se muestran aparte
-  return m.replace(/\s*\(del [0-9/]+ al [0-9/]+\)$/, '');
+  // «[Sin aviso] » lo antepone el servidor (v27); se muestra como etiqueta aparte
+  return m.replace(/^\[Sin aviso\]\s*/, '').replace(/\s*\(del [0-9/]+ al [0-9/]+\)$/, '');
 }
 
 /* En el tablero del día no cabe "Trabajar desde casa" dentro de una etiqueta, y
@@ -3546,6 +3547,8 @@ async function sincronizarArranque(){
   if(Array.isArray(r.emp) && r.emp.length){ EMP = r.emp; saveEmp(); }
   if(Array.isArray(r.aus)){ AUS = r.aus; saveAus(); }
   if(r.dispositivos && typeof r.dispositivos === 'object') DISP = r.dispositivos;
+  // v27: celulares nuevos que esperan aprobación (solo llega con el control encendido)
+  CEL_PEND = (r.celularesPendientes && typeof r.celularesPendientes === 'object') ? r.celularesPendientes : {};
   if(Array.isArray(r.alertas)) ALERTAS = r.alertas;
   if(Array.isArray(r.permisos)) PERMISOS = r.permisos;
   if(Array.isArray(r.jefes)) JEFES = r.jefes;
@@ -3559,6 +3562,7 @@ async function sincronizarArranque(){
   }
   DISP_FILAS = (typeof r.dispositivosFilas === 'number') ? r.dispositivosFilas : null;
   if(r.cfg) CFG.tieneCorreoAlertas = !!r.cfg.tieneCorreoAlertas;
+  if(r.cfg) leerControles(r.cfg);
   if(r.cfg){
     // El servidor manda en las reglas del negocio; lo del equipo se queda local
     ['turnos','feriados','tolerancia','umbralGrave','lat','lng','radio','gpsModo','sabadosTrabajados','domingosTrabajados',
@@ -3582,6 +3586,74 @@ function limpiarFueraDeArea(){
   AUS = AUS.filter(a=>ids.has(a.empId)); saveAus();
   ALERTAS = ALERTAS.filter(a=>ids.has(a.empId));
 }
+
+/* ---- Controles de marcas (servidor v27) ----
+   Cada control tiene su interruptor en la hoja Config y viene apagado. El panel
+   los lee del arranque y solo muestra lo nuevo con su interruptor encendido: con
+   todo apagado se ve y funciona como siempre. Viven aparte de CFG a propósito,
+   así los demás guardados de Configuración no los mandan (el servidor conserva lo
+   que no llega) y solo los cambia la sección «Controles de marcas». */
+const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlDiferidos','servicioN8n',
+  'manualUsuarios','aprobadoresSuplentes','casaAprobadores','casaDiasAnticipacion','casaJefe','casaTopeMes',
+  'correoGerencia','diferidoHorasMax','diferidoMinRevisar'];
+let CTL = {};          // lo que mandó el servidor (las listas de usuarios y correos, solo a administración)
+let CEL_PEND = {};     // {empId: {pend, desde, tenia}}: celulares nuevos esperando aprobación
+function leerControles(cfg){
+  CTL = {};
+  CLAVES_CTL.forEach(k=>{ const v = cfg[k]; if(v !== undefined && v !== null && String(v) !== '') CTL[k] = v; });
+}
+/* Igual que el servidor: encendido solo con true, SI, sí o 1 */
+function ctlOn(k){
+  const v = String(CTL[k] == null ? '' : CTL[k]).trim().toLowerCase();
+  return v === 'true' || v === 'si' || v === 'sí' || v === '1';
+}
+const algunCtl = ()=>['controlCelulares','controlManuales','controlCasa','controlDiferidos'].some(ctlOn);
+/* Días hábiles para pedir trabajo desde casa (casaDiasAnticipacion, 2 si no está) */
+function minimoCasa(){
+  const v = CTL.casaDiasAnticipacion, n = Number(v);
+  return (v === undefined || v === '' || isNaN(n) || n < 0) ? 2 : n;
+}
+/* Días hábiles (lunes a viernes, sin feriados) ESTRICTAMENTE entre hoy y la fecha,
+   la misma cuenta del servidor: pedido el lunes, para el jueves hay 2. */
+function diasHabilesEntre(desde, hasta){
+  let n = 0, d = diaISO(desde, 1), vueltas = 0;
+  while(d < hasta && vueltas++ < 400){
+    const dow = new Date(d+'T12:00:00').getDay();
+    if(dow !== 0 && dow !== 6 && !esFeriado(d)) n++;
+    d = diaISO(d, 1);
+  }
+  return n;
+}
+/* La lista cerrada de motivos de una marca manual. Trabajar desde casa no está:
+   eso va solo con el permiso «Trabajar desde casa». */
+const MOTIVOS_MANUAL = [
+  {codigo:'OLVIDO',        texto:'Olvidó marcar'},
+  {codigo:'FALLA_CELULAR', texto:'Falla del celular'},
+  {codigo:'FALLA_APP',     texto:'Falla de la app o del servidor'},
+  {codigo:'SIN_SENAL',     texto:'Sin señal o sin internet'},
+  {codigo:'OTRO',          texto:'Otro', conDetalle:true}
+];
+const RE_CASA = /\b(casa|home ?office|teletrabaj\w*|remot[oa]s?|domicilio)\b/i;
+/* Por qué quedó una marca por revisar, en palabras */
+const RAZON_REVISION = {
+  CELULAR_NUEVO:'Celular nuevo, pendiente de aprobación',
+  CELULAR_COMPARTIDO:'Ese celular ya marcó hoy por otra persona',
+  DIFERIDO_TARDE:'Enviada con muchas horas de retraso; vale la hora del celular',
+  DIFERIDO_HORA:'Enviada con retraso; con la hora de llegada tendría tardanza',
+  DIFERIDO_FUTURO:'La hora del celular iba adelantada; vale la hora de llegada',
+  DIFERIDO_VIEJO:'Llegó con más de 15 días de retraso; vale la hora de llegada',
+  DIFERIDO_ILEGIBLE:'No se pudo leer la hora del celular',
+  DECLARADO_TARDE:'Salida declarada con muchas horas de retraso',
+  MOTIVO_FUERA_DE_LISTA:'Marca manual con un motivo fuera de la lista',
+  MOTIVO_SIN_DETALLE:'Marca manual «Otro» sin detalle suficiente',
+  MOTIVO_CASA:'Marca manual que habla de trabajo desde casa'
+};
+function razonesRevision(m){
+  return String(m.revisionMotivo||'').split(',').filter(Boolean).map(c=>RAZON_REVISION[c] || c);
+}
+/* Alertas que no son señales de suplantación: avisos de los controles */
+const ALERTAS_INFORMATIVAS = ['CELULAR NUEVO POR APROBAR','CELULAR APROBADO','CELULAR RECHAZADO','CELULAR LIBERADO',
+                              'MARCAS BORRADAS','CASA SIN AVISO'];
 
 /* ---- Empujar al servidor lo que se edita en el panel ----
    Sin esto, el padrón y la configuración se guardan solo en este navegador y la
@@ -3660,7 +3732,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-10-30.1';
+const APP_VERSION = '2026-12-04.1';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -5957,6 +6029,11 @@ function solicitarPermiso(emp, tipoInicial, pre){
     '<div class="frow" id="pkFotoBox" style="display:none"><div><label>Foto del certificado médico (obligatoria)</label>'+
       '<input type="file" id="pkFoto" accept="image/*" capture="environment"></div></div>'+
     '<p id="pkSaldo" style="font-size:12.5px;margin:0 0 6px;display:none"></p>'+
+    // v27 (controlCasa): la regla de anticipación y, si no llega, la opción de emergencia
+    '<p id="pkCasa" style="font-size:12.5px;margin:0 0 6px;line-height:1.5;display:none"></p>'+
+    '<label id="pkEmerBox" style="display:none;gap:8px;align-items:flex-start;margin:4px 0 6px;font-size:13.5px;line-height:1.45;cursor:pointer">'+
+      '<input type="checkbox" id="pkEmer" style="margin-top:3px;width:18px;height:18px;flex:none">'+
+      '<span>Es una emergencia: enviarlo igual. Quedará registrado como pedido <b>sin aviso</b>.</span></label>'+
     '<div style="display:flex;gap:10px;margin-top:16px">'+
       '<button class="btn btn-line" id="pkX">Cancelar</button>'+
       '<button class="btn" id="pkG">Enviar</button></div></div>';
@@ -5987,7 +6064,22 @@ function solicitarPermiso(emp, tipoInicial, pre){
       fe.min = hoy; fe.max = '';
       m.querySelector('#pkHora').querySelector('label').textContent = '¿A qué hora?';
     }
+    pintarCasa();
   };
+  // Trabajar desde casa con controlCasa: cuántos días hábiles hay hasta la fecha y qué pasa si no alcanzan
+  function pintarCasa(){
+    const box = m.querySelector('#pkCasa'), eb = m.querySelector('#pkEmerBox');
+    if(m.querySelector('#pkT').value!=='CASA' || !ctlOn('controlCasa')){ box.style.display = 'none'; eb.style.display = 'none'; return; }
+    const min = minimoCasa(), f = m.querySelector('#pkF').value || hoy, n = diasHabilesEntre(hoy, f);
+    box.style.display = '';
+    const regla = 'Trabajar desde casa se pide con <b>'+min+' día'+(min===1?'':'s')+' hábil'+(min===1?'':'es')+'</b> de anticipación '+
+                  '(de lunes a viernes, sin feriados, sin contar hoy ni ese día). ';
+    if(n >= min){ box.innerHTML = regla+'Para el '+esc(fechaCorta(f))+' hay '+n+': llegas a tiempo.'; eb.style.display = 'none'; }
+    else{ box.innerHTML = regla+'Para el '+esc(fechaCorta(f))+' hay '+(n===0?'ninguno':'solo '+n)+'. Si es una emergencia, márcalo abajo y se envía igual.';
+          eb.style.display = 'flex'; }
+  }
+  m.querySelector('#pkF').addEventListener('change', ()=>pintarCasa());
+  m.querySelector('#pkF').addEventListener('input', ()=>pintarCasa());
   m.querySelector('#pkT').onchange = pintarEfecto;
   m.querySelectorAll('.pchip').forEach(c=>c.onclick = ()=>{ m.querySelector('#pkT').value = c.dataset.t; pintarEfecto(); });
   if(tipoInicial && tipoPermiso(tipoInicial)){
@@ -6002,6 +6094,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
   }
   pintarEfecto();
   if(pre && pre.fecha) m.querySelector('#pkF').value = pre.fecha;
+  pintarCasa();
   if(tipoInicial==='SALIDA_OLVIDO' && !m.querySelector('#pkM').value) m.querySelector('#pkM').value = 'Olvidé marcar mi salida';
   if(tipoInicial==='ENTRADA_OLVIDO' && !m.querySelector('#pkM').value){
     m.querySelector('#pkM').value = 'Olvidé marcar mi entrada';
@@ -6050,6 +6143,13 @@ function solicitarPermiso(emp, tipoInicial, pre){
       const dias = rangoFechas(fecha, hasta).filter(f=>horarioDe(emp, f));
       if(!dias.length){ toast('En esas fechas no tienes días de trabajo'); return; }
       if(dias.length > 31){ toast('Máximo 31 días por solicitud'); return; }
+      // v27 (controlCasa): con menos anticipación de la que pide la regla, solo como emergencia
+      let emergencia;
+      if(t.id==='CASA' && ctlOn('controlCasa')){
+        const faltan = diasHabilesEntre(hoy, dias[0]) < minimoCasa();
+        emergencia = faltan && m.querySelector('#pkEmer').checked;
+        if(faltan && !emergencia){ toast('Faltan días de anticipación: marca que es una emergencia o elige una fecha posterior'); return; }
+      }
       let adjunto = '', adjuntoUrl = '';
       if(t.id==='MEDICO'){
         const fi = m.querySelector('#pkFoto');
@@ -6064,28 +6164,35 @@ function solicitarPermiso(emp, tipoInicial, pre){
       const texto = (t.marca ? t.marca+' ' : '') + motivo +
                     (dias.length > 1 ? ' (del '+fechaCorta(dias[0])+' al '+fechaCorta(dias[dias.length-1])+')' : '');
       b.disabled = true;
-      let ok = 0, err = '';
+      let ok = 0, err = '', avisoCasa = '', definitivo = false;
       for(const f of dias){
         b.textContent = 'Enviando '+(ok+1)+' de '+dias.length+'…';
         try{
           // La foto viaja solo con el primer día; los demás llevan el enlace ya guardado
           const conFoto = adjunto && !adjuntoUrl;
-          const r = await api('permiso', {ident: emp.dni || emp.id, tipo: t.viajaComo || tipo, fecha:f,
+          const r = await api('permiso', Object.assign({ident: emp.dni || emp.id, tipo: t.viajaComo || tipo, fecha:f,
                                           hora:'', horaFin:'', motivo:texto,
                                           adjunto: conFoto ? adjunto : '', adjuntoUrl,
-                                          sinCorreo: f !== dias[0]},
+                                          sinCorreo: f !== dias[0]}, emergencia === undefined ? {} : {emergencia}),
                               conFoto ? {timeout:90000, soloPost:true} : {timeout:20000});
           if(r && r.ok){
             ok++;
+            if(r.aviso && emergencia !== undefined) avisoCasa = r.aviso;
             if(r.permiso){
               PERMISOS = PERMISOS.filter(p=>p.id!==r.permiso.id).concat([r.permiso]);
               if(r.permiso.adjunto) adjuntoUrl = r.permiso.adjunto;
             }
           }
-          else err = (r && r.error) || 'No se pudo enviar';
+          else{
+            err = (r && r.error) || 'No se pudo enviar';
+            // Regla de trabajo desde casa (anticipación o tope del mes): reintentar no cambia nada
+            if(r && (r.motivo==='poca_anticipacion' || r.motivo==='tope_casa')){ definitivo = true; break; }
+          }
         }catch(e){ err = 'Sin conexión'; break; }
       }
-      if(ok === dias.length){ m.remove(); toast('Solicitud enviada: '+ok+' día'+(ok===1?'':'s')); renderMark(); }
+      if(ok === dias.length){ m.remove(); toast('Solicitud enviada: '+ok+' día'+(ok===1?'':'s')+(avisoCasa ? '. '+avisoCasa : '')); renderMark(); }
+      else if(definitivo){ b.disabled = false; b.textContent = 'Enviar';
+            toast((ok ? 'Se enviaron '+ok+' de '+dias.length+' días. ' : '')+err); }
       else{ b.disabled = false; b.textContent = 'Enviar';
             toast('Se enviaron '+ok+' de '+dias.length+' días. '+err+'. Vuelve a intentar.'); }
       return;
@@ -6668,6 +6775,8 @@ async function marcar(){
           toast(r.aviso || 'Ese marcaje ya estaba registrado');
           return renderMark();
         }
+        // Celular nuevo (servidor v27): la marca se guardó y queda por aprobar
+        if(r.aviso) toast(r.aviso);
       }else if(r && !r.ok){
         // Hay que separar dos cosas que se veían igual: que el sistema RECHACE el
         // marcaje por una regla —no es su celular, está lejos, ya marcó— de que el
@@ -7301,7 +7410,7 @@ function avisoAlertas(){
   // Solo las del día. Antes se mostraban también las de ayer y se mezclaban dos
   // jornadas en el mismo aviso, que confunde más de lo que ayuda.
   const hoy = hoyISO();
-  const recientes = ALERTAS.filter(a=>a.fecha===hoy);
+  const recientes = ALERTAS.filter(a=>a.fecha===hoy && ALERTAS_INFORMATIVAS.indexOf(a.tipo) < 0);
   if(!recientes.length) return '';
 
   const fallóCorreo = recientes.some(a=>a.correo && a.correo.indexOf('enviado')<0);
@@ -7653,8 +7762,8 @@ function pendientesPanel(){
 }
 
 function bandejaPendientes(){
-  const d = pendientesPanel(), vista = soloVista();
-  const total = d.permisos.length + d.salidas.length + d.sinProg.length + (d.borradores ? 1 : 0);
+  const d = pendientesPanel(), vista = soloVista(), dc = pendientesControles();
+  const total = d.permisos.length + d.salidas.length + d.sinProg.length + (d.borradores ? 1 : 0) + dc.celulares.length + dc.revisar;
   if(!total) return '';
   const hoy = hoyISO();
   const linea = (izq, der)=>'<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 0;border-top:1px solid rgba(0,0,0,.07)">'+
@@ -7672,6 +7781,7 @@ function bandejaPendientes(){
     return linea('<b>'+esc(p.nombre)+'</b> pide <b>'+esc(t.nombre.toLowerCase())+'</b> '+cuando+
         (p.hora ? ' · '+esc(p.hora)+(p.horaFin?'–'+esc(p.horaFin):'') : '')+
         (p.vistoJefe ? ' <span class="tag tag-ok" style="font-size:10px">visto bueno del jefe</span>' : '')+
+        (p.sinAviso ? ' <span class="tag tag-bad" style="font-size:10px">sin aviso</span>' : '')+
         (p.motivo ? '<div style="font-size:12.5px;color:var(--muted);line-height:1.5">'+esc(motivoSinMarca(p))+'</div>' : ''),
       !puedeResolverPermisos() ? '' : g.ps.length > 1
         ? '<button class="btn btn-sm" data-bir="perm">Revisar</button>'
@@ -7691,13 +7801,25 @@ function bandejaPendientes(){
       {tab:'prog', t:'Ir a Programación'});
   }
 
+  // v27: celulares nuevos y marcas por revisar (solo administración, con su control encendido)
+  if(dc.celulares.length) h += seccion('📱 Celulares nuevos por aprobar', dc.celulares.length, dc.celulares.map(x=>
+    linea('<b>'+esc(nombrePropio(x.nombre))+'</b> · '+esc(x.equipo)+' · desde el '+esc(x.cuando)+
+        (x.tenia ? ' <span class="tag tag-warn" style="font-size:10px">cambio de celular</span>' : ''),
+      '<div style="display:flex;gap:7px"><button class="btn btn-sm" data-celok="'+esc(x.empId)+'">Aprobar</button>'+
+      '<button class="btn btn-sm btn-line" data-celno="'+esc(x.empId)+'">Rechazar</button></div>')).join(''));
+  if(dc.revisar) h += seccion('🔎 Marcas por revisar', dc.revisar,
+    linea('Llegaron con retraso, desde un celular sin aprobar o se cargaron a mano con un motivo fuera de la lista. Quedaron guardadas: falta tu visto.',
+      '<button class="btn btn-sm" data-brev="1">Revisar</button>'));
+
   return '<details class="alert alert-warn hperm" id="bandeja"'+(BANDEJA_ABIERTA?' open':'')+'>'+
     '<summary>📋 <b>Pendientes: '+total+'</b>'+
       '<span style="font-size:12.5px;color:var(--muted)">'+[
         d.permisos.length ? d.permisos.length+' permiso'+(d.permisos.length===1?'':'s') : '',
         d.salidas.length ? d.salidas.length+' salida'+(d.salidas.length===1?'':'s')+' sin marcar' : '',
         d.sinProg.length ? d.sinProg.length+' sin programar' : '',
-        d.borradores ? d.borradores+' en borrador' : ''].filter(Boolean).join(' · ')+'</span>'+
+        d.borradores ? d.borradores+' en borrador' : '',
+        dc.celulares.length ? dc.celulares.length+' celular'+(dc.celulares.length===1?'':'es')+' por aprobar' : '',
+        dc.revisar ? dc.revisar+' marca'+(dc.revisar===1?'':'s')+' por revisar' : ''].filter(Boolean).join(' · ')+'</span>'+
       '<span class="hbtnx">Ver ▾</span></summary>'+h+
   '</details>';
 }
@@ -7796,7 +7918,7 @@ function tabHoy(b){
       (esHoy ? '<button class="btn btn-sm btn-line" id="resHoy">Resumen del día</button>' : '')+
       '<details class="hdrop"><summary class="btn btn-sm btn-line">⋯ Más</summary><div class="hpop hmas">'+
         '<button class="btn btn-sm btn-line" id="xHoy">Descargar Excel</button></div></details>'+
-      (soloVista()?'':'<button class="btn btn-sm" id="mHoy">Registrar marcaje</button>')+
+      (puedeCargarManual()?'<button class="btn btn-sm" id="mHoy">Registrar marcaje</button>':'')+
     '</div>';
 
   const segs = GRUPOS.filter(g=>g.k!=='otro' && cuentas[g.k]);
@@ -7852,6 +7974,8 @@ function tabHoy(b){
       // Lo demás solo aparece cuando dice algo
       const extra =
         (r.porValidar ? '<span class="tag tag-warn">POR VALIDAR</span>' : '')+
+        ((j.entrada && j.entrada.revision==='POR_REVISAR') || (j.salida && j.salida.revision==='POR_REVISAR')
+          ? '<span class="tag tag-bad">POR REVISAR</span>' : '')+
         (r.prog && r.prog.estado==='VALIDADO' ? '<span class="tag tag-ok">VALIDADO</span>' : '')+
         (r.permiso && r.clase!=='JUSTIFICADA' ? '<span class="tag tag-ok" title="'+
           esc(tipoReal(r.permiso).nombre+' · '+motivoSinMarca(r.permiso)+(r.permiso.resueltoPor?' · autorizó '+r.permiso.resueltoPor:''))+'">'+
@@ -7916,6 +8040,7 @@ function tabHoy(b){
   b.querySelectorAll('[data-ok]').forEach(x=>x.onclick=()=>resolverPermiso(x.dataset.ok,'APROBADO'));
   b.querySelectorAll('[data-no]').forEach(x=>x.onclick=()=>resolverPermiso(x.dataset.no,'RECHAZADO'));
   b.querySelectorAll('[data-bsal]').forEach(x=>x.onclick=()=>{ const v = x.dataset.bsal.split('|'); registroManual(v[1], v[0], 'SALIDA'); });
+  wireControles(b);
   b.querySelectorAll('[data-bir]').forEach(x=>x.onclick=()=>{ TAB = x.dataset.bir; renderTab(); window.scrollTo(0,0); });
   const bAbre = b.querySelector('#bandeja');
   if(bAbre) bAbre.addEventListener('toggle', ()=>{ BANDEJA_ABIERTA = bAbre.open; });
@@ -8161,6 +8286,9 @@ function tabReportes(b){
   const uno = ANA_EMP ? EMP.find(e=>e.id===ANA_EMP) : null;
   if(ANA_EMP && !uno) ANA_EMP = '';
   const nSup = anomalias(ANA.desde, ANA.hasta).filter(x=>x.nivel==='grave'||x.nivel==='aviso').length;
+  // v27: las sub pestañas de los controles solo existen con su interruptor encendido
+  if(!subsReportes().some(x=>x[0]===REP_SUB)) REP_SUB = 'res';
+  const nRev = REP_SUB==='rev' && REV.lista ? REV.lista.length : pendientesControles().revisar;
 
   b.innerHTML = avisoDemo() + avisoProyectos() +
     '<div class="hbar">'+
@@ -8185,9 +8313,10 @@ function tabReportes(b){
       '<button class="btn btn-sm btn-line" id="aX">Descargar Excel</button>'+
     '</div>'+
     '<div class="rsub">'+
-      [['res','Resumen'],['col','Colaboradores'],['mar','Marcajes'],['aus','Ausencias y permisos'],['sup','Suplantación']].map(([k,t])=>
+      subsReportes().map(([k,t])=>
         '<button data-sub="'+k+'" class="'+(REP_SUB===k?'on':'')+'">'+t+
-          (k==='sup' && nSup ? ' <i>'+nSup+'</i>' : '')+'</button>').join('')+
+          (k==='sup' && nSup ? ' <i>'+nSup+'</i>' : '')+
+          (k==='rev' && nRev ? ' <i>'+nRev+'</i>' : '')+'</button>').join('')+
     '</div>'+
     '<div id="aOut"></div>';
 
@@ -8205,7 +8334,11 @@ function tabReportes(b){
     if(REP_SUB==='mar') h += marcajesPorDia(ANA.desde, ANA.hasta, ANA_EMP, ahora);
     if(REP_SUB==='aus') h += resumenAusencias(ANA.desde, ANA.hasta, ANA_EMP) + bloqueAusencias(ANA.desde, ANA.hasta, ANA_EMP);
     if(REP_SUB==='sup') h += bloqueSuplantacion(ANA.desde, ANA.hasta);
+    if(REP_SUB==='rev') h += '<div id="revOut"></div>';
+    if(REP_SUB==='man') h += '<div id="manOut"></div>';
     $('#aOut').innerHTML = h;
+    if(REP_SUB==='rev') pintarPorRevisar($('#revOut'));
+    if(REP_SUB==='man') pintarManuales($('#manOut'), ANA.desde, ANA.hasta, ANA_EMP);
 
     const det = $('#anD');
     if(det) det.onchange = ()=>{ ANA_DET = det.value; pintar(); };
@@ -8239,7 +8372,8 @@ function tabReportes(b){
   const q = $('#aQuitar'); if(q) q.onclick = ()=>{ ANA_EMP=''; tabReportes(b); };
   $('#aI').onchange = ()=>{ ANA.desde=$('#aI').value; REP_DIAS=null; save('ca_ana',ANA); tabReportes(b); };
   $('#aF').onchange = ()=>{ ANA.hasta=$('#aF').value; REP_DIAS=null; save('ca_ana',ANA); tabReportes(b); };
-  $('#aX').onclick  = ()=>exportar(ANA.desde, ANA.hasta, 'Asistencia_'+ANA.desde+'_a_'+ANA.hasta);
+  $('#aX').onclick  = ()=>REP_SUB==='man' ? exportarManuales(ANA.desde, ANA.hasta, ANA_EMP)
+                                          : exportar(ANA.desde, ANA.hasta, 'Asistencia_'+ANA.desde+'_a_'+ANA.hasta);
   $('#aWa').onclick = ()=>reporteWhatsApp(ANA_EMP || '');
   b.querySelectorAll('[data-rango]').forEach(btn=>{
     btn.onclick = ()=>{ const r = rangoPreset(btn.dataset.rango); ANA.desde=r.desde; ANA.hasta=r.hasta; REP_DIAS=null; save('ca_ana',ANA); tabReportes(b); };
@@ -8540,6 +8674,9 @@ function situacionDe(m){
   }
   if(m.origen && m.origen!=='APP')
     partes.push('<span class="tag tag-warn" style="font-size:9px">'+esc(m.origen)+'</span>'+(m.motivo?' '+esc(m.motivo):''));
+  // v27: el servidor la dejó por revisar (llegó tarde, celular sin aprobar, motivo fuera de lista)
+  if(m.revision==='POR_REVISAR')
+    partes.push('<span class="tag tag-bad" style="font-size:9px">POR REVISAR</span> '+esc(razonesRevision(m).join('; ')));
   return partes.join('<br>') || '<span style="color:var(--muted)">—</span>';
 }
 
@@ -9476,7 +9613,8 @@ function tabPermisos(b){
     return '<tr>'+
       (conBotones && puedeResolverPermisos() ? '<td class="tc-wide"><input type="checkbox" class="pSel" value="'+ids+'"></td>' : '')+
       '<td class="name">'+esc(p.nombre)+'</td>'+
-      '<td data-l="Tipo"><span class="tag tag-info">'+esc(t.nombre)+'</span></td>'+
+      '<td data-l="Tipo"><span class="tag tag-info">'+esc(t.nombre)+'</span>'+
+        (p.sinAviso ? '<div style="margin-top:4px"><span class="tag tag-bad" title="Pedido con '+esc(p.diasAviso==null?'':p.diasAviso)+' día(s) hábiles de anticipación">SIN AVISO</span></div>' : '')+'</td>'+
       '<td class="num" data-l="Días">'+rango(g)+
         (vencido && p.estado==='PENDIENTE' ? '<div style="font-size:11px;color:var(--danger)">ya empezó</div>' : '')+'</td>'+
       '<td class="num" data-l="Hora">'+esc(p.hora ? (p.horaFin ? p.hora+'–'+p.horaFin : p.hora) : '—')+'</td>'+
@@ -9661,6 +9799,9 @@ function resolverPermiso(ids, decision){
     (ps.some(p=>!p.vistoJefe && jefeDeEmp(p.empId))
       ? '<div class="alert alert-warn" style="margin-bottom:12px;text-align:left">⚠ El jefe de área todavía no lo revisa. '+
         'Puedes resolverlo igual.</div>' : '')+
+    (ps.some(p=>p.sinAviso)
+      ? '<div class="alert alert-warn" style="margin-bottom:12px;text-align:left">Pedido <b>sin aviso</b>: llegó con menos días hábiles de anticipación '+
+        'de los que pide la regla y se envió como emergencia.</div>' : '')+
     (aprobar && ps.some(p=>tipoReal(p).id==='VACACIONES') && saldoVac(EMP.find(e=>e.id===ps[0].empId)||{})
       ? '<p style="font-size:13px;margin:-4px 0 12px">Saldo de vacaciones: <b>'+saldoVac(EMP.find(e=>e.id===ps[0].empId)).saldo+
         ' días</b>. Esta solicitud usa '+ps.length+'.</p>' : '')+
@@ -9818,6 +9959,7 @@ async function borrarMarcaje(m){
     try{
       const r = await api('borrar', {id:m.id}, {timeout:30000});
       if(!r || !r.ok){ toast('El servidor no pudo borrarlo: '+((r&&r.error)||'sin respuesta')); return false; }
+      if(r.propias && !r.borrados){ toast('No puedes borrar tus propias marcas: las borra otra persona.'); return false; }
     }catch(e){ toast('Sin conexión con el servidor. No se borró nada.'); return false; }
   }
 
@@ -9879,9 +10021,18 @@ function ultimoRegistrador(){
   try{ return localStorage.getItem('ca_registrador') || ''; }catch(e){ return ''; }
 }
 
+/* Quién ve el botón de marca manual. Con controlManuales encendido manda la lista
+   de Config (manualUsuarios), y en ella puede estar alguien con rol de solo vista
+   que aprueba permisos (RR.HH.): ahí decide el servidor y el formulario lo explica. */
+function puedeCargarManual(){
+  return !soloVista() || (ctlOn('controlManuales') && !!(USUARIO && USUARIO.aprueba));
+}
+
 function registroManual(fechaDef, empDef, tipoDef){
-  if(soloVista()){ toast('Esa opción no está disponible'); return; }
+  if(!puedeCargarManual()){ toast('Esa opción no está disponible'); return; }
   const hoy = hoyISO();
+  // v27 (controlManuales): el motivo sale de una lista cerrada y firma el usuario que entró
+  const ctl = ctlOn('controlManuales');
   const m = document.createElement('div'); m.className='modal';
   m.innerHTML = '<div class="box"><h2>Registrar marcaje manual</h2>'+
     '<p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.5">'+
@@ -9896,28 +10047,60 @@ function registroManual(fechaDef, empDef, tipoDef){
     '</div>'+
     '<div class="frow"><div><label>Tipo</label><select id="rT">'+
       '<option value="ENTRADA">Entrada</option><option value="SALIDA"'+(tipoDef==='SALIDA'?' selected':'')+'>Salida</option></select></div></div>'+
-    '<div class="frow"><div><label>Motivo (obligatorio)</label><input id="rM" placeholder="Se quedó sin batería"></div></div>'+
-    '<div class="frow"><div><label>Registrado por (obligatorio)</label><input id="rP" placeholder="Nombre y apellido de quien registra" value="'+esc(ultimoRegistrador())+'"></div></div>'+
+    (ctl
+      ? '<div class="frow"><div><label>Motivo</label><select id="rMc"><option value="">Elige el motivo</option>'+
+          MOTIVOS_MANUAL.map(x=>'<option value="'+x.codigo+'">'+esc(x.texto)+'</option>').join('')+'</select></div></div>'+
+        '<div class="frow"><div><label id="rMdL">Detalle (opcional)</label><input id="rMd" maxlength="200" placeholder="Qué pasó, en pocas palabras"></div></div>'+
+        '<p style="font-size:12px;color:var(--muted);margin:-4px 0 10px;line-height:1.5">El trabajo desde casa no se carga a mano: '+
+          'lo pide la persona con el permiso «Trabajar desde casa».</p>'+
+        '<div class="frow"><div><label>Registrado por</label><input id="rP" value="'+esc(USUARIO && USUARIO.nombre ? USUARIO.nombre : '')+'" placeholder="Entra con tu usuario" readonly>'+
+          '<div style="font-size:11.5px;color:var(--muted);margin-top:4px">El servidor firma con tu usuario. Nadie carga su propia asistencia.</div></div></div>'
+      : '<div class="frow"><div><label>Motivo (obligatorio)</label><input id="rM" placeholder="Se quedó sin batería"></div></div>'+
+        '<div class="frow"><div><label>Registrado por (obligatorio)</label><input id="rP" placeholder="Nombre y apellido de quien registra" value="'+esc(ultimoRegistrador())+'"></div></div>')+
+    '<div id="rErr"></div>'+
     '<div style="display:flex;gap:10px;margin-top:16px">'+
       '<button class="btn btn-line" id="rX">Cancelar</button>'+
       '<button class="btn" id="rG">Registrar</button></div></div>';
   document.body.appendChild(m);
+  const err = t=>{ m.querySelector('#rErr').innerHTML = '<div class="alert alert-bad" style="margin-top:12px;margin-bottom:0;text-align:left">'+esc(t)+'</div>'; };
+  if(ctl){
+    const sel = m.querySelector('#rMc'), lab = m.querySelector('#rMdL');
+    sel.onchange = ()=>{ lab.textContent = sel.value==='OTRO' ? 'Detalle (obligatorio, al menos 10 letras)' : 'Detalle (opcional)'; };
+  }
   m.querySelector('#rX').onclick = ()=>m.remove();
-  m.querySelector('#rG').onclick = ()=>{
+  m.querySelector('#rG').onclick = async ()=>{
+    m.querySelector('#rErr').innerHTML = '';
     const emp = EMP.find(e=>e.id===m.querySelector('#rE').value);
     const fecha = m.querySelector('#rF').value, hora = m.querySelector('#rH').value;
-    const tipo = m.querySelector('#rT').value, motivo = m.querySelector('#rM').value.trim();
+    const tipo = m.querySelector('#rT').value;
     if(!emp){ toast('Selecciona al colaborador'); return; }
     if(!fecha || !hora){ toast('Ingresa fecha y hora'); return; }
     if(fecha > hoy){ toast('No se puede registrar una fecha futura'); return; }
-    if(!motivo){ toast('El motivo es obligatorio'); return; }
-    // En los datos reales la mayoría de los manuales no decían quién los cargó.
-    // Un marcaje que no es del colaborador tiene que tener un responsable.
-    const registradoPor = m.querySelector('#rP').value.trim().replace(/\s+/g,' ');
-    if(registradoPor.length < 5 || registradoPor.indexOf(' ') < 0){
-      toast('Escribe nombre y apellido de quien registra'); return;
+    let motivo, registradoPor, extra = {};
+    if(ctl){
+      const cod = m.querySelector('#rMc').value;
+      const det = m.querySelector('#rMd').value.trim().replace(/\s+/g,' ');
+      const item = MOTIVOS_MANUAL.find(x=>x.codigo===cod);
+      if(!USUARIO) return err('Para cargar una marca a mano entra al panel con tu usuario, no con la clave general.');
+      if(USUARIO.empId && USUARIO.empId===emp.id) return err('No puedes cargar tu propia asistencia. La tiene que cargar otra persona.');
+      if(!item) return err('Elige el motivo de la lista.');
+      if(item.conDetalle && det.length < 10) return err('Con «Otro» escribe el detalle: al menos 10 letras.');
+      if(RE_CASA.test(det.normalize('NFD').replace(/[\u0300-\u036f]/g,'')))
+        return err('El trabajo desde casa no se carga a mano: lo pide la persona con el permiso «Trabajar desde casa».');
+      motivo = item.texto + (det ? ': '+det : '');
+      registradoPor = USUARIO.nombre || USUARIO.usuario;
+      extra = {motivoCodigo:item.codigo, motivoDetalle:det};
+    }else{
+      motivo = m.querySelector('#rM').value.trim();
+      if(!motivo){ toast('El motivo es obligatorio'); return; }
+      // En los datos reales la mayoría de los manuales no decían quién los cargó.
+      // Un marcaje que no es del colaborador tiene que tener un responsable.
+      registradoPor = m.querySelector('#rP').value.trim().replace(/\s+/g,' ');
+      if(registradoPor.length < 5 || registradoPor.indexOf(' ') < 0){
+        toast('Escribe nombre y apellido de quien registra'); return;
+      }
+      try{ localStorage.setItem('ca_registrador', registradoPor); }catch(e){}
     }
-    try{ localStorage.setItem('ca_registrador', registradoPor); }catch(e){}
 
     const j = jornadaDe(emp.id, fecha);
     // Con jornada partida se admite otra entrada después de la última salida
@@ -9931,20 +10114,51 @@ function registroManual(fechaDef, empDef, tipoDef){
 
     const ev = tipo==='ENTRADA' ? evaluarEntrada(emp,fecha,hora) : evaluarSalida(emp,fecha,hora);
     const cidM = nuevoCid();
-    MAR.push({
+    const local = {
       id:'M'+Date.now()+Math.floor(Math.random()*900+100), cid:cidM,
       empId:emp.id, nombre:emp.nombre, dni:emp.dni||'', area:emp.area, proyecto:emp.proyecto||'',
       fecha, hora, ts:new Date(fecha+'T'+hora+':00').getTime(), tipo,
       origen:'MANUAL', motivo, registradoPor,
       estado:ev.estado, tardanza:ev.tardanza||0, anticipada:ev.anticipada||0,
       lat:null, lng:null, dist:null, fueraZona:false, gps:'off'
-    });
+    };
+    const datos = !hayServidor() ? null : Object.assign({ident: emp.dni || emp.tel || emp.email || emp.id, id: emp.id, cid: cidM,
+                   tipo, fecha, hora, origen:'MANUAL', motivo, registradoPor, gps:'off',
+                   deviceId: idDispositivo(), equipo: infoEquipo()}, extra);
+    const anotar = ()=>{
+      LOG.unshift({ts:Date.now(), tipo:'MARCAJE_MANUAL', empId:emp.id,
+                   valor:emp.nombre+' · '+tipo+' '+fechaCorta(fecha)+' '+hora+' · '+motivo});
+      LOG = LOG.slice(0,300); save(K.log, LOG);
+    };
+
+    // Con el control encendido se espera la respuesta: si el servidor no la acepta
+    // (no está en la lista, es la propia, usuario sin vincular) se dice aquí mismo.
+    if(ctl && hayServidor()){
+      const bt = m.querySelector('#rG'); bt.disabled = true; bt.textContent = 'Registrando…';
+      let r = null, sinRed = false;
+      try{ r = await api('marcar', datos, {timeout:20000}); }catch(e){ sinRed = true; }
+      if(r && (r.ok || r.duplicado)){
+        if(r.marcaje) integrarMarcaje(r.marcaje);
+        anotar(); m.remove(); renderTab();
+        toast(r.marcaje && r.marcaje.revision==='POR_REVISAR' ? 'Marcaje registrado · quedó por revisar' : 'Marcaje registrado');
+        return;
+      }
+      if(!sinRed){
+        bt.disabled = false; bt.textContent = 'Registrar';
+        return err((r && r.error) || 'El servidor no aceptó el marcaje.');
+      }
+      // Sin conexión: como siempre, a la cola y se reintenta solo
+      MAR.push(local); saveMar();
+      COLA.push(datos); saveCola();
+      anotar(); m.remove(); renderTab();
+      toast('Sin conexión: quedó en cola y se enviará solo');
+      return;
+    }
+
+    MAR.push(local);
     saveMar();
     // Sin esto el marcaje manual se pierde en la siguiente sincronizacion
     if(hayServidor()){
-      const datos = {ident: emp.dni || emp.tel || emp.email || emp.id, id: emp.id, cid: cidM,
-                     tipo, fecha, hora, origen:'MANUAL', motivo, registradoPor, gps:'off',
-                     deviceId: idDispositivo(), equipo: infoEquipo()};
       api('marcar', datos, {timeout:20000})
         .then(r=>{ if(r && r.ok && r.marcaje){ integrarMarcaje(r.marcaje); renderTab(); toast('Marcaje enviado al servidor'); }
                    else toast('⚠ El servidor rechazó el marcaje: '+((r && r.error) || 'sin detalle')); })
@@ -9953,10 +10167,500 @@ function registroManual(fechaDef, empDef, tipoDef){
         .catch(()=>{ COLA.push(datos); saveCola(); renderTab();
                      toast('Sin conexión: quedó en cola y se enviará solo'); });
     }
-    LOG.unshift({ts:Date.now(), tipo:'MARCAJE_MANUAL', empId:emp.id,
-                 valor:emp.nombre+' · '+tipo+' '+fechaCorta(fecha)+' '+hora+' · '+motivo});
-    LOG = LOG.slice(0,300); save(K.log, LOG);
+    anotar();
     m.remove(); renderTab(); toast('Marcaje registrado');
+  };
+}
+
+/* ══════════════════════════════════════════════════════════════
+   CONTROLES DE MARCAS (servidor v27)
+   Las pantallas de los interruptores de Config. Cada una aparece solo con su
+   interruptor encendido; con todo apagado el panel es el de siempre.
+   ══════════════════════════════════════════════════════════════ */
+
+/* Lo pendiente de los controles para la bandeja del día (solo administración) */
+function pendientesControles(){
+  const out = {celulares:[], revisar:0};
+  if(ROL !== 'admin') return out;
+  if(ctlOn('controlCelulares')) out.celulares = celularesPorAprobar();
+  if(ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales'))
+    out.revisar = MAR.filter(m=>m.revision==='POR_REVISAR').length;
+  return out;
+}
+
+/* Las sub pestañas de Reportes según los interruptores y el rol */
+function subsReportes(){
+  const s = [['res','Resumen'],['col','Colaboradores'],['mar','Marcajes'],['aus','Ausencias y permisos'],['sup','Suplantación']];
+  if(ROL === 'admin' && (ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales'))) s.push(['rev','Por revisar']);
+  if(ctlOn('controlManuales')) s.push(['man','Marcas manuales']);
+  return s;
+}
+
+function wireControles(b){
+  b.querySelectorAll('[data-celok]').forEach(x=>x.onclick=()=>decidirCelular(x.dataset.celok, 'APROBAR', x));
+  b.querySelectorAll('[data-celno]').forEach(x=>x.onclick=()=>decidirCelular(x.dataset.celno, 'RECHAZAR', x));
+  b.querySelectorAll('[data-brev]').forEach(x=>x.onclick=()=>{ TAB = 'rep'; REP_SUB = 'rev'; renderTab(); window.scrollTo(0,0); });
+}
+
+/* ---------- Celulares nuevos por aprobar (controlCelulares) ----------
+   Quien marca desde un celular nuevo no pierde la marca: queda por revisar y el
+   celular espera aquí. El modelo sale del aviso que dejó el servidor o de la marca. */
+function celularesPorAprobar(){
+  return Object.keys(CEL_PEND).filter(id=>CEL_PEND[id] && CEL_PEND[id].pend).map(id=>{
+    const x = CEL_PEND[id], e = EMP.find(y=>y.id===id);
+    const al = ALERTAS.find(a=>a.dispositivo===x.pend && a.equipo) || null;
+    const mk = MAR.find(m=>m.dispositivo===x.pend && m.equipo) || null;
+    const d = x.desde ? new Date(Number(x.desde)) : null;
+    return {empId:id, nombre: e ? e.nombre : (al ? al.nombre : id), area: e ? (e.area||'') : '',
+            equipo: (al && al.equipo) || (mk && mk.equipo) || 'equipo sin identificar',
+            cuando: d && !isNaN(d.getTime()) ? fechaCorta(hoyISO(d))+' '+hhmm(d) : 'fecha desconocida',
+            tenia: !!x.tenia, desde: Number(x.desde)||0};
+  }).sort((a,b)=>a.desde-b.desde);
+}
+
+function bloqueCelularesPendientes(){
+  if(ROL !== 'admin' || !ctlOn('controlCelulares')) return '';
+  const l = celularesPorAprobar();
+  return '<h3 style="margin:0 0 4px;font-size:15px">Celulares nuevos por aprobar'+(l.length ? ' ('+l.length+')' : '')+'</h3>'+
+    '<p class="hint" style="margin-bottom:10px">Quien marca desde un celular nuevo no pierde la marca: queda <b>por revisar</b> hasta que lo apruebes. '+
+      '<b>Aprobar</b> lo deja como su celular y da por buenas esas marcas. <b>Rechazar</b> quita el pedido; sus marcas siguen por revisar '+
+      'y, si no valen, se borran desde Corregir.</p>'+
+    (l.length
+      ? '<div class="tblwrap" style="margin-bottom:22px"><div class="tblscroll"><table class="tcards"><thead><tr>'+
+          '<th>Colaborador</th><th>Equipo</th><th>Desde</th><th></th></tr></thead><tbody>'+
+        l.map(x=>'<tr data-celpend="'+esc(x.empId)+'">'+
+          '<td class="name">'+esc(nombrePropio(x.nombre))+
+            (x.area ? '<div style="font-size:11.5px;color:var(--muted);font-weight:400">'+esc(nombrePropio(x.area))+'</div>' : '')+'</td>'+
+          '<td data-l="Equipo">'+esc(x.equipo)+'<div>'+(x.tenia ? '<span class="tag tag-warn" style="font-size:9px">CAMBIO DE CELULAR</span>'
+                                                                 : '<span class="tag tag-info" style="font-size:9px">PRIMER CELULAR</span>')+'</div></td>'+
+          '<td class="num" data-l="Desde">'+esc(x.cuando)+'</td>'+
+          '<td><div style="display:flex;gap:6px;flex-wrap:wrap">'+
+            '<button class="btn btn-sm" data-celok="'+esc(x.empId)+'">Aprobar</button>'+
+            '<button class="btn btn-sm btn-line" data-celno="'+esc(x.empId)+'" style="color:var(--danger);border-color:var(--danger)">Rechazar</button>'+
+          '</div></td></tr>').join('')+
+        '</tbody></table></div></div>'
+      : '<div class="alert alert-ok" style="margin-bottom:22px">✓ Ningún celular nuevo espera aprobación.</div>');
+}
+
+/* Aprobar va de un toque; rechazar pregunta antes. */
+async function decidirCelular(empId, decision, btn){
+  const e = EMP.find(x=>x.id===empId) || {nombre: empId};
+  const aprobar = decision === 'APROBAR';
+  if(!aprobar && !confirm('Se rechaza el celular nuevo de '+nombrePropio(e.nombre)+'.\n\n'+
+       'Sus marcas desde ese celular siguen por revisar: si no valen, se borran desde Corregir.\n\n¿Continuar?')) return;
+  if(btn){ btn.disabled = true; btn.textContent = aprobar ? 'Aprobando…' : 'Rechazando…'; }
+  let r = null;
+  try{ r = await api('celular', {empId, decision}, {timeout:30000}); }
+  catch(err){ toast('Sin conexión con el servidor. No se guardó nada.'); renderTab(); return; }
+  if(!r || !r.ok){
+    alert((aprobar ? 'No se aprobó el celular.' : 'No se rechazó el celular.')+'\n\n'+((r && r.error) || 'El servidor no respondió.'));
+    renderTab(); return;
+  }
+  delete CEL_PEND[empId];
+  const n = Number(r.marcasAprobadas) || 0;
+  toast(aprobar ? 'Celular de '+nombrePropio(e.nombre)+' aprobado'+(n ? ' · '+n+' marca'+(n===1?'':'s')+' aprobada'+(n===1?'':'s') : '')
+                : 'Celular de '+nombrePropio(e.nombre)+' rechazado');
+  REV.lista = null;
+  renderTab();
+  // Las marcas que quedaron aprobadas y el aviso nuevo
+  const sem = rangoReciente();
+  Promise.all([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)]).then(()=>{ if(sePuedeRepintar() || TAB==='cfg') renderTab(); }).catch(()=>{});
+}
+
+/* ---------- Por revisar (controlDiferidos, controlCelulares, controlManuales) ----------
+   Las marcas que el servidor guardó pero dejó para que alguien las mire: las que
+   llegaron tarde de la cola, las de un celular sin aprobar y las manuales con un
+   motivo fuera de la lista. Nunca se pierden; aquí se aprueban o se rechazan. */
+const REV = {lista:null, ts:0, error:'', msg:''};
+const REV_DIAS = 60;
+
+async function cargarPorRevisar(){
+  const hoy = hoyISO();
+  const r = await api('manuales', {desde: diaISO(hoy, -REV_DIAS), hasta: hoy}, {timeout:40000});
+  if(!r || !r.ok) throw new Error((r && r.error) || 'el servidor no respondió');
+  return (r.marcajes||[]).filter(m=>m.revision==='POR_REVISAR')
+    .sort((a,b)=>(a.fecha+' '+a.hora).localeCompare(b.fecha+' '+b.hora));
+}
+
+/* Rechazar solo cambia algo en las marcas de hora que llegaron el mismo día: la
+   hora pasa a ser la de llegada. Para las demás no hay una hora mejor que poner. */
+function rechazoAplica(m){
+  const cods = String(m.revisionMotivo||'').split(',').filter(Boolean);
+  if(!cods.length || !cods.every(c=>c.indexOf('DIFERIDO_')===0) || !m.ts) return false;
+  return hoyISO(new Date(m.ts)) === m.fecha;
+}
+
+async function pintarPorRevisar(cont, recargar){
+  if(!cont) return;
+  if(recargar || !REV.lista || Date.now() - REV.ts > 120000){
+    if(!REV.lista) cont.innerHTML = '<div class="tblwrap"><div class="empty">Trayendo las marcas por revisar…</div></div>';
+    try{ REV.lista = await cargarPorRevisar(); REV.ts = Date.now(); REV.error = ''; }
+    catch(e){ REV.error = (e && e.message) || 'sin respuesta'; }
+  }
+  if(!cont.isConnected) return;
+  if(!REV.lista){
+    cont.innerHTML = '<div class="alert alert-bad">No se pudo traer la bandeja: '+esc(REV.error)+'</div>';
+    return;
+  }
+  const l = REV.lista;
+  const msg = REV.msg; REV.msg = '';
+  cont.innerHTML = (msg ? '<div class="alert '+(msg.malo?'alert-bad':'alert-ok')+'" style="margin-bottom:14px;text-align:left">'+msg.html+'</div>' : '')+
+    '<p class="hint" style="margin:0 0 12px">Marcas que el servidor guardó pero dejó para que alguien las mire (últimos '+REV_DIAS+' días, sin importar las fechas de arriba). '+
+      '<b>Aprobar</b> deja la hora como está. <b>Rechazar</b> solo sirve para una marca enviada con retraso que llegó el mismo día: pasa a valer la hora de llegada '+
+      'y se vuelve a calcular la tardanza. Nadie revisa lo suyo.</p>'+
+    (l.length
+      ? '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 8px">'+
+          '<b style="font-size:15px">'+l.length+' marca'+(l.length===1?'':'s')+' por revisar</b>'+
+          '<div style="display:flex;gap:8px"><button class="btn btn-sm" id="rvOkSel" disabled>Aprobar seleccionadas</button>'+
+          '<button class="btn btn-sm btn-line" id="rvNoSel" disabled style="color:var(--danger);border-color:var(--danger)">Rechazar seleccionadas</button></div></div>'+
+        '<div class="tblwrap"><div class="tblscroll"><table class="tcards"><thead><tr>'+
+          '<th><input type="checkbox" id="rvTodos" aria-label="Seleccionar todas"></th><th>Colaborador</th><th>Día</th><th>Hora</th><th>Tipo</th><th>Por qué</th><th></th>'+
+        '</tr></thead><tbody>'+
+        l.map(m=>{
+          const llegada = m.ts ? new Date(m.ts) : null;
+          const rech = rechazoAplica(m);
+          return '<tr data-rv="'+esc(m.id)+'">'+
+            '<td class="tc-wide"><input type="checkbox" class="rvSel" value="'+esc(m.id)+'"></td>'+
+            '<td class="name">'+esc(nombrePropio(m.nombre))+'</td>'+
+            '<td class="num" data-l="Día">'+esc(fechaCorta(m.fecha))+'</td>'+
+            '<td class="num" data-l="Hora"><b>'+esc(m.hora)+'</b>'+
+              (llegada && !isNaN(llegada.getTime()) ? '<div style="font-size:11px;color:var(--muted)">llegó '+
+                (hoyISO(llegada)===m.fecha ? 'a las '+hhmm(llegada) : 'el '+fechaCorta(hoyISO(llegada))+' '+hhmm(llegada))+'</div>' : '')+'</td>'+
+            '<td data-l="Tipo"><span class="tag '+(m.tipo==='ENTRADA'?'tag-ok':'tag-warn')+'">'+esc(m.tipo)+'</span>'+
+              (m.origen && m.origen!=='APP' ? ' <span class="tag tag-neutral" style="font-size:9px">'+esc(m.origen)+'</span>' : '')+'</td>'+
+            '<td class="tc-wide" data-l="Por qué" style="white-space:normal;min-width:220px">'+
+              razonesRevision(m).map(t=>'<div>'+esc(t)+'</div>').join('')+
+              (m.origen && m.origen!=='APP' && m.motivo ? '<div style="font-size:12px;color:var(--muted)">Motivo: '+esc(String(m.motivo).split(' · ').filter(x=>!/^Por revisar:/.test(x)).join(' · '))+'</div>' : '')+
+              (m.registradoPor ? '<div style="font-size:12px;color:var(--muted)">Cargó: '+esc(m.registradoPor)+'</div>' : '')+'</td>'+
+            '<td class="tc-wide"><div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">'+
+              '<button class="btn btn-sm" data-rvok="'+esc(m.id)+'">Aprobar</button>'+
+              (rech ? '<button class="btn btn-sm btn-line" data-rvno="'+esc(m.id)+'" style="color:var(--danger);border-color:var(--danger)" '+
+                        'title="Pasa a valer la hora de llegada ('+esc(llegada ? hhmm(llegada) : '')+')">Rechazar</button>'
+                    : '<button class="btn btn-sm btn-line" data-rvcorr="'+esc(m.empId+'|'+m.fecha)+'" title="Si no vale, se borra desde Corregir y queda rastro">Corregir</button>')+
+            '</div></td></tr>';
+        }).join('')+
+        '</tbody></table></div></div>'
+      : '<div class="alert alert-ok">✓ No hay marcas por revisar.</div>');
+
+  const ids = ()=>Array.from(cont.querySelectorAll('.rvSel:checked')).map(c=>c.value);
+  const pintarSel = ()=>{ const n = ids().length; ['rvOkSel','rvNoSel'].forEach(id=>{ const bt = cont.querySelector('#'+id); if(bt) bt.disabled = !n; }); };
+  cont.querySelectorAll('.rvSel').forEach(c=>c.onchange = pintarSel);
+  const todos = cont.querySelector('#rvTodos');
+  if(todos) todos.onchange = ()=>{ cont.querySelectorAll('.rvSel').forEach(c=>c.checked = todos.checked); pintarSel(); };
+  const okS = cont.querySelector('#rvOkSel'), noS = cont.querySelector('#rvNoSel');
+  if(okS) okS.onclick = ()=>revisarMarcasPanel(ids(), 'APROBADA', cont);
+  if(noS) noS.onclick = ()=>revisarMarcasPanel(ids(), 'RECHAZADA', cont);
+  cont.querySelectorAll('[data-rvok]').forEach(x=>x.onclick=()=>revisarMarcasPanel([x.dataset.rvok], 'APROBADA', cont));
+  cont.querySelectorAll('[data-rvno]').forEach(x=>x.onclick=()=>revisarMarcasPanel([x.dataset.rvno], 'RECHAZADA', cont));
+  cont.querySelectorAll('[data-rvcorr]').forEach(x=>x.onclick=()=>{ const v = x.dataset.rvcorr.split('|'); corregirMarcajes(v[0], v[1]); });
+}
+
+async function revisarMarcasPanel(ids, decision, cont){
+  if(!ids.length) return;
+  const rechaza = decision === 'RECHAZADA';
+  if(rechaza && !confirm('Se rechaza'+(ids.length===1?' la marca':'n '+ids.length+' marcas')+': pasa'+(ids.length===1?'':'n')+
+       ' a valer la hora en que llegó al servidor y se vuelve a calcular la tardanza.\n\n'+
+       'Las que llegaron otro día o son de un celular nuevo no cambian (si no valen, se borran desde Corregir).\n\n¿Continuar?')) return;
+  cont.querySelectorAll('button').forEach(x=>x.disabled = true);
+  let r = null;
+  try{ r = await api('revisarmarcas', {ids, decision}, {timeout:40000}); }
+  catch(e){ REV.msg = {malo:true, html:'Sin conexión con el servidor. No se guardó nada.'}; return pintarPorRevisar(cont); }
+  if(!r || !r.ok){
+    REV.msg = {malo:true, html:'<b>No se guardó.</b> '+esc((r && r.error) || 'El servidor no respondió.')};
+    return pintarPorRevisar(cont);
+  }
+  const n = Number(r.revisadas)||0, prop = Number(r.propias)||0;
+  REV.msg = {malo: !n, html: '<b>'+n+' marca'+(n===1?'':'s')+' '+(rechaza?'rechazada':'aprobada')+(n===1?'':'s')+'.</b>'+
+    (prop ? ' '+prop+' '+(prop===1?'era tuya':'eran tuyas')+': la'+(prop===1?'':'s')+' revisa otra persona.' : '')+
+    (r.aviso ? ' '+esc(r.aviso) : '')};
+  // Las horas que cambiaron tienen que verse en Hoy y en los reportes
+  const fs = (REV.lista||[]).filter(m=>ids.indexOf(m.id)>=0).map(m=>m.fecha).sort();
+  if(fs.length) sincronizarMarcajes(fs[0], fs[fs.length-1]).catch(()=>{});
+  await pintarPorRevisar(cont, true);
+}
+
+/* ---------- Reporte de marcas manuales (controlManuales) ----------
+   Para Gerencia: quién cargó cada marca que no hizo la persona en el momento, a
+   quién, con qué motivo, y las señales que piden mirar: que alguien se cargó lo
+   suyo, que no dice quién la cargó o que el motivo habla de trabajar desde casa. */
+const MAN = {clave:'', datos:null, ts:0};
+
+async function cargarManuales(desde, hasta, forzar){
+  const k = desde+'|'+hasta;
+  if(!forzar && MAN.clave===k && MAN.datos && Date.now() - MAN.ts < 120000) return MAN.datos;
+  const r = await api('manuales', {desde, hasta}, {timeout:40000});
+  if(!r || !r.ok) throw new Error((r && r.error) || 'el servidor no respondió');
+  MAN.clave = k; MAN.datos = r; MAN.ts = Date.now();
+  return r;
+}
+
+function quienCargo(m){
+  if(m.autorUsuario) return (m.registradoPor ? m.registradoPor+' · ' : '')+m.autorUsuario;
+  return m.registradoPor || '';
+}
+
+function senalesManual(m){
+  return (m.autorregistro ? '<span class="tag tag-bad" style="font-size:9px">SE LA CARGÓ A SÍ MISMO</span> ' : '')+
+    (m.sinAutor ? '<span class="tag tag-warn" style="font-size:9px">SIN AUTOR</span> ' : '')+
+    (m.homeOffice ? '<span class="tag tag-warn" style="font-size:9px">HABLA DE CASA</span> ' : '')+
+    (m.revision==='POR_REVISAR' ? '<span class="tag tag-bad" style="font-size:9px">POR REVISAR</span> '
+      : m.revision ? '<span class="tag tag-neutral" style="font-size:9px">'+esc(m.revision)+'</span> ' : '');
+}
+
+async function pintarManuales(cont, desde, hasta, empId){
+  if(!cont) return;
+  cont.innerHTML = '<div class="tblwrap"><div class="empty">Trayendo las marcas manuales…</div></div>';
+  let r;
+  try{ r = await cargarManuales(desde, hasta); }
+  catch(e){ if(cont.isConnected) cont.innerHTML = '<div class="alert alert-bad">No se pudo traer el reporte: '+esc(e.message)+'</div>'; return; }
+  if(!cont.isConnected) return;
+  const ms = (r.marcajes||[]).filter(m=>!empId || m.empId===empId)
+    .sort((a,b)=>(b.fecha+' '+b.hora).localeCompare(a.fecha+' '+a.hora));
+  const cargadas = ms.filter(m=>m.origen!=='APP');
+  const n = {total:cargadas.length, auto:ms.filter(m=>m.autorregistro).length, sin:ms.filter(m=>m.sinAutor).length,
+             casa:ms.filter(m=>m.homeOffice).length, rev:ms.filter(m=>m.revision==='POR_REVISAR').length};
+  const porAutor = (r.porAutor||[]).slice().sort((a,b)=>b.total-a.total);
+  const borradas = r.borradas || [];
+  const MAX = 300;
+  cont.innerHTML =
+    '<p class="hint" style="margin:0 0 12px">Las marcas que no hizo la persona en el momento (manuales, corregidas, declaradas) y las que quedaron por revisar, '+
+      'con quién las cargó. Sirve también para mirar lo de antes de este control. Se descarga con <b>Descargar Excel</b>.</p>'+
+    '<div class="alert '+(n.auto||n.sin||n.casa ? 'alert-warn' : 'alert-ok')+'" style="margin-bottom:16px;text-align:left">'+
+      '<b>'+n.total+' marca'+(n.total===1?'':'s')+' cargada'+(n.total===1?'':'s')+' a mano</b> en el periodo'+
+      (n.auto ? ' · <b>'+n.auto+'</b> se la'+(n.auto===1?'':'s')+' cargó la misma persona' : '')+
+      (n.sin ? ' · <b>'+n.sin+'</b> sin autor' : '')+
+      (n.casa ? ' · <b>'+n.casa+'</b> hablan de trabajo desde casa' : '')+
+      (n.rev ? ' · <b>'+n.rev+'</b> por revisar' : '')+
+      (borradas.length ? ' · <b>'+borradas.length+'</b> borrado'+(borradas.length===1?'':'s')+' con rastro' : '')+'.</div>'+
+    (porAutor.length
+      ? '<h3 style="margin:0 0 8px;font-size:15px">Quién las cargó</h3>'+
+        '<div class="tblwrap" style="margin-bottom:22px"><div class="tblscroll"><table><thead><tr><th>Cargó</th><th>Marcas</th><th>A sí mismo</th><th>Hablan de casa</th></tr></thead><tbody>'+
+        porAutor.map(a=>'<tr><td class="name">'+esc(a.autor)+'</td><td class="num">'+a.total+'</td>'+
+          '<td class="num">'+(a.autorregistros ? '<span class="tag tag-bad">'+a.autorregistros+'</span>' : '0')+'</td>'+
+          '<td class="num">'+(a.homeOffice ? '<span class="tag tag-warn">'+a.homeOffice+'</span>' : '0')+'</td></tr>').join('')+
+        '</tbody></table></div></div>' : '')+
+    '<h3 style="margin:0 0 8px;font-size:15px">Marcas</h3>'+
+    (ms.length
+      ? '<div class="tblwrap"><div class="tblscroll"><table class="tcards"><thead><tr><th>Colaborador</th><th>Día</th><th>Hora</th><th>Tipo</th><th>Origen</th><th>Motivo</th><th>Cargó</th><th>Señales</th></tr></thead><tbody>'+
+        ms.slice(0, MAX).map(m=>'<tr>'+
+          '<td class="name">'+esc(nombrePropio(m.nombre))+'</td>'+
+          '<td class="num" data-l="Día">'+esc(fechaCorta(m.fecha))+'</td>'+
+          '<td class="num" data-l="Hora">'+esc(m.hora)+'</td>'+
+          '<td data-l="Tipo">'+esc(m.tipo)+'</td>'+
+          '<td data-l="Origen"><span class="tag tag-warn" style="font-size:9px">'+esc(m.origen)+'</span></td>'+
+          '<td class="tc-wide" data-l="Motivo" style="white-space:normal;min-width:180px">'+esc(m.motivo||'')+'</td>'+
+          '<td class="tc-wide" data-l="Cargó" style="white-space:normal">'+(quienCargo(m) ? esc(quienCargo(m)) : '<span style="color:var(--muted)">sin dato</span>')+'</td>'+
+          '<td class="tc-wide" data-l="Señales" style="white-space:normal">'+(senalesManual(m) || '<span style="color:var(--muted)">ninguna</span>')+'</td>'+
+        '</tr>').join('')+'</tbody></table></div></div>'+
+        (ms.length > MAX ? '<p style="font-size:12.5px;color:var(--muted)">Se muestran las '+MAX+' más recientes de '+ms.length+'. El Excel las trae todas.</p>' : '')
+      : '<div class="tblwrap"><div class="empty">No hay marcas manuales en el periodo.</div></div>')+
+    (borradas.length
+      ? '<h3 style="margin:22px 0 8px;font-size:15px">Marcas borradas</h3>'+
+        '<div class="tblwrap"><div class="tblscroll"><table><thead><tr><th>Día</th><th>Hora</th><th>Qué se borró</th></tr></thead><tbody>'+
+        borradas.map(a=>'<tr><td class="num">'+esc(fechaCorta(a.fecha))+'</td><td class="num">'+esc(a.hora)+'</td>'+
+          '<td style="white-space:normal;min-width:260px">'+esc(a.detalle)+'</td></tr>').join('')+
+        '</tbody></table></div></div>' : '');
+}
+
+async function exportarManuales(desde, hasta, empId){
+  let r;
+  try{ r = await cargarManuales(desde, hasta); }
+  catch(e){ toast('No se pudo traer el reporte: '+e.message); return; }
+  const ms = (r.marcajes||[]).filter(m=>!empId || m.empId===empId)
+    .sort((a,b)=>(a.fecha+' '+a.hora).localeCompare(b.fecha+' '+b.hora));
+  const si = v=>v ? 'SÍ' : '';
+  const marcas = ms.map(m=>({
+    'Fecha':fechaCorta(m.fecha), 'Hora':m.hora, 'Tipo':m.tipo, 'Colaborador':m.nombre, 'Área':m.area||'',
+    'Origen':m.origen, 'Motivo':m.motivo||'', 'Código de motivo':m.motivoCodigo||'',
+    'Cargó (nombre)':m.registradoPor||'', 'Cargó (usuario)':m.autorUsuario||'',
+    'Se la cargó a sí mismo':si(m.autorregistro), 'Sin autor':si(m.sinAutor), 'Habla de casa':si(m.homeOffice),
+    'Revisión':m.revision||'', 'Por qué quedó por revisar':razonesRevision(m).join('; ')
+  }));
+  const autores = (r.porAutor||[]).map(a=>({'Cargó':a.autor, 'Marcas':a.total, 'A sí mismo':a.autorregistros, 'Hablan de casa':a.homeOffice}));
+  const borradas = (r.borradas||[]).map(a=>({'Fecha':fechaCorta(a.fecha), 'Hora':a.hora, 'Qué se borró':a.detalle}));
+  const nombre = 'Marcas_manuales_'+desde+'_a_'+hasta;
+  if(!marcas.length && !borradas.length){ toast('No hay marcas manuales en el rango'); return; }
+  if(typeof XLSX==='undefined'){
+    dl(new Blob(['﻿'+toCSV(marcas)],{type:'text/csv;charset=utf-8'}), nombre+'.csv');
+    toast('Descargado como CSV');
+    return;
+  }
+  const wb = XLSX.utils.book_new();
+  const hoja = (datos, titulo)=>{ if(datos.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(datos), titulo); };
+  hoja(marcas, 'Marcas manuales');
+  hoja(autores, 'Por quién las cargó');
+  hoja(borradas, 'Marcas borradas');
+  XLSX.writeFile(wb, nombre+'.xlsx');
+  toast('Excel descargado');
+}
+
+/* ---------- Configuración → Controles de marcas ----------
+   Los cinco interruptores de Config y sus opciones. Guardar manda solo estas
+   claves junto con la configuración de siempre; el servidor reescribe la hoja,
+   conserva lo que el panel no manda y borra su memoria, así el cambio vale al
+   instante (editar la hoja a mano tarda hasta 15 minutos en surtir efecto). */
+function listaUsuariosCtl(txt){
+  return String(txt||'').split(/[,;|\s]+/).map(u=>u.trim().toLowerCase()).filter(Boolean)
+    .filter((u,i,a)=>a.indexOf(u)===i);
+}
+
+async function tabControles(b){
+  if(!hayServidor()){ b.innerHTML = '<div class="alert alert-warn">Los controles viven en el servidor: conéctalo primero en Servidor y datos.</div>'; return; }
+  b.innerHTML = '<div class="cfg"><h3>Controles de marcas</h3><p style="color:var(--muted)">Cargando…</p></div>';
+  let us = null;
+  // Lo último del servidor (los interruptores) y los usuarios, para avisar a quién falta vincular
+  try{ await sincronizarArranque(); }catch(e){}
+  try{ const r = await api('usuarios', {}, {timeout:20000}); if(r && r.ok) us = r.usuarios || []; }catch(e){}
+  if(TAB !== 'cfg' || CFG_SEC !== 'controles' || !b.isConnected) return;
+  const viejo = VERSIONES.servidor !== null && VERSIONES.servidor < 27;
+
+  const v = k=>CTL[k] == null ? '' : String(CTL[k]);
+  const ayuda = t=>'<div style="font-size:11.5px;color:var(--muted);margin-top:4px;line-height:1.45">'+t+'</div>';
+  const sw = k=>'<div class="frow"><div><label>Estado</label><select id="ctl_'+k+'" data-ctl="'+k+'">'+
+    '<option value="0"'+(ctlOn(k)?'':' selected')+'>Apagado: como hasta hoy</option>'+
+    '<option value="1"'+(ctlOn(k)?' selected':'')+'>Encendido</option></select></div></div>';
+  const txt = (k, label, ph, ay)=>'<div class="frow"><div><label>'+label+'</label>'+
+    '<input id="ctl_'+k+'" data-opt="'+k+'" value="'+esc(v(k))+'" placeholder="'+esc(ph)+'" autocapitalize="none" spellcheck="false">'+(ay?ayuda(ay):'')+'</div></div>';
+  const num = (k, label, ph, ay)=>'<div class="frow"><div><label>'+label+'</label>'+
+    '<input id="ctl_'+k+'" data-opt="'+k+'" type="number" min="0" step="1" value="'+esc(v(k))+'" placeholder="'+esc(ph)+'">'+(ay?ayuda(ay):'')+'</div></div>';
+  const estado = k=>ctlOn(k) ? ' <span class="tag tag-ok" style="font-size:10px;vertical-align:middle">ENCENDIDO</span>'
+                              : ' <span class="tag tag-neutral" style="font-size:10px;vertical-align:middle">APAGADO</span>';
+
+  // Quién quedaría sin poder aprobar o cargar: rol que aprueba o está en una lista, sin colaborador vinculado
+  const enListas = listaUsuariosCtl([v('manualUsuarios'), v('casaAprobadores'), v('aprobadoresSuplentes')].join(','));
+  const sinVinculo = (us||[]).filter(u=>u.activo && !u.empId && u.rol!=='servicio' &&
+    (u.rol==='admin' || u.rol==='permisos' || u.rol==='area' || enListas.indexOf(u.usuario)>=0));
+  const servicio = (us||[]).filter(u=>u.rol==='servicio');
+  const tol = Number(CFG.tolerancia);
+
+  b.innerHTML =
+    '<div class="cfg" style="margin-bottom:16px"><h3>Controles de marcas</h3>'+
+      '<p class="hint" style="margin-bottom:0">Cada control viene <b>apagado</b> y, apagado, todo funciona como siempre. '+
+        'Enciéndelos de a uno. Guardar aplica el cambio al instante; si cambias la hoja Config a mano, vuelve aquí y pulsa Guardar '+
+        '(o Reparar), porque el servidor la recuerda hasta 15 minutos.</p>'+
+      (viejo ? '<div class="alert alert-bad" style="margin:12px 0 0">El servidor tiene la versión '+esc(VERSIONES.servidor)+
+               ' y estos controles necesitan la 27. Hasta que se publique, encenderlos no hace nada.</div>' : '')+
+      (sinVinculo.length
+        ? '<div class="alert alert-warn" style="margin:12px 0 0;text-align:left"><b>Antes de encender:</b> estos usuarios no están vinculados a su colaborador: '+
+          sinVinculo.map(u=>'<b>'+esc(u.nombre)+'</b> ('+esc(u.usuario)+')').join(', ')+'. '+
+          'Con cualquier control encendido no podrán aprobar permisos ni celulares, cargar marcas ni revisarlas. '+
+          'Vincúlalos en <b>Usuarios</b> con «Es este colaborador».</div>' : '')+
+    '</div>'+
+    '<div class="cfgrid">'+
+
+    '<div class="cfg" style="grid-column:1/-1"><h3>Marcas manuales'+estado('controlManuales')+'</h3>'+
+      '<p class="hint">Solo carga marcas a mano quien diga la lista, nunca las propias, y firma el usuario que entró. '+
+        'El motivo se elige de una lista cerrada (sin trabajo desde casa); uno fuera de la lista no se rechaza: queda <b>por revisar</b>. '+
+        'Aprobar permisos que escriben marcas sigue la misma regla, y borrar marcas deja rastro. Activa el reporte <b>Marcas manuales</b> en Reportes.</p>'+
+      sw('controlManuales')+
+      txt('manualUsuarios', 'Usuarios que cargan marcas manuales', 'barbara', 'Usuarios del panel separados por coma. Vacío: cualquier administrador.')+
+    '</div>'+
+
+    '<div class="cfg" style="grid-column:1/-1"><h3>Trabajo desde casa'+estado('controlCasa')+'</h3>'+
+      '<p class="hint">El permiso «Trabajar desde casa» se pide con anticipación. Con menos días, la app lo deja enviar solo como emergencia '+
+        'y queda marcado <b>sin aviso</b>. Lo resuelve quien diga la lista y avisa por correo a quien aprueba y a Gerencia.</p>'+
+      sw('controlCasa')+
+      num('casaDiasAnticipacion', 'Días hábiles de anticipación', '2', 'Lunes a viernes sin feriados, sin contar hoy ni el día pedido. Pedido el lunes, para el jueves hay 2.')+
+      txt('casaAprobadores', 'Usuarios que aprueban o rechazan', 'barbara', 'Separados por coma. Vacío: administradores y quienes aprueban permisos.')+
+      '<div class="frow"><div><label>Jefe de área</label><select id="ctl_casaJefe" data-opt="casaJefe">'+
+        [['','Como hoy: su visto bueno es opcional'],['visto','Sin el visto bueno del jefe no se aprueba'],['aviso','El jefe solo recibe el correo']]
+          .map(([k,t])=>'<option value="'+k+'"'+(v('casaJefe').toLowerCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select></div></div>'+
+      num('casaTopeMes', 'Tope de días desde casa por persona y mes', '0', '0 o vacío: sin tope. Los pedidos rechazados no cuentan.')+
+      txt('correoGerencia', 'Correos de Gerencia para los avisos', 'gerencia@empresa.com', 'Separados por coma.')+
+    '</div>'+
+
+    '<div class="cfg" style="grid-column:1/-1"><h3>Marcas enviadas tarde'+estado('controlDiferidos')+'</h3>'+
+      '<p class="hint">Las marcas que salen de la cola del celular (sin señal) nunca se rechazan; las sospechosas quedan <b>por revisar</b>: '+
+        'las que llegan con muchas horas de retraso, las que con la hora de llegada tendrían tardanza y las de un reloj adelantado. '+
+        'La salida declarada de un día pasado vuelve a servir, con el mismo plazo de 15 días.</p>'+
+      sw('controlDiferidos')+
+      num('diferidoHorasMax', 'Horas de retraso desde las que queda por revisar', '12', '')+
+      num('diferidoMinRevisar', 'Minutos de retraso desde los que se mira la tardanza', isNaN(tol) ? '' : String(tol),
+          'Vacío: la tolerancia'+(isNaN(tol) ? '' : ' ('+tol+' min)')+'. Nunca más que la tolerancia.')+
+    '</div>'+
+
+    '<div class="cfg" style="grid-column:1/-1"><h3>Celular por persona'+estado('controlCelulares')+'</h3>'+
+      '<p class="hint">Un celular aprobado por persona. El celular aprobado de otra persona se rechaza siempre. Un celular nuevo no pierde la marca: '+
+        'queda <b>por revisar</b> y el celular espera que lo apruebes de un toque en Personal → Celulares vinculados.</p>'+
+      (!(String(CFG.exigirDispositivo)==='true' || CFG.exigirDispositivo===true)
+        ? '<div class="alert alert-warn" style="margin-bottom:12px">Solo actúa con <b>Un celular por persona</b> activado (Sedes y marcaje).</div>' : '')+
+      sw('controlCelulares')+
+    '</div>'+
+
+    '<div class="cfg" style="grid-column:1/-1"><h3>Quién resuelve lo de RR.HH.</h3>'+
+      '<p class="hint">Lo de una persona que está en las listas de arriba (por ejemplo, la marca o el permiso de la propia RR.HH.) no lo resuelve ella.</p>'+
+      txt('aprobadoresSuplentes', 'Usuarios suplentes', 'diego', 'Separados por coma. Vacío: otro de la misma lista o un administrador.')+
+    '</div>'+
+
+    '<div class="cfg" style="grid-column:1/-1"><h3>Usuario de servicio de n8n'+estado('servicioN8n')+'</h3>'+
+      '<p class="hint">Habilita el usuario con permisos «Servicio automático»: solo pide los resúmenes y las salidas pendientes, y nunca entra al panel. '+
+        'Apagado, ese usuario no abre nada.</p>'+
+      sw('servicioN8n')+
+      '<p style="font-size:12.5px;color:var(--muted);margin:-4px 0 0;line-height:1.55">'+
+        (us ? (servicio.length ? 'Usuario de servicio: '+servicio.map(u=>'<b>'+esc(u.usuario)+'</b>'+(u.activo?'':' (desactivado)')).join(', ')+'.'
+                               : 'Todavía no hay un usuario de servicio: créalo en <b>Usuarios</b>.') : '')+'</p>'+
+    '</div>'+
+
+    '</div>'+
+    '<div id="ctlErr"></div>'+
+    '<div class="csave" id="ctlBar"><span id="ctlTxt">Los cambios de esta sección se guardan con este botón.</span>'+
+      '<span class="grow"></span><button class="btn btn-sm" id="ctlG">Guardar controles</button></div>';
+
+  const bar = b.querySelector('#ctlBar');
+  const sucio = ()=>{ bar.classList.add('sucio'); b.querySelector('#ctlTxt').textContent = '✏️ Tienes cambios sin guardar'; };
+  b.addEventListener('input', ev=>{ if(!ev.target.closest('#ctlBar')) sucio(); });
+  b.addEventListener('change', ev=>{ if(!ev.target.closest('#ctlBar')) sucio(); });
+
+  b.querySelector('#ctlG').onclick = async ()=>{
+    const err = t=>{ b.querySelector('#ctlErr').innerHTML = '<div class="alert alert-bad" style="margin-top:16px;text-align:left">'+t+'</div>'; };
+    b.querySelector('#ctlErr').innerHTML = '';
+    // Las catorce claves, siempre: vacía = se borra la fila (apagado o valor por defecto)
+    const val = {};
+    CLAVES_CTL.forEach(k=>{ val[k] = ''; });
+    b.querySelectorAll('[data-ctl]').forEach(s=>{ val[s.dataset.ctl] = s.value==='1' ? 'true' : ''; });
+    b.querySelectorAll('[data-opt]').forEach(i=>{ val[i.dataset.opt] = String(i.value||'').trim(); });
+    ['manualUsuarios','casaAprobadores','aprobadoresSuplentes'].forEach(k=>{ val[k] = listaUsuariosCtl(val[k]).join(','); });
+    val.correoGerencia = val.correoGerencia.split(/[,;\s]+/).filter(Boolean).join(', ');
+
+    for(const [k, nombre, max] of [['casaDiasAnticipacion','Días hábiles de anticipación',30],['casaTopeMes','Tope de días desde casa',31],
+                                   ['diferidoHorasMax','Horas de retraso',720],['diferidoMinRevisar','Minutos de retraso',240]]){
+      if(val[k]==='') continue;
+      if(!/^\d+$/.test(val[k]) || +val[k] > max) return err(esc(nombre)+': escribe un número entero entre 0 y '+max+'.');
+    }
+    if(val.diferidoHorasMax==='0') return err('Horas de retraso: tiene que ser 1 o más.');
+    if(val.diferidoMinRevisar!=='' && !isNaN(tol) && +val.diferidoMinRevisar > tol)
+      return err('Minutos de retraso: no puede pasar la tolerancia ('+tol+' min). Si fuera más, atrasar el reloj menos que ese margen borraría una tardanza sin revisión.');
+    const malos = val.correoGerencia ? val.correoGerencia.split(/,\s*/).filter(c=>!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(c)) : [];
+    if(malos.length) return err('Correo no válido: '+esc(malos.join(', '))+'.');
+    if(us){
+      const existen = new Set(us.map(u=>u.usuario));
+      const nombrados = listaUsuariosCtl([val.manualUsuarios, val.casaAprobadores, val.aprobadoresSuplentes].join(','));
+      const noExisten = nombrados.filter(u=>!existen.has(u));
+      if(noExisten.length) return err('Estos usuarios no existen: <b>'+esc(noExisten.join(', '))+'</b>. Escribe el usuario con el que entran al panel (Configuración → Usuarios).');
+      const enciende = ['controlCelulares','controlManuales','controlCasa','controlDiferidos'].some(k=>val[k]==='true');
+      const listas = nombrados;
+      const sinV = us.filter(u=>u.activo && !u.empId && u.rol!=='servicio' &&
+        (u.rol==='admin' || u.rol==='permisos' || u.rol==='area' || listas.indexOf(u.usuario)>=0));
+      if(enciende && sinV.length && !confirm('Estos usuarios no están vinculados a su colaborador y, con un control encendido, '+
+           'no podrán aprobar, cargar ni revisar marcas:\n\n'+sinV.map(u=>'· '+u.nombre+' ('+u.usuario+')').join('\n')+
+           '\n\nVincúlalos en Usuarios con «Es este colaborador». ¿Guardar igual?')) return;
+    }
+
+    const bt = b.querySelector('#ctlG'); bt.disabled = true; bt.textContent = 'Guardando…';
+    try{
+      // Guardar reescribe la hoja Config entera: se parte de lo más reciente del servidor
+      await sincronizarArranque();
+      const r = await api('config', {datos: Object.assign({}, CFG, val)}, {timeout:30000, soloPost:true});
+      if(r && r.ok){
+        leerControles(val);
+        toast('Controles guardados y enviados al servidor');
+        await sincronizarArranque().catch(()=>{});
+        if(TAB==='cfg' && CFG_SEC==='controles') renderTab();
+        return;
+      }
+      err(esc((r && r.error) || 'El servidor no guardó los cambios.'));
+    }catch(e){ err('Sin conexión con el servidor: no se guardó nada.'); }
+    bt.disabled = false; bt.textContent = 'Guardar controles';
   };
 }
 
@@ -10460,7 +11164,7 @@ const CFG_MAPA = {
 function tabConfiguracion(b){
   if(soloVista()) CFG_SEC = 'personal';
   const secs = [['personal','👥','Personal'],['horarios','🕘','Horarios y calendario'],['sedes','📍','Sedes y marcaje'],
-                ['avisos','💬','Avisos y WhatsApp'],['empresa','🏢','Empresa y acceso'],['usuarios','🔑','Usuarios'],['sistema','⚙️','Servidor y datos']]
+                ['avisos','💬','Avisos y WhatsApp'],['empresa','🏢','Empresa y acceso'],['usuarios','🔑','Usuarios'],['controles','🛡️','Controles de marcas'],['sistema','⚙️','Servidor y datos']]
                .filter(x=>!soloVista() || x[0]==='personal');
   const activos = EMP.filter(e=>e.activo).length;
   b.innerHTML = '<div class="clay"><nav class="cmenu">'+
@@ -10471,6 +11175,7 @@ function tabConfiguracion(b){
   const main = $('#cMain');
   if(CFG_SEC==='personal') return tabPersonal(main);
   if(CFG_SEC==='usuarios') return tabUsuarios(main);
+  if(CFG_SEC==='controles') return tabControles(main);
   main.innerHTML = '<div id="cfgBloque"></div><div id="qrBloque"></div>';
   tabCfg($('#cfgBloque'));
   tabQr($('#qrBloque'));
@@ -10551,7 +11256,8 @@ async function tabUsuarios(b){
         '<td><b>'+esc(x.nombre)+'</b>'+(USUARIO && USUARIO.usuario===x.usuario?' <span class="tag tag-ok" style="font-size:10px">tú</span>':'')+'</td>'+
         '<td><code>'+esc(x.usuario)+'</code></td>'+
         '<td>'+esc(ROLES_USU[x.rol]||x.rol)+(x.rol==='area' && x.areas && x.areas.length ? '<div style="font-size:11.5px;color:var(--muted)">'+esc(x.areas.map(nombrePropio).join(', '))+'</div>' : '')+'</td>'+
-        '<td>'+(x.activo?'<span class="tag tag-ok">Activo</span>':'<span class="tag tag-neutral">Desactivado</span>')+'</td>'+
+        '<td>'+(x.activo?'<span class="tag tag-ok">Activo</span>':'<span class="tag tag-neutral">Desactivado</span>')+
+          (algunCtl() && x.activo && !x.empId && x.rol!=='servicio' && x.rol!=='vista' ? ' <span class="tag tag-warn" title="Con los controles de marcas encendidos no puede aprobar ni cargar marcas">SIN VINCULAR</span>' : '')+'</td>'+
         '<td style="white-space:nowrap"><button class="btn btn-sm btn-line" data-uhis="'+esc(x.usuario)+'">Historial ('+resueltosPor(x).length+')</button> '+
           '<button class="btn btn-sm btn-line" data-ued="'+esc(x.usuario)+'">Editar</button></td></tr>').join('')+
       '</tbody></table></div>' : '<div class="alert alert-info">Todavía no hay usuarios. Crea el primero.</div>')+
@@ -10604,10 +11310,12 @@ function editarUsuario(u, alTerminar){
     '<div id="uArea" style="display:none"><div class="frow"><div><label>Áreas que maneja</label><div id="uAreas" style="display:flex;flex-wrap:wrap;gap:6px 14px">'+
       Array.from(new Set(EMP.map(e=>e.area).filter(Boolean))).sort().map(a=>'<label style="display:flex;gap:6px;align-items:center;font-size:14px;font-weight:600">'+
         '<input type="checkbox" value="'+esc(a)+'"'+((u.areas||[]).indexOf(a)>=0?' checked':'')+' style="width:18px;height:18px"> '+esc(nombrePropio(a))+'</label>').join('')+
-      '</div></div></div>'+
-      '<div class="frow"><div><label>Es este colaborador (no podrá aprobarse ni corregirse a sí mismo)</label><select id="uEmp"><option value="">— Elige —</option>'+
+      '</div></div></div></div>'+
+      // Para todos los roles: con un control de marcas encendido, quien no está vinculado
+      // a su colaborador no puede aprobar ni cargar marcas (el servidor no sabría si es lo suyo).
+      '<div class="frow"><div><label>Es este colaborador (no podrá aprobarse, cargarse marcas ni corregirse a sí mismo)</label><select id="uEmp"><option value="">— Elige —</option>'+
         EMP.filter(e=>e.activo).slice().sort((x,y)=>x.nombre.localeCompare(y.nombre)).map(e=>'<option value="'+esc(e.id)+'"'+(u.empId===e.id?' selected':'')+'>'+esc(nombrePropio(e.nombre))+' · '+esc(nombrePropio(e.area||''))+'</option>').join('')+
-      '</select></div></div></div>'+
+      '</select></div></div>'+
     '<div class="frow"><div><label>'+(nuevo ? 'Clave (mínimo 8 caracteres)' : 'Nueva clave (vacío = no se cambia)')+'</label>'+
       '<input id="uC" type="text" autocomplete="new-password" spellcheck="false" placeholder="'+(nuevo?'':'••••••••')+'"></div></div>'+
     '<button type="button" class="btn btn-sm btn-line" id="uGen">Generar una clave</button>'+
@@ -10688,14 +11396,14 @@ function tabPersonal(b){
     wireJefes(b);
   }else if(PER_SUB==='cel'){
     const gente = EMP.filter(e=>e.activo).sort((a,c)=>a.nombre.localeCompare(c.nombre));
-    b.innerHTML = cab +
+    b.innerHTML = cab + bloqueCelularesPendientes() +
       '<p class="rd" style="margin:0 0 10px">'+(CFG.exigirDispositivo
         ? 'El control de dispositivo está <b>activado</b>: cada quien marca solo desde su celular. Si alguien cambia de teléfono, libéralo aquí.'
         : 'El control de dispositivo está <b>desactivado</b> (Configuración → Sedes y marcaje). Los vínculos se registran igual.')+'</p>'+
       '<div class="rtbl">'+gente.map(e=>'<div class="ptr pcel"><div class="rwho"><b>'+esc(nombrePropio(e.nombre))+'</b><small>'+esc(nombrePropio(e.area))+'</small></div>'+
         '<div>'+celularDe(e)+'</div><div style="text-align:right">'+(DISP[e.id]?'<button class="btn btn-sm btn-line" data-lib="'+esc(e.id)+'">Liberar</button>':'')+'</div></div>').join('')+'</div>'+
       seccionSenales();
-    wireLiberar(b); wireSenales(b);
+    wireLiberar(b); wireSenales(b); wireControles(b);
   }else{
     const norm = t=>String(t||'').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
     const q = norm(PER_BUS);
