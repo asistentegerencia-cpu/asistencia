@@ -10520,7 +10520,8 @@ function organizarConfig(main){
    Cada persona entra con su usuario y su clave. Administrador puede cambiar
    cosas; Solo vista mira y no cambia nada. Las claves se guardan en el servidor
    como huella: ni la app ni la hoja las tienen escritas. */
-const ROLES_USU = {admin:'Administrador', area:'Jefe de área (solo su equipo)', permisos:'Solo vista + aprobar permisos', vista:'Solo vista'};
+const ROLES_USU = {admin:'Administrador', area:'Jefe de área (solo su equipo)', permisos:'Solo vista + aprobar permisos', vista:'Solo vista',
+                   servicio:'Servicio automático (n8n: solo resúmenes, no entra al panel)'};
 /* El usuario se arregla solo: sin tildes, en minúsculas y con punto en vez de
    espacios («Auditoría de Dirección» → «auditoria.de.direccion»). */
 function limpiarUsuario(t){
