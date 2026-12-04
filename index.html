@@ -3562,52 +3562,17 @@ function idDispositivo(){
 }
 
 /* ---- Bloqueos de ubicación ----
-   Cuando la ubicación impide marcar la entrada, se le cuenta al servidor con qué
-   lectura pasó: distancia a la sede, precisión (±m), cuántos segundos tenía la
-   lectura y si era la «aproximada». Sin coordenadas. Con eso Administración ve
-   si fue una mala lectura dentro de la oficina o alguien que estaba lejos.
-   Solo informa: va por fuera de api() (no cambia el aviso de conexión), sin
-   reintentos ni cola, y si falla no pasa nada. Se apaga con registroBloqueos = false. */
+   Si al marcar la entrada el GPS no da «dentro», el pedido de marcar lleva además
+   cómo era la lectura: precisión (±m), cuántos segundos tenía y si era la
+   «aproximada». Si el servidor la rechaza por la ubicación, lo anota con eso (sin
+   coordenadas) y Administración ve si fue una mala lectura o alguien lejos.
+   Con el GPS «dentro» el pedido es el de siempre. */
 function datosLectura(){
-  const sd = GEO.sede ? todasLasSedes().find(x=>x.id===GEO.sede) : null;
   return {
-    gps: GEO.estado,
-    dist: GEO.dist==null ? '' : GEO.dist,
-    radio: sd ? sd.radio : (+CFG.radio || 150),
     precision: GEO.precision==null || GEO.lat==null ? '' : GEO.precision,
     edad: GEO.ts && GEO.lat!=null ? Math.max(0, Math.round((Date.now() - GEO.ts)/1000)) : '',
-    aproximada: !!(GEO.precision >= 1000),
-    sede: GEO.sede || ''
+    aproximada: !!(GEO.precision >= 1000)
   };
-}
-function enviarBloqueo(datos){
-  try{
-    if(!hayServidor()) return;
-    const v = String(CFG.registroBloqueos==null ? '' : CFG.registroBloqueos).trim().toLowerCase();
-    if(v==='false' || v==='no' || v==='0') return;
-    const ctrl = new AbortController();
-    const corte = setTimeout(()=>ctrl.abort(), 15000);
-    fetch(CFG.apiUrl, {method:'POST', body:JSON.stringify(Object.assign({accion:'bloqueo'}, datos)),
-                       redirect:'follow', signal:ctrl.signal})
-      .then(r=>r.json())                    // se lee y se descarta: solo informa
-      .catch(()=>{})
-      .then(()=>clearTimeout(corte));
-  }catch(e){ /* solo informa */ }
-}
-/* El botón de entrada quedó bloqueado por la ubicación (ya sin afinar): un aviso
-   cada 10 minutos como mucho por celular, aunque la pantalla se repinte. */
-const BLOQ_AVISO_MS = 10*60000;
-function avisarBloqueoLocal(emp){
-  try{
-    if(!emp || (GEO.estado!=='fuera' && GEO.estado!=='error')) return;
-    const ult = load('ca_blq_ult', null);
-    if(ult && ult.empId===emp.id && Date.now() - ult.ts < BLOQ_AVISO_MS) return;
-    localStorage.setItem('ca_blq_ult', JSON.stringify({ts:Date.now(), empId:emp.id}));
-    enviarBloqueo(Object.assign({id:emp.id, ident:emp.dni || emp.tel || emp.email || emp.id,
-      motivo: GEO.estado==='error' ? 'sin_ubicacion' : 'fuera_zona',
-      detalle: GEO.estado==='error' ? String(GEO.msg||'') : '',
-      equipo: infoEquipo(), deviceId: idDispositivo()}, datosLectura()));
-  }catch(e){ }
 }
 
 /* Reintenta los marcajes que quedaron en cola. Se llama al arrancar, al volver
@@ -3683,7 +3648,6 @@ async function sincronizarArranqueAhora(){
   if(typeof r.bloqueosFilas === 'number') BLOQ_FILAS = r.bloqueosFilas;
   if(r.cfg) CFG.tieneCorreoAlertas = !!r.cfg.tieneCorreoAlertas;
   if(r.cfg) leerControles(r.cfg);
-  if(r.cfg) CFG.registroBloqueos = r.cfg.registroBloqueos == null ? '' : String(r.cfg.registroBloqueos);
   if(r.cfg){
     // El servidor manda en las reglas del negocio; lo del equipo se queda local
     ['turnos','feriados','tolerancia','umbralGrave','lat','lng','radio','gpsModo','sabadosTrabajados','domingosTrabajados',
@@ -6633,7 +6597,6 @@ function pintarBoton(emp){
       return;
     }
     if(icn) icn.innerHTML = ico('lock');
-    if(btn.dataset.tipo==='ENTRADA') avisarBloqueoLocal(emp);
     if(GEO.estado==='error'){
       // el problema es el permiso o la señal, no la distancia
       hint.textContent = 'Activa tu ubicación para poder marcar';
@@ -7012,7 +6975,6 @@ async function marcar(){
     btn.disabled = true;
     $('#mkBtnLabel').textContent = 'REGISTRANDO…';
     $('#mkBtnHint').textContent  = 'Un momento';
-    const lectura = datosLectura();     // cómo estaba el GPS al tocar el botón
     const datosMarcaje = {
       ident: emp.dni || emp.tel || emp.email || emp.id,
       id: emp.id, cid, tipo,
@@ -7020,6 +6982,8 @@ async function marcar(){
       gps: GEO.estado, deviceId: idDispositivo(), equipo: infoEquipo(),
       sede: GEO.sede || 'PRINCIPAL', sedeNombre: GEO.sedeNombre || sedePrincipal().nombre
     };
+    // Cómo estaba el GPS al tocar el botón, por si el servidor rechaza por la ubicación
+    if(GEO.estado !== 'dentro') Object.assign(datosMarcaje, datosLectura());
     try{
       let r = await api('marcar', datosMarcaje, {timeout:45000});
 
@@ -7075,9 +7039,6 @@ async function marcar(){
           throw new Error('servidor ocupado');   // lo recoge el catch y lo encola
         }
         ULTIMO_PROBLEMA = {hora: hhmm(new Date()), tipo, motivo: r.motivo, error: r.error || ''};
-        // El servidor ya anotó el rechazo; el celular le agrega la precisión de la lectura
-        if(r.motivo==='fuera_zona' || r.motivo==='sin_ubicacion')
-          enviarBloqueo(Object.assign({id:emp.id, ident:datosMarcaje.ident, cid}, lectura));
         btn.disabled=false; $('#mkBtnLabel').textContent = etiquetaPrevia;
         // El rechazo por dispositivo merece una explicación en pantalla, no un aviso que se va
         if(r.motivo==='otro_dispositivo' || r.motivo==='sin_dispositivo'){
@@ -10802,8 +10763,8 @@ async function pintarBloqueos(cont, desde, hasta, empId){
   const filasEmp = Object.keys(porEmp).map(id=>{ const l = porEmp[id]; return {id, nombre:l[0].nombre, l, c:cuenta(l)}; })
     .sort((a,b)=>b.c.falla-a.c.falla || b.c.total-a.c.total);
   cont.innerHTML =
-    '<p class="hint" style="margin:0 0 12px">Cada vez que la ubicación no dejó marcar una entrada: el botón quedó bloqueado en el celular o el servidor la rechazó. '+
-      '<b>Probable falla de lectura</b>: la precisión del GPS (±m) alcanzaba para que la persona estuviera dentro de la zona; '+
+    '<p class="hint" style="margin:0 0 12px">Cada vez que el servidor rechazó una entrada por la ubicación (fuera de zona o sin ubicación). '+
+      '<b>Probable falla de lectura</b>: la precisión del GPS (±m) alcanzaba para que la persona estuviera dentro de la zona, o la lectura era aproximada o de hace más de 2 minutos; '+
       '<b>realmente lejos</b>: ni con esa duda llegaba. No se guardan coordenadas, solo la distancia y la precisión.</p>'+
     (r.activo===false ? '<div class="alert alert-warn" style="text-align:left">El registro está apagado (<b>registroBloqueos</b> = false en la hoja Config): no se anotan bloqueos nuevos.</div>' : '')+
     '<div class="alert '+(n.falla ? 'alert-warn' : 'alert-ok')+'" style="margin-bottom:16px;text-align:left">'+

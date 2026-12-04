@@ -255,9 +255,6 @@ function enrutar(p) {
                         return arranque(rol === 'servicio' ? '' : rol, p);
     case 'identificar': return identificar(p);
     case 'marcar':      return marcar(p);
-    // El celular cuenta que la ubicación le bloqueó la entrada (solo informa:
-    // nunca cambia una marca y siempre responde ok)
-    case 'bloqueo':     return reportarBloqueo(p);
     case 'mios':        return mios(p);
     case 'permiso':     return pedirPermiso(p);
     // Jefes de área: se identifican con su DNI y su PIN en cada pedido
@@ -3240,16 +3237,16 @@ function marcar(p) {
    BLOQUEOS DE UBICACIÓN
    Un rechazo por ubicación no dejaba rastro: no había forma de saber si quien
    quedó «fuera de zona» estaba de verdad lejos o dentro de la oficina con una
-   mala lectura del GPS. Esto lo anota, sin tocar la marca ni la respuesta:
-     · el servidor, cuando rechaza una entrada por fuera_zona o sin_ubicacion;
-     · el celular, cuando deja el botón de entrada bloqueado por la ubicación
-       (es lo más frecuente: con el modo «bloquear» la entrada casi nunca llega
-       al servidor), y para completar el rechazo del servidor con la precisión.
+   mala lectura del GPS. marcar() lo anota cuando rechaza una entrada por
+   fuera_zona o sin_ubicacion, con lo que trae ese mismo pedido: la distancia la
+   calcula el servidor, el radio es el de la sede en Config, y el celular agrega
+   la precisión (±m), cuántos segundos tenía la lectura y si era la aproximada.
+   No hay otra forma de escribir aquí: solo queda quien de verdad intentó marcar.
    Solo informa: se apaga con registroBloqueos = false en Config. Un fallo aquí
    nunca tumba un marcaje (todo va en try/catch y la respuesta no cambia).
    ══════════════════════════════════════════════════════════════ */
 var BLOQ_MAX = 40;            // filas por persona cada 6 horas, como mucho
-var BLOQ_CELULAR_SEG = 180;   // del celular, una cada 3 minutos por persona
+var BLOQ_EDAD_VIEJA = 120;    // segundos: una lectura más vieja no dice dónde estaba al marcar
 
 function registroBloqueosActivo(cfg) {
   var v = String(cfg && cfg.registroBloqueos != null ? cfg.registroBloqueos : '').trim().toLowerCase();
@@ -3262,9 +3259,15 @@ function numBloq(v, max) {
   if (isNaN(n) || n < 0) return '';
   return Math.min(Math.round(n), max || 100000000);
 }
-function txtBloq(v, n) { return String(v == null ? '' : v).replace(/[\r\n\t]+/g, ' ').slice(0, n || 80); }
 
-/* Tope por persona: el pedido del celular es abierto y nadie debe poder llenar la hoja. */
+/* Texto para la hoja: sin saltos, corto, y nunca empezando con = + - @, que Sheets
+   tomaría como fórmula. Se le antepone un apóstrofo (Sheets no lo muestra). */
+function txtBloq(v, n) {
+  var s = String(v == null ? '' : v).replace(/[\r\n\t]+/g, ' ').slice(0, n || 80);
+  return /^[=+\-@]/.test(s) ? "'" + s : s;
+}
+
+/* Tope por persona: aunque solo escribe marcar(), nadie debe poder llenar la hoja. */
 function cupoBloqueo(empId) {
   try {
     var c = CacheService.getScriptCache(), k = 'blq_n_' + empId;
@@ -3291,86 +3294,30 @@ function registrarBloqueoServidor(emp, cfg, p, motivo, tipo, ubic, diferido) {
   try {
     if (!registroBloqueosActivo(cfg) || !cupoBloqueo(emp.id)) return;
     var ah = ahoraISO();
+    var precision = numBloq(p.precision);
+    var hayLectura = precision !== '' || (p.aproximada !== undefined && p.aproximada !== '');
+    var aprox = String(p.aproximada) === 'true' || p.aproximada === true || (precision !== '' && precision >= 1000);
     anotarBloqueo({
-      ts_servidor: new Date(), fecha: ah.fecha, hora: ah.hora, emp_id: emp.id, nombre: emp.nombre,
+      ts_servidor: new Date(), fecha: ah.fecha, hora: ah.hora, emp_id: emp.id, nombre: txtBloq(emp.nombre, 120),
       origen: 'SERVIDOR', motivo: motivo, tipo: tipo,
       dist: (ubic && ubic.dist !== null && ubic.dist !== undefined) ? ubic.dist : '',
       radio: (ubic && ubic.sede) ? radioDeSede(emp, cfg, ubic.sede) : '',
-      precision: '', edad_s: '', aproximada: '',
-      gps: txtBloq(p.gps, 20), sede: (ubic && ubic.sede) || '',
+      precision: precision, edad_s: numBloq(p.edad, 864000), aproximada: hayLectura ? (aprox ? 'SI' : 'NO') : '',
+      gps: txtBloq(p.gps, 20), sede: txtBloq((ubic && ubic.sede) || '', 30),
       equipo: txtBloq(p.equipo, 80), dispositivo: txtBloq(p.deviceId, 40), cid: txtBloq(p.cid, 40),
       detalle: diferido ? 'enviada desde la cola del celular' : ''
     });
   } catch (e) { /* solo informa: nunca puede tumbar un marcaje */ }
 }
 
-/**
- * Pedido abierto del celular. Dos casos:
- *   · con cid: completa la fila que escribió marcar() con la precisión y la edad
- *     de la lectura, que solo conoce el celular;
- *   · sin cid: el celular dejó el botón de entrada bloqueado por la ubicación.
- * Responde siempre ok (ignorado:true si no anotó nada): no hay nada que reintentar.
- */
-function reportarBloqueo(p) {
-  var NADA = { ok: true, ignorado: true };
-  try {
-    var cfg = leerConfig();
-    if (!registroBloqueosActivo(cfg)) return NADA;
-    var emp = buscarEmp(leerPersonal(), p.id || p.ident || '');
-    if (!emp || !emp.activo) return NADA;
-    var precision = numBloq(p.precision);
-    var aprox = String(p.aproximada) === 'true' || p.aproximada === true || (precision !== '' && precision >= 1000);
-    var edad = numBloq(p.edad, 864000);
-    var cid = txtBloq(p.cid, 40);
-
-    if (cid) {
-      var h = libro().getSheetByName(HOJA.blq);
-      if (!h) return NADA;
-      var total = h.getLastRow();
-      if (total < 2) return NADA;
-      var cab = cabDe(HOJA.blq, COLS.blq);
-      var cCid = cab.indexOf('cid'), cEmp = cab.indexOf('emp_id'), cPre = cab.indexOf('precision');
-      if (cCid < 0 || cEmp < 0 || cPre < 0) return NADA;
-      var desde = Math.max(2, total - 49);
-      var datos = h.getRange(desde, 1, total - desde + 1, cab.length).getValues();
-      for (var i = datos.length - 1; i >= 0; i--) {
-        if (String(datos[i][cCid]) !== cid || String(datos[i][cEmp]) !== emp.id) continue;
-        if (datos[i][cPre] !== '' && datos[i][cPre] !== null) return NADA;      // ya estaba completa
-        var obj = {};
-        for (var j = 0; j < cab.length; j++) if (cab[j]) obj[cab[j]] = datos[i][j];
-        obj.precision = precision; obj.edad_s = edad; obj.aproximada = aprox ? 'SI' : 'NO';
-        h.getRange(desde + i, 1, 1, cab.length).setValues([filaSegunCab(cab, obj)]);
-        return { ok: true };
-      }
-      return NADA;
-    }
-
-    try {
-      var c = CacheService.getScriptCache(), k = 'blq_cel_' + emp.id;
-      if (c.get(k)) return NADA;
-      c.put(k, '1', BLOQ_CELULAR_SEG);
-    } catch (e) { }
-    if (!cupoBloqueo(emp.id)) return NADA;
-    var motivo = ['fuera_zona', 'sin_ubicacion'].indexOf(String(p.motivo)) >= 0 ? String(p.motivo) : 'fuera_zona';
-    var ah = ahoraISO();
-    anotarBloqueo({
-      ts_servidor: new Date(), fecha: ah.fecha, hora: ah.hora, emp_id: emp.id, nombre: emp.nombre,
-      origen: 'CELULAR', motivo: motivo, tipo: 'ENTRADA',
-      dist: motivo === 'fuera_zona' ? numBloq(p.dist) : '', radio: numBloq(p.radio, 100000),
-      precision: precision, edad_s: edad, aproximada: aprox ? 'SI' : 'NO',
-      gps: txtBloq(p.gps, 20), sede: txtBloq(p.sede, 30), equipo: txtBloq(p.equipo, 80),
-      dispositivo: txtBloq(p.deviceId, 40), cid: '', detalle: txtBloq(p.detalle, 80)
-    });
-    return { ok: true };
-  } catch (e) { return NADA; }
-}
-
 /* ¿Falla de lectura o de verdad lejos? La precisión es el radio de duda del
-   celular: si alcanza para cubrir lo que le faltaba para entrar en la zona, la
-   persona pudo estar dentro. */
+   celular: si alcanza para cubrir lo que le faltaba para entrar en la zona (con el
+   radio de la sede del servidor), la persona pudo estar dentro. Una lectura
+   aproximada o de más de dos minutos tampoco dice dónde estaba al marcar. */
 function clasificarBloqueo(b) {
-  if (b.aproximada) return 'FALLA_LECTURA';
   if (b.dist === null) return 'SIN_UBICACION';
+  if (b.aproximada) return 'FALLA_LECTURA';
+  if (b.edadS !== null && b.edadS > BLOQ_EDAD_VIEJA) return 'FALLA_LECTURA';
   if (b.precision === null) return 'SIN_PRECISION';
   var sobrante = b.radio !== null ? b.dist - b.radio : b.dist;
   return b.precision >= sobrante ? 'FALLA_LECTURA' : 'LEJOS';
