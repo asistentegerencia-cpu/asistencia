@@ -1506,8 +1506,9 @@ function constanciaCelular(emp, p) {
   if (cel) partes.push('celular ' + cel);
   if (p.equipo) partes.push('equipo: ' + String(p.equipo).slice(0, 80));
   var hay = function (v) { return v !== undefined && v !== null && v !== '' && isFinite(Number(v)); };
+  // La distancia la declara el celular (el servidor no la recalcula): se dice así.
   if (hay(p.dist)) {
-    partes.push('ubicación: a ' + Math.round(Number(p.dist)) + ' m de ' + (String(p.sedeNombre || '').slice(0, 40) || 'la sede') +
+    partes.push('ubicación según el celular: a ' + Math.round(Number(p.dist)) + ' m de ' + (String(p.sedeNombre || '').slice(0, 40) || 'la sede') +
                 (hay(p.precision) ? ' (±' + Math.round(Number(p.precision)) + ' m)' : ''));
   } else {
     partes.push('ubicación: sin lectura' + (p.gpsEstado ? ' (' + String(p.gpsEstado).slice(0, 20) + ')' : ''));
