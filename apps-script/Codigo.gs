@@ -243,6 +243,11 @@ function enrutar(p) {
                         return arranque(rol === 'servicio' ? '' : rol, p);
     case 'identificar': return identificar(p);
     case 'marcar':      return marcar(p);
+    // Huella (llave de acceso): ficha para firmar, opciones de alta y alta (queda PENDIENTE).
+    // Con llaveModo apagado responden sin hacer nada.
+    case 'llaveficha':  return llaveFicha(p);
+    case 'llaveopciones': return llaveOpcionesAlta(p);
+    case 'llavealta':   return llaveAlta(p);
     case 'mios':        return mios(p);
     case 'permiso':     return pedirPermiso(p);
     // Jefes de área: se identifican con su DNI y su PIN en cada pedido
@@ -283,6 +288,8 @@ function enrutar(p) {
     case 'liberar':     return rolDe(p) === 'admin' ? liberarDispositivo(p)  : NO_AUTORIZADO;
     // v27: resolver de un toque lo que quedó por revisar
     case 'celular':     return rolDe(p) === 'admin' ? resolverCelular(p)     : NO_AUTORIZADO;
+    // Quién aprueba huellas lo dice la lista de Config (llaveAprobadores / casaAprobadores)
+    case 'llaveresolver': return usuarioDe(p) ? llaveResolver(p)           : NO_AUTORIZADO;
     case 'revisarmarcas': return rolDe(p) === 'admin' ? revisarMarcas(p)     : NO_AUTORIZADO;
     case 'resolver':    return (puedeResolver(p) || puedeResolverPorLista(p)) ? resolverPermiso(p) : NO_AUTORIZADO;
     case 'programar':   return puedeProgramar(p) ? guardarProgramacion(p)    : NO_AUTORIZADO;
@@ -943,6 +950,8 @@ function arranque(rol, p) {
     r.dispositivos = leerDispositivos();
     // v27: los celulares nuevos que esperan aprobación, {empId: {pend, desde}}
     if (controlActivo(cfg, 'controlCelulares')) r.celularesPendientes = celularesPendientes();
+    // Huella: las llaves de cada persona (sin la parte pública), solo con llaveModo encendido
+    if (rol === 'admin' && llaveModo(cfg) !== 'apagado') r.llaves = llavesParaPanel();
     // leerDispositivos devuelve un mapa por persona, así que una fila repetida se
     // perdería sin que nadie la viera. Se manda también el total de filas: si no
     // cuadra con el número de personas, el panel lo avisa.
@@ -2673,6 +2682,12 @@ function marcar(p) {
       return { ok: false, motivo: 'no_autorizado',
                error: 'El registro manual solo lo puede hacer administración.' };
     }
+    // --- Huella (llave de acceso) ---
+    // Con llaveModo apagado devuelve null y nada de lo que sigue cambia. Va antes del
+    // celular y del GPS: una firma inválida no debe dejar ningún celular vinculado.
+    var llave = llaveParaMarca(p, emp, cfg);
+    if (llave && llave.rechazar) return llave.rechazo;
+
     // v27 (controlCelulares, solo con exigirDispositivo): celular ajeno rechazado
     // siempre, celular nuevo registrado POR_REVISAR. Apagado, el bloque de siempre.
     var ctlCel = !manualAdmin && String(cfg.exigirDispositivo) === 'true' && controlActivo(cfg, 'controlCelulares');
@@ -2748,7 +2763,7 @@ function marcar(p) {
     // La hoja se prepara antes de leerla (marTodos) y de hacer cola. Las columnas
     // v27 solo se agregan si algún control que las usa está encendido.
     var usaColsV27 = ctlCel || ctlManual || controlActivo(cfg, 'controlDiferidos');
-    var hMar = asegurarColumnas(HOJA.mar, usaColsV27 ? colsV27('mar') : COLS.mar);
+    var hMar = asegurarColumnas(HOJA.mar, llave ? colsLlaveMar() : usaColsV27 ? colsV27('mar') : COLS.mar);
 
     // --- Un mismo celular marcando por varias personas el mismo día ---
     // Es la señal más clara de que alguien está marcando por un compañero.
@@ -2882,6 +2897,7 @@ function marcar(p) {
       var evLlegada = evaluarEntrada(emp, t.fecha, t.hora, cfg, prog);
       if (evLlegada.estado !== ev.estado || (evLlegada.tardanza || 0) > (ev.tardanza || 0)) revision.push('DIFERIDO_HORA');
     }
+    if (llave && llave.codigo) revision.push(llave.codigo);
     if (celularNuevo) revision.push('CELULAR_NUEVO');
     if (celularNuevo && celularNuevo.compartidoCon) revision.push('CELULAR_COMPARTIDO');
     // Se mide contra la sede más cercana de las que le corresponden a la persona
@@ -3056,7 +3072,7 @@ function marcar(p) {
 
     // La programación del día manda sobre el turno: sin esto, alguien programado
     // de 6 a 12 un domingo saldría con una tardanza enorme contra su turno normal.
-    anexar(hMar, HOJA.mar, COLS.mar, {
+    anexar(hMar, HOJA.mar, COLS.mar, llaveAnotar(llave, {
       ts_servidor: new Date(), id: id, cid: cid, emp_id: emp.id, dni: "'" + (emp.dni || ''),
       nombre: emp.nombre, area: emp.area, proyecto: emp.proyecto,
       fecha: fecha, hora: hora, tipo: tipo, origen: p.origen || 'APP', estado: ev.estado,
@@ -3075,7 +3091,7 @@ function marcar(p) {
       autor_usuario: autorManual ? autorManual.usuario : '',
       revision: revision.length ? 'POR_REVISAR' : '', revision_motivo: revision.join(','),
       retraso_min: retrasoMin
-    });
+    }));
     if (celularNuevo) {
       guardarCelularNuevo(emp, celularNuevo);
       despues = avisarCelularNuevo.bind(null, emp, celularNuevo, p, cfg);
@@ -3098,7 +3114,7 @@ function marcar(p) {
     // dice «registrada», que es cierto: la marca está guardada.
     if (revision.length) respuesta.marcaje.revision = 'POR_REVISAR';
     if (celularNuevo) respuesta.aviso = 'Tu marca quedó guardada. Este celular es nuevo: Administración tiene que aprobarlo.';
-    return respuesta;
+    return llaveRespuesta(llave, emp, p, respuesta);
   } finally {
     lock.releaseLock();
     if (despues) { try { despues(); } catch (e) { } }
@@ -3201,6 +3217,7 @@ function filaAObjeto(m) {
   if (m.autor_usuario) o.autorUsuario = String(m.autor_usuario);
   if (m.revision) { o.revision = String(m.revision); o.revisionMotivo = String(m.revision_motivo || ''); }
   if (m.retraso_min !== '' && m.retraso_min != null) o.retrasoMin = Number(m.retraso_min);
+  if (m.llave) { o.llave = String(m.llave); o.llaveDetalle = String(m.llave_detalle || ''); }
   return o;
 }
 
@@ -3297,6 +3314,9 @@ function guardarConfig(p) {
     var hc = limpiarHoja(HOJA.cfg, COLS.cfg);
     if (pares.length) hc.getRange(2, 1, pares.length, 2).setValues(pares);
     var nFer = escribir(HOJA.fer, COLS.fer, cfg.feriados || [], function (f) { return { fecha: f.fecha, nombre: f.nombre }; });
+    // Huella encendida: el disparador que reverifica las marcas SIN_COMPROBAR. Si
+    // falla (permiso), no importa: también se instala a mano (llaveInstalarDisparador).
+    if (llaveModo(leerConfigDeHoja()) !== 'apagado') { try { llaveInstalarDisparador(); } catch (e) { } }
     return { ok: true, config: pares.length, feriados: nFer };
   } finally { lock.releaseLock(); }
 }
@@ -3315,9 +3335,10 @@ function guardarConfig(p) {
 
 var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'controlDiferidos', 'servicioN8n',
                       'manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'casaDiasAnticipacion',
-                      'casaJefe', 'casaTopeMes', 'correoGerencia', 'diferidoHorasMax', 'diferidoMinRevisar'];
+                      'casaJefe', 'casaTopeMes', 'correoGerencia', 'diferidoHorasMax', 'diferidoMinRevisar',
+                      'llaveModo', 'llaveAprobadores'];
 // Las que nombran usuarios o correos: no viajan a los celulares
-var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia'];
+var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia', 'llaveAprobadores'];
 
 function controlActivo(cfg, k) {
   var v = String(cfg && cfg[k] != null ? cfg[k] : '').trim().toLowerCase();
@@ -3664,7 +3685,13 @@ var TEXTO_REVISION = {
   CELULAR_COMPARTIDO: 'ese celular ya marcó hoy por otra persona',
   MOTIVO_FUERA_DE_LISTA: 'motivo fuera de la lista',
   MOTIVO_SIN_DETALLE: '«Otro» sin detalle suficiente',
-  MOTIVO_CASA: 'el motivo habla de trabajo desde casa (va con el permiso «Trabajar desde casa»)'
+  MOTIVO_CASA: 'el motivo habla de trabajo desde casa (va con el permiso «Trabajar desde casa»)',
+  LLAVE_SIN_ACTIVAR: 'aún no tiene su huella activada y aprobada',
+  LLAVE_SIN_FIRMA: 'marcó sin desbloquear con su huella',
+  LLAVE_VENCIDA: 'la huella llegó fuera de tiempo',
+  LLAVE_PENDIENTE: 'su huella espera aprobación',
+  LLAVE_SIN_COMPROBAR: 'no se pudo comprobar la huella (se reintenta sola)',
+  LLAVE_INVALIDA: 'la huella no corresponde'
 };
 
 function textoRevision(rev, retrasoMin) {
@@ -4556,4 +4583,547 @@ function htmlResumenSemana(r, cfg) {
     '<b>⚠️ Para atender esta semana</b><ul style="margin:6px 0 0;padding-left:18px">' + at.map(function (x) { return '<li>' + x + '</li>'; }).join('') + '</ul></div>';
   h += '<p style="font-size:11px;color:#8a9692;margin-top:18px">Calculado con las mismas reglas del panel (pestaña Reportes). Aviso automático del control de asistencia.</p></div></body></html>';
   return h;
+}
+
+/* ══════════════════════════════════════════════════════════════
+   LLAVE DE ACCESO: huella, rostro o PIN del propio celular (mejora #7)
+
+   Al marcar, el celular pide el desbloqueo de su dueño y firma la marca con una
+   llave que nunca sale del teléfono. Aquí se guarda solo la parte PÚBLICA: sirve
+   para comprobar la firma, no para firmar. Nada biométrico llega ni se guarda:
+   la huella o el rostro se comparan dentro del teléfono y lo único que llega es
+   «el dueño desbloqueó» más la firma.
+
+   Apps Script no sabe comprobar firmas ECDSA P-256 (Utilities solo calcula HMAC
+   y firma RSA), así que la cuenta la hace un Worker de Cloudflare sin memoria
+   (revision/huella-v2/worker/verificador.js). Todo lo demás vive aquí: quién
+   tiene qué llave, las fichas, las reglas de tiempo y qué hacer con cada
+   resultado. Si el Worker no responde, la marca se guarda igual (SIN_COMPROBAR)
+   y llaveReverificar la vuelve a mirar cada 15 minutos.
+
+   INTERRUPTOR: clave `llaveModo` de la hoja Config, como los controles v27.
+     vacía o 'apagado' → no hace NADA: ni columnas, ni hojas, ni respuestas distintas.
+     'avisar'          → comprueba y anota en Marcajes; nunca bloquea ni deja por revisar.
+     'obligatorio'     → firma inválida en vivo = rechazo `llave_invalida`; todo lo
+                         demás que no sea VERIFICADA / EXENTA / NO_APLICA se guarda
+                         POR_REVISAR (una marca nunca se pierde; las de la cola
+                         tampoco se rechazan: quedan por revisar con alerta).
+   `llaveAprobadores` (Config, privada): quién aprueba huellas. Vacía = la lista
+   `casaAprobadores`; vacía también = administradores. Lo de una persona de la
+   lista lo resuelven los `aprobadoresSuplentes`. Nunca lo propio y siempre con
+   el usuario vinculado a su colaborador.
+
+   Propiedades del script (nunca en la hoja ni en el repositorio):
+     LLAVE_VERIFICADOR_URL    dirección del Worker (https://….workers.dev)
+     LLAVE_VERIFICADOR_CLAVE  la misma que el secreto CLAVE_VERIFICADOR del Worker
+     LLAVE_SECRETO            firma las fichas; se crea sola la primera vez
+
+   Cómo se combina con controlCelulares: son dos preguntas distintas y las dos
+   tienen que dar bien para una marca válida (más el GPS). controlCelulares pregunta
+   «¿es su celular aprobado?» (deviceId); la llave, «¿desbloqueó el dueño de la
+   huella aprobada?». Cada una agrega su propio motivo de revisión y aprobar una
+   no borra el motivo de la otra. Una marca de celular nuevo con la huella
+   VERIFICADA es la mejor señal de que es la misma persona que cambió de teléfono
+   o de navegador: el panel lo muestra junto al celular por aprobar.
+
+   Va pegado al final de Codigo.gs: el flujo de publicación solo reemplaza
+   archivos que ya existen en el proyecto; un Llave.gs nuevo no llegaría solo.
+   ══════════════════════════════════════════════════════════════ */
+
+var LLAVE_HOJA = 'Llaves';
+/* REGLA de siempre: una columna nueva va al final. */
+var LLAVE_COLS = ['emp_id','nombre','cred_id','clave_x','clave_y','alg','aaguid','proveedor','sincronizable',
+                  'dispositivo','equipo','desde_celular_aprobado','creada','estado','resuelto_por','resuelto_el','detalle'];
+/* Se agregan al final de Marcajes, detrás de las de v27, solo con el interruptor encendido. */
+var LLAVE_COLS_MAR = ['llave','llave_detalle','llave_prueba'];
+function colsLlaveMar() { return colsV27('mar').concat(LLAVE_COLS_MAR); }
+
+var LLAVE_HORAS_FICHA = 72;      // una ficha vale 72 h (con o sin señal)
+var LLAVE_MIN_FICHA_FRESCA = 15; // más vieja que esto se anota en el detalle (no cambia el resultado)
+var LLAVE_MIN_DESFASE = 10;      // marca con señal: la hora firmada, a menos de 10 min de la del servidor
+var LLAVE_MIN_FICHA_ALTA = 10;   // alta: 10 min para completar el desbloqueo
+var LLAVE_MAX_PENDIENTES = 3;    // altas esperando aprobación por persona
+var LLAVE_SEG_LENTO = 8;         // una consulta más lenta que esto pone el verificador en pausa
+var LLAVE_SEG_PAUSA = 300;       // pausa de 5 min: las marcas no esperan a un verificador caído
+
+/* Quién guarda la llave (informativo para Administración, no decide nada). */
+var LLAVE_PROVEEDORES = {
+  'ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4': 'Google Password Manager',
+  'fbfc3007-154e-4ecc-8c0b-6e020557d7bd': 'Llavero de iCloud',
+  'dd4ec289-e01d-41c9-bb89-70fa845d4bf2': 'Llavero de iCloud (administrado)'
+};
+
+var LLAVE_BIEN = ['VERIFICADA', 'EXENTA', 'NO_APLICA'];
+/* El motivo de revisión (columna revision_motivo) de cada resultado, en obligatorio */
+var LLAVE_CODIGO = { SIN_LLAVE: 'LLAVE_SIN_ACTIVAR', SIN_FIRMA: 'LLAVE_SIN_FIRMA', VENCIDA: 'LLAVE_VENCIDA',
+                     LLAVE_PENDIENTE: 'LLAVE_PENDIENTE', SIN_COMPROBAR: 'LLAVE_SIN_COMPROBAR', INVALIDA: 'LLAVE_INVALIDA' };
+
+function llaveModo(cfg) {
+  var m = String((cfg || leerConfig()).llaveModo || '').trim().toLowerCase();
+  return (m === 'avisar' || m === 'obligatorio') ? m : 'apagado';
+}
+
+/* ───────────── Al marcar ───────────── */
+
+/**
+ * Se llama en marcar() después de encontrar a la persona y de las reglas de la
+ * marca manual, y ANTES del vínculo de celular y del GPS: una firma inválida no
+ * debe dejar ningún celular vinculado. Fuera del candado (la consulta tarda).
+ * Devuelve null con el interruptor apagado. Si no, {resultado, detalle, prueba,
+ * rechazar?, rechazo?, codigo?} — codigo es el motivo de revisión a agregar.
+ */
+function llaveParaMarca(p, emp, cfg) {
+  var modo = llaveModo(cfg);
+  if (modo === 'apagado') return null;
+  var r = llaveEvaluar_(p, emp);
+  r.modo = modo;
+  var diferido = (String(p.diferido) === 'true' || p.diferido === true) && !!p.fecha && !!p.hora;
+  if (r.resultado === 'INVALIDA') {
+    var enCola = diferido ? ' (enviada desde la cola del celular)' : '';
+    var envio = avisarPorCorreo(cfg, 'Marca con una huella que no corresponde',
+      emp.nombre + ' intentó marcar con una firma que no corresponde' + enCola + '.\n\nDetalle: ' + r.detalle + '\n' +
+      'Fecha: ' + ahoraISO().fecha + ' ' + ahoraISO().hora + '\nEquipo usado: ' + (p.equipo || 'desconocido') + '\n\n' +
+      (modo === 'obligatorio' ? (diferido ? 'La marca se guardó POR REVISAR.' : 'La marca fue RECHAZADA.') : 'Modo avisar: la marca se registró igual.'));
+    registrarAlerta('LLAVE INVÁLIDA', emp, 'Marca con una firma que no corresponde' + enCola + ': ' + r.detalle, p, envio);
+    if (modo === 'obligatorio') {
+      // Lo que sale de la cola nunca se rechaza (principio de v27): queda por revisar.
+      if (diferido) r.codigo = LLAVE_CODIGO.INVALIDA;
+      else {
+        r.rechazar = true;
+        r.rechazo = { ok: false, motivo: 'llave_invalida',
+                      error: 'No pudimos confirmar que eres tú. Vuelve a marcar y desbloquea con tu huella, rostro o PIN.' };
+      }
+    }
+  } else if (modo === 'obligatorio' && LLAVE_BIEN.indexOf(r.resultado) < 0) {
+    r.codigo = LLAVE_CODIGO[r.resultado] || 'LLAVE_INVALIDA';
+  }
+  return r;
+}
+
+/** Agrega a la fila de Marcajes lo de la llave (con el interruptor apagado la deja igual). */
+function llaveAnotar(r, fila) {
+  if (!r) return fila;
+  fila.llave = r.resultado;
+  fila.llave_detalle = String(r.detalle || '').slice(0, 300);
+  fila.llave_prueba = r.prueba || '';
+  return fila;
+}
+
+/** Lo que se agrega a la respuesta de marcar: el resultado y la ficha para la próxima. */
+function llaveRespuesta(r, emp, p, resp) {
+  if (!r) return resp;
+  resp.llave = { resultado: r.resultado, revisar: !!r.codigo, ficha: llaveEmitirFicha_('M', emp.id, p.deviceId) };
+  return resp;
+}
+
+function llaveEvaluar_(p, emp) {
+  if (p.origen === 'MANUAL' || p.origen === 'DECLARADO') return { resultado: 'NO_APLICA', detalle: 'registro ' + p.origen };
+  var todas = llaveFilas_();
+  var mias = todas.filter(function (k) { return String(k.emp_id) === String(emp.id); });
+  if (mias.some(function (k) { return k.estado === 'EXENTA'; })) return { resultado: 'EXENTA', detalle: 'exenta por Administración' };
+
+  var h = p.llave;
+  if (typeof h === 'string') { try { h = JSON.parse(h); } catch (e) { h = null; } }   // por JSONP llega como texto
+  if (!h || typeof h !== 'object' || !h.ficha || !h.firma || !h.credId) {
+    var aprob = mias.some(function (k) { return k.estado === 'APROBADA'; });
+    var porque = p.llaveError ? 'el teléfono respondió: ' + String(p.llaveError).slice(0, 80) : '';
+    return { resultado: aprob ? 'SIN_FIRMA' : 'SIN_LLAVE', detalle: porque };
+  }
+
+  var f = llaveLeerFicha_(h.ficha);
+  if (!f || f.t !== 'M') return { resultado: 'INVALIDA', detalle: 'ficha alterada o de otro tipo' };
+  if (String(f.e) !== String(emp.id)) return { resultado: 'INVALIDA', detalle: 'la ficha es de otra persona (' + f.e + ')' };
+
+  // El desafío que el teléfono debió firmar: la ficha más ESTA marca exacta.
+  // Cambiar persona, tipo, cid, hora o celular cambia el desafío.
+  var tipo = String(p.tipo || '').toUpperCase() === 'SALIDA' ? 'SALIDA' : 'ENTRADA';
+  var reto = llaveReto_(['ASIS1', 'M', h.ficha, emp.id, String(p.cid || ''), tipo,
+                         String(h.fecha || ''), String(h.hora || ''), String(p.deviceId || '')].join('|'));
+
+  // Reglas de tiempo. No anulan la firma: si fallan, queda VENCIDA (por revisar).
+  // Una ficha vale 72 h con o sin señal: lo que acota una marca con señal es que
+  // la hora firmada esté a menos de 10 min de la del servidor. (Exigir una ficha
+  // de 15 min no protegía más: la misma firma podía mandarse como diferida.)
+  var ahora = Date.now(), firmada = llaveMsLima_(h.fecha, h.hora), vencida = '', nota = '';
+  var diferido = (String(p.diferido) === 'true' || p.diferido === true) && !!p.fecha && !!p.hora;
+  if (isNaN(firmada)) return { resultado: 'INVALIDA', detalle: 'fecha u hora firmadas ilegibles' };
+  if (diferido && (String(p.fecha) !== String(h.fecha) || String(p.hora) !== String(h.hora)))
+    return { resultado: 'INVALIDA', detalle: 'la hora enviada (' + p.fecha + ' ' + p.hora + ') no es la que se firmó' };
+  if (ahora - f.ts > LLAVE_HORAS_FICHA * 3600000) vencida = 'ficha de más de ' + LLAVE_HORAS_FICHA + ' h';
+  else if (firmada < f.ts - 60000) vencida = 'hora firmada anterior a la ficha (¿reloj del celular atrasado?)';
+  else if (firmada > ahora + 60000 + (diferido ? 0 : LLAVE_MIN_DESFASE * 60000)) vencida = 'hora firmada en el futuro';
+  else if (!diferido && Math.abs(firmada - ahora) > LLAVE_MIN_DESFASE * 60000)
+    vencida = 'hora del teléfono desfasada ' + Math.round((firmada - ahora) / 60000) + ' min';
+  if (ahora - f.ts > LLAVE_MIN_FICHA_FRESCA * 60000) nota = 'ficha de hace ' + llaveDuracion_(ahora - f.ts);
+  if (diferido) nota = 'firmada sin señal a las ' + h.hora + (nota ? ', ' + nota : '');
+
+  var prueba = JSON.stringify({ c: h.credId, a: h.authenticatorData, d: h.clientDataJSON, s: h.firma, r: reto, v: vencida, n: nota });
+  var llave = null;
+  for (var i = 0; i < todas.length; i++) if (String(todas[i].cred_id) === String(h.credId)) llave = todas[i];
+  if (!llave) return { resultado: 'INVALIDA', detalle: 'llave desconocida', prueba: prueba };
+  if (String(llave.emp_id) !== String(emp.id))
+    return { resultado: 'INVALIDA', detalle: 'llave registrada a nombre de otra persona (' + llave.emp_id + ')', prueba: prueba };
+  if (llave.estado !== 'APROBADA' && llave.estado !== 'PENDIENTE')
+    return { resultado: 'INVALIDA', detalle: 'llave ' + String(llave.estado || 'sin estado').toLowerCase(), prueba: prueba };
+  if (String(llave.dispositivo || '') && String(llave.dispositivo) !== String(p.deviceId || ''))
+    nota = (nota ? nota + ', ' : '') + 'desde otro aparato que el del alta';
+
+  return llaveConcluir_(llave, { a: h.authenticatorData, d: h.clientDataJSON, s: h.firma, r: reto, v: vencida, n: nota }, prueba, false);
+}
+
+/* pr = {a, d, s, r, v, n}: lo que se guardó en llave_prueba. */
+function llaveConcluir_(llave, pr, prueba, forzar) {
+  var v = llaveLlamar_('/verificar', { clave: { x: String(llave.clave_x), y: String(llave.clave_y) }, authenticatorData: pr.a,
+                                       clientDataJSON: pr.d, firma: pr.s, retoEsperado: pr.r }, forzar);
+  var nota = pr.n ? ' (' + pr.n + ')' : '';
+  if (v.caido) return { resultado: 'SIN_COMPROBAR', detalle: 'el verificador no respondió: ' + v.error, prueba: prueba };
+  if (!v.ok) return { resultado: 'INVALIDA', detalle: (v.motivo || 'firma') + ': ' + (v.error || 'no corresponde'), prueba: prueba };
+  if (llave.estado === 'PENDIENTE') return { resultado: 'LLAVE_PENDIENTE', detalle: 'firma correcta, huella sin aprobar' + nota, prueba: prueba };
+  if (pr.v) return { resultado: 'VENCIDA', detalle: pr.v + nota, prueba: prueba };
+  return { resultado: 'VERIFICADA', detalle: (llave.proveedor || 'llave') + (v.bs ? ', sincronizada' : '') +
+           (v.contadorSospechoso ? ', contador repetido' : '') + nota, prueba: prueba };
+}
+
+/**
+ * Para el disparador cada 15 min (llaveInstalarDisparador): vuelve a comprobar
+ * las marcas que quedaron SIN_COMPROBAR. Las cuentas se hacen fuera del candado;
+ * la escritura, dentro, buscando cada marca por su id (borrar una fila corre las
+ * demás, así que el número de fila leído antes no sirve).
+ */
+function llaveReverificar() {
+  var cfg = leerConfig();
+  if (llaveModo(cfg) === 'apagado') return { ok: true, revisadas: 0 };
+  var m = marcasRecientes(1500);
+  if (m.cab.indexOf('llave') < 0) return { ok: true, revisadas: 0 };
+  var llaves = llaveFilas_(), hechos = {}, n = 0;
+  m.filas.forEach(function (o) {
+    if (String(o.llave) !== 'SIN_COMPROBAR') return;
+    var pr; try { pr = JSON.parse(o.llave_prueba); } catch (e) { return; }
+    var k = null;
+    for (var i = 0; i < llaves.length; i++) if (String(llaves[i].cred_id) === String(pr.c)) k = llaves[i];
+    var res = (!k || String(k.emp_id) !== String(o.emp_id))
+      ? { resultado: 'INVALIDA', detalle: 'llave desconocida o de otra persona' }
+      : llaveConcluir_(k, pr, '', true);
+    if (res.resultado !== 'SIN_COMPROBAR') hechos[String(o.id)] = res;
+  });
+  if (!Object.keys(hechos).length) return { ok: true, revisadas: 0 };
+
+  var avisar = [];
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var m2 = marcasRecientes(1500);
+    var col = function (k) { return m2.cab.indexOf(k) + 1; };
+    m2.filas.forEach(function (o) {
+      var res = hechos[String(o.id)];
+      if (!res || String(o.llave) !== 'SIN_COMPROBAR') return;
+      m2.h.getRange(o._fila, col('llave')).setValue(res.resultado);
+      m2.h.getRange(o._fila, col('llave_detalle')).setValue(String(res.detalle || '').slice(0, 280) + ' (reverificada)');
+      var cods = String(o.revision_motivo || '').split(',').filter(function (c) { return c; });
+      var i = cods.indexOf(LLAVE_CODIGO.SIN_COMPROBAR);
+      if (String(o.revision) === 'POR_REVISAR' && i >= 0 && col('revision_motivo')) {
+        if (LLAVE_BIEN.indexOf(res.resultado) >= 0) cods.splice(i, 1);
+        else cods[i] = LLAVE_CODIGO[res.resultado] || LLAVE_CODIGO.INVALIDA;
+        m2.h.getRange(o._fila, col('revision_motivo')).setValue(cods.join(','));
+        m2.h.getRange(o._fila, col('motivo')).setValue(String(o.motivo || '') + ' · huella comprobada al reintentar: ' +
+          res.resultado.toLowerCase() + ' el ' + ahoraISO().fecha);
+        if (!cods.length) m2.h.getRange(o._fila, col('revision')).setValue('APROBADA');
+      }
+      if (res.resultado === 'INVALIDA') avisar.push({ id: String(o.emp_id), nombre: String(o.nombre || ''), det: res.detalle });
+      n++;
+    });
+  } finally { lock.releaseLock(); }
+  avisar.forEach(function (x) { registrarAlerta('LLAVE INVÁLIDA', x, 'Al reverificar: ' + x.det, {}, ''); });
+  return { ok: true, revisadas: n };
+}
+
+/** Se ejecuta UNA vez a mano desde el editor (y lo intenta solo guardarConfig al encender). */
+function llaveInstalarDisparador() {
+  var ya = ScriptApp.getProjectTriggers().some(function (t) { return t.getHandlerFunction() === 'llaveReverificar'; });
+  if (!ya) ScriptApp.newTrigger('llaveReverificar').timeBased().everyMinutes(15).create();
+  return { ok: true, creado: !ya };
+}
+
+/**
+ * Prueba de conexión: se ejecuta A MANO desde el editor. Autoriza el permiso de
+ * conexiones externas (UrlFetchApp) y dice si el Worker responde con la clave.
+ */
+function llaveProbarVerificador() {
+  var v = llaveLlamar_('/salud', {}, true);
+  if (v.caido) throw new Error('El verificador no respondió: ' + v.error);
+  if (!v.ok) throw new Error('El verificador respondió con error: ' + (v.error || JSON.stringify(v)));
+  Logger.log('Verificador bien. Sitio (RP_ID): ' + v.rpId + ' · orígenes: ' + v.origenes);
+  return v;
+}
+
+/* ───────────── Fichas y alta (acciones abiertas del celular) ───────────── */
+
+/** 'llaveficha': la ficha para la próxima marca y las llaves de la persona. */
+function llaveFicha(p) {
+  var modo = llaveModo();
+  if (modo === 'apagado') return { ok: true, modo: modo };
+  var emp = buscarEmp(leerPersonal(), p.id || p.dni || p.ident || '');
+  if (!emp || !emp.activo) return { ok: false, error: 'No encontramos a esa persona.', motivo: 'no_encontrado' };
+  var mias = llaveFilas_().filter(function (k) { return String(k.emp_id) === emp.id; });
+  return { ok: true, modo: modo, ficha: llaveEmitirFicha_('M', emp.id, p.deviceId), ts: Date.now(),
+           exenta: mias.some(function (k) { return k.estado === 'EXENTA'; }),
+           llaves: mias.filter(function (k) { return k.estado === 'APROBADA' || k.estado === 'PENDIENTE'; })
+                       .map(function (k) { return { id: String(k.cred_id), estado: String(k.estado) }; }) };
+}
+
+/** 'llaveopciones': lo que el teléfono necesita para crear la llave. */
+function llaveOpcionesAlta(p) {
+  if (llaveModo() === 'apagado') return { ok: false, motivo: 'apagado', error: 'La verificación con huella no está activada.' };
+  var emp = buscarEmp(leerPersonal(), p.id || p.dni || p.ident || '');
+  if (!emp || !emp.activo) return { ok: false, error: 'No encontramos a esa persona.', motivo: 'no_encontrado' };
+  var ficha = llaveEmitirFicha_('A', emp.id, p.deviceId);
+  var mias = llaveFilas_().filter(function (k) { return String(k.emp_id) === emp.id && (k.estado === 'APROBADA' || k.estado === 'PENDIENTE'); });
+  var nombre = String(emp.nombre || '').split(' ')[0] || emp.id;
+  return { ok: true, ficha: ficha, publicKey: {
+    challenge: llaveReto_(['ASIS1', 'A', ficha, emp.id, String(p.deviceId || '')].join('|')),
+    rp: { name: 'Asistencia' },          // sin id: el navegador usa el dominio de la página
+    // Identificador opaco: ni DNI, ni nombre completo, ni correo.
+    user: { id: llaveB64u_(Utilities.computeHmacSha256Signature('usuario|' + emp.id, llaveSecreto_()).slice(0, 16)),
+            name: 'asistencia-' + emp.id, displayName: 'Asistencia · ' + nombre },
+    pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+    authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'preferred', userVerification: 'required' },
+    attestation: 'none', timeout: 120000,
+    excludeCredentials: mias.map(function (k) { return { type: 'public-key', id: String(k.cred_id) }; })
+  } };
+}
+
+/** 'llavealta': guarda la llave nueva como PENDIENTE. Nunca se aprueba sola. */
+function llaveAlta(p) {
+  var cfg = leerConfig();
+  if (llaveModo(cfg) === 'apagado') return { ok: false, motivo: 'apagado', error: 'La verificación con huella no está activada.' };
+  var emp = buscarEmp(leerPersonal(), p.id || p.dni || p.ident || '');
+  if (!emp || !emp.activo) return { ok: false, error: 'No encontramos a esa persona.', motivo: 'no_encontrado' };
+  var f = llaveLeerFicha_(p.ficha);
+  if (!f || f.t !== 'A' || String(f.e) !== emp.id || String(f.d) !== String(p.deviceId || ''))
+    return { ok: false, motivo: 'llave_invalida', error: 'El pedido de alta no corresponde. Vuelve a empezar.' };
+  if (Date.now() - f.ts > LLAVE_MIN_FICHA_ALTA * 60000)
+    return { ok: false, motivo: 'llave_vencida', error: 'Pasó demasiado tiempo. Vuelve a tocar «Activar huella».' };
+  var v = llaveLlamar_('/registro', { attestationObject: p.attestationObject, clientDataJSON: p.clientDataJSON, credId: p.credId,
+                                      retoEsperado: llaveReto_(['ASIS1', 'A', p.ficha, emp.id, String(p.deviceId || '')].join('|')) }, true);
+  if (v.caido) return { ok: false, motivo: 'verificador', error: 'No pudimos registrar tu huella ahora. Inténtalo en unos minutos; tus marcas siguen como siempre.' };
+  if (!v.ok) return { ok: false, motivo: 'llave_invalida', error: 'El teléfono no confirmó al dueño (' + (v.motivo || '') + '). Vuelve a intentarlo.' };
+
+  var desdeAprobado = false;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var todas = llaveFilas_();
+    if (todas.some(function (k) { return String(k.cred_id) === v.credId; })) return { ok: false, error: 'Esa huella ya estaba registrada.' };
+    var pend = todas.filter(function (k) { return String(k.emp_id) === emp.id && k.estado === 'PENDIENTE'; }).length;
+    if (pend >= LLAVE_MAX_PENDIENTES) return { ok: false, error: 'Ya tienes pedidos esperando a Administración. Pídele que los revise.' };
+    var cel = leerCelulares()[emp.id];
+    desdeAprobado = !!(cel && cel.disp) && cel.disp === String(p.deviceId || '');
+    anexar(asegurarColumnas(LLAVE_HOJA, LLAVE_COLS), LLAVE_HOJA, LLAVE_COLS, {
+      // Con apóstrofo: un texto que empieza con '-' o parece número lo convertiría Sheets.
+      emp_id: emp.id, nombre: emp.nombre, cred_id: "'" + v.credId, clave_x: "'" + v.clave.x, clave_y: "'" + v.clave.y, alg: v.alg,
+      aaguid: "'" + v.aaguid, proveedor: LLAVE_PROVEEDORES[v.aaguid] || 'otro o sin identificar',
+      sincronizable: v.be ? 'SI' : 'NO', dispositivo: String(p.deviceId || ''), equipo: String(p.equipo || '').slice(0, 120),
+      desde_celular_aprobado: desdeAprobado ? 'SI' : 'NO', creada: new Date(), estado: 'PENDIENTE',
+      resuelto_por: '', resuelto_el: '', detalle: ''
+    });
+  } finally { lock.releaseLock(); }
+  var texto = 'Pidió activar su huella' + (desdeAprobado ? ' desde su celular aprobado.' :
+              ' desde un celular que NO es el suyo aprobado: aprobar solo con la persona delante.');
+  var envio = avisarPorCorreo(cfg, 'Huella nueva por aprobar', emp.nombre + ': ' + texto + '\n\nEquipo: ' + (p.equipo || 'desconocido') +
+                              '\n\nApruébala o recházala en el panel (Personal → Celulares vinculados).');
+  registrarAlerta('HUELLA NUEVA POR APROBAR', emp, texto, p, envio);
+  return { ok: true, estado: 'PENDIENTE', credId: v.credId,
+           mensaje: 'Listo. Administración tiene que aprobar tu huella; hasta entonces marcas como siempre.' };
+}
+
+/* ───────────── Administración ───────────── */
+
+/* ¿Puede x resolver la huella de emp? Usuario vinculado, nunca lo propio, y la lista. */
+function llavePuedeResolver(p, emp, cfg) {
+  var x = usuarioDe(p);
+  if (!x || !x.empId) return { error: MSG_SIN_VINCULO };
+  if (mismaPersona(x, emp)) return { error: 'No puedes resolver tu propia huella.' };
+  var lista = String(cfg.llaveAprobadores || '').trim() ? 'llaveAprobadores' : 'casaAprobadores';
+  if (!autorizadoPorLista(cfg, lista, x, emp, esAdministrador)) return { error: 'Tu usuario no está autorizado para aprobar huellas.' };
+  return { x: x };
+}
+
+/**
+ * 'llaveresolver': APROBAR | RECHAZAR | REVOCAR | EXENTAR | QUITAR_EXENCION.
+ * Aprobar una llave revoca las anteriores de esa persona (una sola activa) y da
+ * por buenas sus marcas que quedaron por revisar SOLO por esperar esa aprobación.
+ */
+function llaveResolver(p) {
+  olvidar();
+  var cfg = leerConfig();
+  var dec = String(p.decision || '').toUpperCase();
+  if (['APROBAR', 'RECHAZAR', 'REVOCAR', 'EXENTAR', 'QUITAR_EXENCION'].indexOf(dec) < 0) return { ok: false, error: 'Decisión desconocida.' };
+  var emp = null, emps = leerPersonal();
+  for (var q = 0; q < emps.length; q++) if (emps[q].id === String(p.empId || '')) emp = emps[q];
+  if (!emp) return { ok: false, error: 'No encontramos a esa persona.' };
+  var auth = llavePuedeResolver(p, emp, cfg);
+  if (auth.error) return { ok: false, motivo: 'no_autorizado', error: auth.error };
+  var firma = firmaDe(auth.x), credId = String(p.credId || ''), marcas = 0;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var h = asegurarColumnas(LLAVE_HOJA, LLAVE_COLS);
+    var datos = h.getDataRange().getValues(), cab = datos[0].map(String), cambios = 0;
+    var cE = cab.indexOf('emp_id'), cC = cab.indexOf('cred_id'), cS = cab.indexOf('estado');
+    var poner = function (fila, campos) {
+      for (var k in campos) if (campos.hasOwnProperty(k) && cab.indexOf(k) >= 0) h.getRange(fila + 1, cab.indexOf(k) + 1).setValue(campos[k]);
+      cambios++;
+    };
+    var sello = function (o) { o.resuelto_por = firma; o.resuelto_el = new Date(); return o; };
+    if (dec === 'APROBAR') {
+      // Solo si esa llave existe y espera: si no, nada se revoca por error.
+      var hay = false;
+      for (var j = 1; j < datos.length; j++)
+        if (String(datos[j][cE]) === emp.id && String(datos[j][cC]) === credId && String(datos[j][cS]) === 'PENDIENTE') hay = true;
+      if (!hay) return { ok: false, error: 'Esa huella no está esperando aprobación.' };
+    }
+    if (dec === 'EXENTAR') {
+      if (datos.some(function (d, i) { return i > 0 && String(d[cE]) === emp.id && String(d[cS]) === 'EXENTA'; }))
+        return { ok: false, error: 'Esa persona ya está exenta.' };
+      anexar(h, LLAVE_HOJA, LLAVE_COLS, sello({ emp_id: emp.id, nombre: emp.nombre, estado: 'EXENTA', creada: new Date(),
+                                                detalle: String(p.motivo || '').slice(0, 200) }));
+      cambios++;
+    } else {
+      for (var i = 1; i < datos.length; i++) {
+        if (String(datos[i][cE]) !== emp.id) continue;
+        var est = String(datos[i][cS]), esta = credId && String(datos[i][cC]) === credId;
+        if (dec === 'QUITAR_EXENCION' && est === 'EXENTA') poner(i, sello({ estado: 'SIN_EXENCION' }));
+        if (dec === 'APROBAR' && esta && est === 'PENDIENTE') poner(i, sello({ estado: 'APROBADA' }));
+        if (dec === 'APROBAR' && !esta && est === 'APROBADA') poner(i, sello({ estado: 'REVOCADA', detalle: 'reemplazada por una huella nueva' }));
+        if (dec === 'RECHAZAR' && esta && est === 'PENDIENTE') poner(i, sello({ estado: 'RECHAZADA', detalle: String(p.motivo || '').slice(0, 200) }));
+        if (dec === 'REVOCAR' && esta && (est === 'APROBADA' || est === 'PENDIENTE'))
+          poner(i, sello({ estado: 'REVOCADA', detalle: String(p.motivo || '').slice(0, 200) }));
+      }
+    }
+    if (!cambios) return { ok: false, error: 'No había nada que cambiar con esa decisión.' };
+    if (dec === 'APROBAR') {
+      marcas = quitarMotivoRevision(function (o) {
+        if (String(o.emp_id) !== emp.id || String(o.llave) !== 'LLAVE_PENDIENTE') return false;
+        try { return String(JSON.parse(o.llave_prueba).c) === credId; } catch (e) { return false; }
+      }, [LLAVE_CODIGO.LLAVE_PENDIENTE], 'huella aprobada por ' + firma);
+    }
+  } finally { lock.releaseLock(); }
+  registrarAlerta('HUELLA ' + ({ APROBAR: 'APROBADA', RECHAZAR: 'RECHAZADA', REVOCAR: 'REVOCADA', EXENTAR: 'EXENTA',
+                                  QUITAR_EXENCION: 'SIN EXENCIÓN' })[dec], emp,
+    dec + ' por ' + firma + (credId ? ' (huella ' + credId.slice(0, 10) + '…)' : '') + (p.motivo ? ': ' + String(p.motivo).slice(0, 120) : '') +
+    (marcas ? '. ' + marcas + ' marca(s) quedan aprobadas.' : '.'), {}, '');
+  return { ok: true, decision: dec, cambios: cambios, marcasAprobadas: marcas };
+}
+
+/** Para el panel (arranque de administración): las llaves sin la parte pública. */
+function llavesParaPanel() {
+  return llaveFilas_().map(function (k) {
+    var c = k.creada ? new Date(k.creada).getTime() : 0, r = k.resuelto_el ? new Date(k.resuelto_el).getTime() : 0;
+    return { empId: String(k.emp_id), nombre: String(k.nombre || ''), credId: String(k.cred_id || ''), estado: String(k.estado || ''),
+             proveedor: String(k.proveedor || ''), sincronizable: String(k.sincronizable) === 'SI', equipo: String(k.equipo || ''),
+             dispositivo: String(k.dispositivo || ''), desdeAprobado: String(k.desde_celular_aprobado) === 'SI',
+             creada: c || 0, resueltoPor: String(k.resuelto_por || ''), resueltoEl: r || 0, detalle: String(k.detalle || '') };
+  });
+}
+
+/* ───────────── Piezas ───────────── */
+
+function llaveFilas_() {
+  if (!libro().getSheetByName(LLAVE_HOJA)) return [];
+  return filas(LLAVE_HOJA, LLAVE_COLS).filter(function (k) { return k.emp_id !== '' && k.emp_id != null; });
+}
+
+function llaveSecreto_() {
+  var pr = PropertiesService.getScriptProperties();
+  var s = pr.getProperty('LLAVE_SECRETO');
+  if (!s) {
+    s = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+    pr.setProperty('LLAVE_SECRETO', s);
+  }
+  return s;
+}
+
+function llaveEmitirFicha_(tipo, empId, deviceId) {
+  var datos = { v: 1, t: tipo, e: String(empId), d: String(deviceId || ''), ts: Date.now(),
+                n: Utilities.getUuid().replace(/-/g, '') };
+  var cuerpo = llaveB64u_(Utilities.newBlob(JSON.stringify(datos)).getBytes());
+  return cuerpo + '.' + llaveMac_(cuerpo);
+}
+
+function llaveMac_(cuerpo) { return llaveB64u_(Utilities.computeHmacSha256Signature('ficha|' + cuerpo, llaveSecreto_())); }
+
+function llaveLeerFicha_(ficha) {
+  var partes = String(ficha || '').split('.');
+  if (partes.length !== 2 || !/^[A-Za-z0-9_-]+$/.test(partes[0]) || !partes[1]) return null;
+  if (!llaveIguales_(llaveMac_(partes[0]), partes[1])) return null;
+  try {
+    var f = JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(llavePad_(partes[0]))).getDataAsString());
+    return (f && typeof f.ts === 'number') ? f : null;
+  } catch (e) { return null; }
+}
+
+/** Desafío = SHA-256 del texto, en base64url sin relleno (así lo devuelve el navegador). */
+function llaveReto_(texto) {
+  return llaveB64u_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, texto, Utilities.Charset.UTF_8));
+}
+
+function llaveB64u_(bytes) { return Utilities.base64EncodeWebSafe(bytes).replace(/=+$/, ''); }
+function llavePad_(s) { return s + '==='.slice((s.length + 3) % 4); }
+
+function llaveIguales_(a, b) {
+  a = String(a); b = String(b);
+  if (a.length !== b.length) return false;
+  var d = 0;
+  for (var i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+function llaveDuracion_(ms) {
+  var min = Math.round(ms / 60000);
+  return min < 120 ? min + ' min' : Math.round(min / 60) + ' h';
+}
+
+/** 'AAAA-MM-DD' + 'HH:mm' de Lima → milisegundos (Perú no cambia de hora). */
+function llaveMsLima_(fecha, hora) {
+  var f = String(fecha || '').match(/^(\d{4})-(\d{2})-(\d{2})$/), h = String(hora || '').match(/^(\d{1,2}):(\d{2})$/);
+  if (!f || !h) return NaN;
+  return Date.UTC(+f[1], +f[2] - 1, +f[3], +h[1], +h[2]) + 5 * 3600000;
+}
+
+/**
+ * Consulta al Worker. UrlFetchApp no admite un tiempo límite propio, así que el
+ * límite se hace con una pausa: si una consulta falla o tarda más de
+ * LLAVE_SEG_LENTO, las marcas de los próximos LLAVE_SEG_PAUSA segundos no
+ * consultan (quedan SIN_COMPROBAR y se reverifican). `forzar` (alta y
+ * reverificación) consulta igual y, si sale bien, levanta la pausa.
+ */
+function llaveLlamar_(ruta, cuerpo, forzar) {
+  var pr = PropertiesService.getScriptProperties();
+  var url = pr.getProperty('LLAVE_VERIFICADOR_URL'), clave = pr.getProperty('LLAVE_VERIFICADOR_CLAVE');
+  if (!url || !clave) return { caido: true, error: 'verificador sin configurar' };
+  var cache = null;
+  try { cache = CacheService.getScriptCache(); } catch (e) { cache = null; }
+  if (!forzar && cache) {
+    var pausa = null;
+    try { pausa = cache.get('llave_pausa'); } catch (e) { pausa = null; }
+    if (pausa) return { caido: true, error: 'en pausa tras una falla (' + pausa + ')' };
+  }
+  var t0 = Date.now(), fallo = '', res = null;
+  try {
+    var r = UrlFetchApp.fetch(String(url).replace(/\/$/, '') + ruta, {
+      method: 'post', contentType: 'application/json', headers: { 'X-Clave': clave },
+      payload: JSON.stringify(cuerpo), muteHttpExceptions: true, followRedirects: false });
+    if (r.getResponseCode() !== 200) fallo = 'HTTP ' + r.getResponseCode();
+    else res = JSON.parse(r.getContentText());
+  } catch (e) {
+    fallo = String((e && e.message) || e).slice(0, 120);
+  }
+  var lento = Date.now() - t0 > LLAVE_SEG_LENTO * 1000;
+  if (cache) {
+    try {
+      if (fallo || lento) cache.put('llave_pausa', fallo || 'lento', LLAVE_SEG_PAUSA);
+      else if (forzar) cache.remove('llave_pausa');
+    } catch (e) { }
+  }
+  return fallo ? { caido: true, error: fallo } : (res || { caido: true, error: 'respuesta vacía' });
 }
