@@ -1541,6 +1541,7 @@ function pedirPermiso(p) {
     var conCopia = !!plan && String(p.sinCorreo) !== 'true';
     var h = asegurarColumnas(HOJA.per, (plan || inc) ? colsInc('per') : casa ? colsV27('per') : COLS.per);
     var colsDeInc = inc ? cerrarIncidencia(cfgInc, emp, fecha, inc, perLock) : {};
+    var envCopia = conCopia ? envioCopia(plan) : null;
     var id = 'P' + new Date().getTime() + Math.floor(Math.random() * 900 + 100);
     anexar(h, HOJA.per, COLS.per, mezclar(colsDeInc, {
       ts_servidor: new Date(), id: id, emp_id: emp.id, nombre: emp.nombre, tipo: tipo,
@@ -1549,14 +1550,14 @@ function pedirPermiso(p) {
       estado: 'PENDIENTE', resuelto_por: '', resuelto_el: '', comentario: '',
       adjunto: adjuntoUrl, visto_jefe: '', visto_jefe_por: '', visto_jefe_el: '',
       sin_aviso: casa ? (casa.sinAviso ? 'SI' : 'NO') : '', dias_aviso: casa ? casa.dias : '',
-      copias: conCopia ? 'pendiente' : ''
+      copias: envCopia ? envCopia.texto : ''
     }));
 
     if (plan) {
       // B2: una sola copia en lugar de los tres correos de siempre. Un pedido de
       // varios días llega como una solicitud por día: copia solo con la primera.
       if (conCopia) correos.push(function () {
-        var res = avisarSolicitud(cfgInc, emp, plan, {
+        var res = avisarSolicitud(cfgInc, emp, plan, envCopia, {
           tipo: tipo, fecha: fecha, hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
           llegada: llegada.fecha + ' ' + llegada.hora, motivo: motivo,
           senales: senalesIncidencia(inc, casa), tope: inc ? inc.topeTexto : '',
@@ -1568,11 +1569,15 @@ function pedirPermiso(p) {
               ' (días ' + listaDias(inc.dias) + ').'
             : inc && inc.memorandum === 'NO_APLICA' ? 'Pasó el tope de olvidos de salida, pero no está en planilla: el memorándum no aplica.'
             : '' });
-        anotarPermiso(id, { copias: res });
+        if (res.cambio) anotarPermiso(id, { copias: res.texto });
+        if (/^falló/.test(res.texto)) {
+          registrarAlerta('COPIA DE SOLICITUD FALLÓ', emp, 'La copia de la solicitud del ' + fecha + ' no llegó a todos: ' +
+                          res.texto + '. Revisa el correo en Personal o en Configuración (copias de solicitudes).', {}, res.texto);
+        }
         // La alerta de casa sin aviso queda igual que con avisarCasa
         if (casa && casa.sinAviso) {
           registrarAlerta('CASA SIN AVISO', emp, 'Pidió trabajar desde casa el ' + fecha + ' con ' + casa.dias +
-                          ' día(s) hábiles de anticipación (emergencia).', {}, res);
+                          ' día(s) hábiles de anticipación (emergencia).', {}, res.texto);
         }
       });
     } else {
@@ -3451,7 +3456,7 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       // Configuración desde un panel que no las conoce no las borra.
                       'controlIncidencias', 'incidenciasDesde', 'incidenciaTopeMes', 'incidenciaTopeCodigos',
                       'incidenciaVentana', 'incidenciaCuentaRechazadas', 'incidenciaDistMax', 'olvidoSalidaTope',
-                      'memorandumModo', 'copiaSolicitudes', 'copiaTipos', 'copiaJefe', 'evidenciaExigida',
+                      'memorandumModo', 'copiaSolicitudes', 'copiaTipos', 'copiaJefe', 'copiaAlertas', 'evidenciaExigida',
                       'evidenciaPlazoH', 'evidenciaLectores', 'evidenciaDias', 'casaAvisoModo',
                       'casaHorasAnticipacion', 'tramoMargenMin'];
 // Las que nombran usuarios o correos: no viajan a los celulares
@@ -3799,6 +3804,7 @@ function avisarCasa(cfg, emp, fecha, motivo, casa) {
      copiaSolicitudes                correos o usuarios del panel; vacío = sin copias
      copiaTipos                      qué solicitudes llevan copia
      copiaJefe                  SI   la jefa o jefe del área recibe la copia
+     copiaAlertas               SI   correoAlertas sigue recibiendo la copia («Nueva solicitud»)
    Las de evidencia, casaAvisoModo y tramoMargenMin son de etapas posteriores:
    están en CLAVES_CONTROL para que no se pierdan, pero todavía no actúan.
    ══════════════════════════════════════════════════════════════ */
@@ -4126,7 +4132,7 @@ function avisarMemorandum(cfg, emp, inc, fecha) {
   var cuando = inc.periodo === 'este mes' ? 'en ' + MESES[Number(fecha.slice(5, 7)) - 1] : inc.periodo;
   var resumen = inc.n + ' olvidos de salida ' + cuando + ' (días ' + listaDias(inc.dias) + ')';
   var envio = inc.yaAvisado ? 'sin correo: el periodo ya tiene uno por entregar o entregado'
-    : avisarPorCorreo(cfgCorreo, 'Corresponde memorándum: ' + emp.nombre + ', ' + resumen,
+    : avisarPorCorreo(cfgCorreo, 'Corresponde memorándum por olvidos de salida (pedido del ' + fecha + ')',
     'Corresponde memorándum: ' + emp.nombre + ' (' + (emp.area || 'sin área') + ') lleva ' + resumen + '.\n\n' +
     'El tope sin consecuencia es ' + inc.tope + (inc.periodo === 'este mes' ? ' al mes' : ' en 30 días corridos') +
     '. El pedido de la salida sigue su curso normal: apruébalo o ' +
@@ -4208,8 +4214,13 @@ function avisoPrevia(inc, tipo, hora) {
    Con el interruptor encendido y alguien en copiaSolicitudes, las solicitudes de
    los tipos de copiaTipos mandan UN correo (a la primera persona de la lista, el
    resto en copia) en lugar de los tres de siempre («Nueva solicitud» a
-   correoAlertas, el del jefe de área y, para casa, el de avisarCasa). Los demás
-   tipos siguen como hoy. Nunca lleva la foto, coordenadas ni enlaces. */
+   correoAlertas, el del jefe de área y, para casa, el de avisarCasa). correoAlertas
+   sigue en la copia salvo copiaAlertas = NO. Los demás tipos siguen como hoy.
+   Nunca lleva la foto, coordenadas ni enlaces, y el asunto solo dice quién y qué:
+   las señales (tope, memorándum, distancia) van en el cuerpo.
+   Una dirección mala no tumba la copia: lo que no es un correo se descarta antes
+   y, si el envío igual falla, se reintenta de a una. Lo que no llegó queda en la
+   columna copias (empieza con «falló») y como alerta COPIA DE SOLICITUD FALLÓ. */
 
 var INC_COPIA_TIPOS = 'ENTRADA_FALLIDA,SALIDA_OLVIDO,ENTRADA_OLVIDO,JORNADA,CASA';
 var NOMBRE_SOLICITUD = { TARDANZA: 'Llegar tarde', SALIDA_ANTES: 'Salir antes', DIA: 'Día de permiso',
@@ -4218,26 +4229,31 @@ var NOMBRE_SOLICITUD = { TARDANZA: 'Llegar tarde', SALIDA_ANTES: 'Salir antes', 
 var CUOTA_RESERVA = 10;   // correos que se guardan para las alertas de seguridad del día
 
 function correoValido(x) {
-  return !!x && x.indexOf('@') > 0 && x.lastIndexOf('.') > x.indexOf('@') && !/[\s,;]/.test(x);
+  return /^[^@\s,;]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(String(x || ''));
 }
 
-/* El correo de Personal del colaborador vinculado a un usuario del panel. */
+/* El correo de Personal del colaborador vinculado a un usuario ACTIVO del panel
+   (desactivar el usuario corta sus copias). '' si no hay; null si está desactivado. */
 function correoDeUsuario(u) {
   var x = usuarioPorNombre(normUsuario(u));
+  if (x && !x.activo) return null;
   if (!x || !x.empId) return '';
   var e = leerPersonal().filter(function (q) { return q.id === String(x.empId); })[0];
+  if (e && e.activo === false) return null;
   return e && correoValido(e.email) ? e.email : '';
 }
 
 /* Correos o usuarios del panel, en el orden escrito. Lo mal escrito se descarta
-   (no impide que lleguen los demás). */
-function correosDeLista(txt) {
+   (no impide que lleguen los demás) y, si se pasa malos, se anota ahí; un
+   usuario desactivado se salta sin más. */
+function correosDeLista(txt, malos) {
   var out = [];
   String(txt || '').split(/[,;|\s]+/).forEach(function (x) {
     x = x.trim();
     if (!x) return;
     var c = x.indexOf('@') >= 0 ? (correoValido(x) ? x : '') : correoDeUsuario(x);
     if (c) out.push(c);
+    else if (c !== null && malos) malos.push(x);
   });
   return out;
 }
@@ -4253,26 +4269,55 @@ function sinRepetidos(lista) {
 }
 
 /* A quién va la copia de esta solicitud, o null si no lleva copia (y salen los
-   correos de siempre). {principales, jefes, casa, todos} */
+   correos de siempre). {principales, alertas, jefes, casa, todos, malos} */
 function planCopia(cfg, emp, tipo) {
   if (!incidenciasActivas(cfg)) return null;
   if (listaCodigosCfg(cfg, 'copiaTipos', INC_COPIA_TIPOS).indexOf(tipo) < 0) return null;
-  var principales = correosDeLista(cfg.copiaSolicitudes);
+  var malos = [];
+  var principales = correosDeLista(cfg.copiaSolicitudes, malos);
   if (!principales.length) return null;                       // vacío = B2 apagado
+  // correoAlertas recibía «Nueva solicitud»: sigue recibiéndola dentro de la copia
+  var alertas = siNoCfg(cfg, 'copiaAlertas', true) ? correosDeLista(String(cfg.correoAlertas || ''), malos) : [];
   var jefes = [];
   if (siNoCfg(cfg, 'copiaJefe', true)) {
     var emps = leerPersonal();
     leerJefes().forEach(function (j) {
       if (j.empId === emp.id || j.areas.indexOf(emp.area) < 0) return;   // nadie es jefe de sí mismo
-      emps.forEach(function (e) { if (e.id === j.empId && correoValido(e.email)) jefes.push(e.email); });
+      emps.forEach(function (e) {
+        if (e.id !== j.empId || !String(e.email || '').trim()) return;
+        if (correoValido(String(e.email).trim())) jefes.push(String(e.email).trim()); else malos.push(String(e.email).trim());
+      });
     });
   }
   var casa = [];
   if (tipo === 'CASA' && controlActivo(cfg, 'controlCasa')) {
-    casa = correosDeLista(cfg.casaAprobadores).concat(correosLista(cfg.correoGerencia).filter(correoValido));
+    casa = correosDeLista(cfg.casaAprobadores, malos).concat(correosDeLista(cfg.correoGerencia, malos));
   }
-  return { principales: principales, jefes: jefes, casa: casa,
-           todos: sinRepetidos(principales.concat(jefes, casa)) };
+  return { principales: principales, alertas: alertas, jefes: jefes, casa: casa, malos: sinRepetidos(malos),
+           todos: sinRepetidos(principales.concat(alertas, jefes, casa)) };
+}
+
+/* A quién sale la copia y qué se escribe en la columna copias, decidido DENTRO del
+   candado para guardarlo con la misma escritura de la fila (sin un segundo
+   candado por solicitud). Cuota: si no alcanza para todos más la reserva, va
+   solo a la primera persona. {para[], texto} */
+function envioCopia(plan) {
+  var cuota = 1000;
+  try { cuota = MailApp.getRemainingDailyQuota(); } catch (e) { }
+  var env = { para: plan.todos.slice(), malos: plan.malos.slice() };
+  if (!env.para.length) { env.texto = 'sin destinatario'; }
+  else if (cuota < env.para.length + CUOTA_RESERVA) {
+    env.para = cuota < 1 ? [] : [plan.todos[0]];
+    env.texto = cuota < 1 ? 'sin cuota' : 'cuota baja: solo a ' + plan.todos[0];
+  } else {
+    env.texto = 'enviado a ' + env.para.length;
+  }
+  if (env.malos.length) env.texto = textoFallo(env.malos.map(function (x) { return x + ': no es un correo válido'; }), env.texto);
+  return env;
+}
+
+function textoFallo(fallos, resto) {
+  return ('falló para ' + fallos.length + ' (' + fallos.join('; ') + ')').slice(0, 300) + (resto ? '; ' + resto : '');
 }
 
 /* El motivo tal como lo escribió la persona, sin enlaces ni nada que parezca
@@ -4283,48 +4328,54 @@ function textoSeguro(t) {
 }
 
 /**
- * Manda la copia. d = {tipo, fecha, hora, horaFin, llegada, motivo, senales[],
- * tope (texto «2 de 3»), estadoTexto}. Devuelve lo que queda en la columna copias.
- * Cuota: si no alcanza para todos más la reserva, va solo a la primera persona.
+ * Manda la copia a env.para (de envioCopia). d = {tipo, fecha, hora, horaFin,
+ * llegada, motivo, senales[], tope (texto «2 de 3»), topeQue, estadoTexto}.
+ * Devuelve {texto, cambio}: texto es lo que debe quedar en la columna copias y
+ * cambio dice si difiere de env.texto (ya escrito) porque algo no salió.
  */
-function avisarSolicitud(cfg, emp, plan, d) {
-  if (!plan || !plan.todos.length) return 'sin destinatario';
-  var cuota = 1000;
-  try { cuota = MailApp.getRemainingDailyQuota(); } catch (e) { }
-  var para = plan.todos[0], copia = plan.todos.slice(1), resultado = 'enviado a ' + plan.todos.length;
-  if (cuota < plan.todos.length + CUOTA_RESERVA) {
-    if (cuota < 1) return 'sin cuota';
-    copia = [];
-    resultado = 'cuota baja: solo a ' + para;
-  }
+function avisarSolicitud(cfg, emp, plan, env, d) {
+  if (!env.para.length) return { texto: env.texto, cambio: false };
   var que = NOMBRE_SOLICITUD[d.tipo] || d.tipo;
   var senales = (d.senales || []).filter(function (x) { return x; });
   var hora = d.hora ? (d.horaFin ? d.hora + ' a ' + d.horaFin : d.hora) : '';
-  var asunto = '[Asistencia Grupo Robles] ' + (senales.length ? senales.join(' · ') + ' · ' : '') +
-               emp.nombre + ': ' + que + ' (' + d.fecha + ')' + (d.tope ? ' · ' + (d.topeQue || 'incidencia') + ' ' + d.tope : '');
+  // El asunto se ve en la bandeja y en las notificaciones: solo quién y qué
+  var asunto = '[Asistencia Grupo Robles] Nueva solicitud de ' + emp.nombre + ': ' + que + ' (' + d.fecha + ')';
+  // El motivo de un descanso médico no sale por correo (dato de salud)
+  var medico = d.tipo === 'DIA' && String(d.motivo || '').indexOf('[Descanso médico]') === 0;
   var cuerpo = emp.nombre + ' (' + (emp.area || 'sin área') + ') pidió: ' + que + '.\n\n' +
+    (senales.length ? 'Señales: ' + senales.join(', ') + '\n' : '') +
     'Fecha: ' + d.fecha + '\n' +
     (hora ? (d.tipo === 'ENTRADA_FALLIDA' ? 'Hora que vale (la del servidor): ' : 'Hora que declara: ') + hora + '\n' : '') +
     'Llegó al servidor: ' + d.llegada + '\n' +
-    'Motivo: ' + textoSeguro(d.motivo) + '\n' +
+    'Motivo: ' + (medico ? 'descanso médico (el detalle y el certificado se ven solo en el panel)' : textoSeguro(d.motivo)) + '\n' +
     (d.tope ? (d.topeQue ? 'Olvidos de salida: ' : 'Incidencia: ') + d.tope + ' en el periodo\n' : '') +
-    (senales.length ? 'Señales: ' + senales.join(', ') + '\n' : '') +
     (d.estadoTexto ? '\n' + d.estadoTexto + '\n' : '') +
     '\nApruébalo o recházalo en el panel, pestaña Permisos. La ubicación y la evidencia se ven solo en el panel.' +
-    '\n\n—\nCopia automática del control de asistencia (va a ' + plan.todos.length + ' persona' +
-    (plan.todos.length === 1 ? '' : 's') + ').';
-  try {
-    var m = { to: para, subject: asunto, body: cuerpo };
-    if (copia.length) m.cc = copia.join(',');
+    '\n\n—\nCopia automática del control de asistencia (va a ' + env.para.length + ' persona' +
+    (env.para.length === 1 ? '' : 's') + ').';
+  var mandar = function (lista) {
+    var m = { to: lista[0], subject: asunto, body: cuerpo };
+    if (lista.length > 1) m.cc = lista.slice(1).join(',');
     MailApp.sendEmail(m);
-    return resultado;
+  };
+  var error = function (e) { return String(e && e.message ? e.message : e).slice(0, 120); };
+  try {
+    mandar(env.para);
+    return { texto: env.texto, cambio: false };
   } catch (e) {
-    return 'falló: ' + String(e && e.message ? e.message : e).slice(0, 120);
+    // Una sola dirección que MailApp rechace tumba el envío entero: de a una
+    var fallos = env.malos.map(function (x) { return x + ': no es un correo válido'; }), bien = 0;
+    if (env.para.length === 1) fallos.push(env.para[0] + ': ' + error(e));
+    else env.para.forEach(function (c) {
+      try { mandar([c]); bien++; } catch (e2) { fallos.push(c + ': ' + error(e2)); }
+    });
+    return { texto: textoFallo(fallos, bien ? 'enviado a ' + bien : ''), cambio: true };
   }
 }
 
 /* Escribe unas columnas de una solicitud ya guardada (buscada por id). Toma el
-   candado un instante; si no lo consigue, no pasa nada: es solo una anotación. */
+   candado un instante; si no lo consigue, no pasa nada: es solo una anotación
+   (la copia solo lo usa cuando un envío falló, y entonces queda además la alerta). */
 function anotarPermiso(id, campos) {
   var lock = LockService.getScriptLock();
   try { lock.waitLock(10000); } catch (e) { return false; }

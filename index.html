@@ -3601,7 +3601,7 @@ const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlD
   'correoGerencia','diferidoHorasMax','diferidoMinRevisar',
   // Incidencias con evidencia (interruptor controlIncidencias): solo las que ya actúan.
   // Las de etapas posteriores las conserva el servidor aunque el panel no las mande.
-  'controlIncidencias','copiaSolicitudes','copiaTipos','copiaJefe',
+  'controlIncidencias','copiaSolicitudes','copiaTipos','copiaJefe','copiaAlertas',
   'incidenciasDesde','incidenciaTopeMes','incidenciaTopeCodigos','incidenciaVentana','incidenciaCuentaRechazadas','incidenciaDistMax',
   'olvidoSalidaTope','memorandumModo'];
 /* «Desde el cuarto…» */
@@ -10871,6 +10871,10 @@ async function tabControles(b){
       '<div class="frow"><div><label>Jefa o jefe del área</label><select id="ctl_copiaJefe" data-opt="copiaJefe">'+
         [['','Recibe la copia'],['NO','No recibe la copia']]
           .map(([k,t])=>'<option value="'+k+'"'+(v('copiaJefe').toUpperCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select></div></div>'+
+      '<div class="frow"><div><label>Correo de alertas (Servidor)</label><select id="ctl_copiaAlertas" data-opt="copiaAlertas">'+
+        [['','Recibe la copia, como «Nueva solicitud»'],['NO','No recibe la copia']]
+          .map(([k,t])=>'<option value="'+k+'"'+(v('copiaAlertas').toUpperCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select>'+
+        ayuda('Si una dirección de la copia está mal escrita, los demás la reciben igual y queda una alerta «Copia de solicitud falló».')+'</div></div>'+
       '<p class="hint" style="margin-top:18px">Tope de incidencias. Dentro del tope, «No pude marcar» cuenta como llegada desde ese momento y se revisa después. '+
         'Pasado el tope, lejos de la sede, sin ubicación o desde un celular que no es el aprobado, queda registrada igual pero espera '+
         'aprobación previa de RR.HH. para contar. Nunca se pierde el pedido.</p>'+
