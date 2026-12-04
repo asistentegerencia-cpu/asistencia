@@ -1822,17 +1822,29 @@ function borrarPermiso(p) {
     var cab = datos[0];
     var cId = cab.indexOf('id'), cNom = cab.indexOf('nombre'), cFecha = cab.indexOf('fecha');
     var cInc = cab.indexOf('incidencia'), cEmp = cab.indexOf('emp_id'), cTipo = cab.indexOf('tipo');
-    var cEst = cab.indexOf('estado'), cTope = cab.indexOf('tope_n');
+    var cEst = cab.indexOf('estado'), cTope = cab.indexOf('tope_n'), cSin = cab.indexOf('sin_aviso');
     var quien = usuarioDe(p);
+    // Una fila sin «incidencia» escrita (de antes de encender, o escrita con el
+    // interruptor apagado) también gasta tope si es de incidenciasDesde en adelante:
+    // borrarla devuelve cupo y deja la misma alerta.
+    var cfgB = leerConfig(), desdeB = incidenciasActivas(cfgB) ? fechaTexto(cfgB.incidenciasDesde) : '';
+    var gastan = desdeB ? listaCodigosCfg(cfgB, 'incidenciaTopeCodigos', INC_TOPE_CODIGOS).concat(['OLVIDO_SALIDA']) : [];
+    var codigoDeFila = function (fila) {
+      if (cInc >= 0 && fila[cInc]) return String(fila[cInc]);
+      if (!desdeB || fechaTexto(fila[cFecha]) < desdeB) return '';
+      var c = codigoIncidencia({ tipo: String(fila[cTipo] || ''), sinAviso: cSin >= 0 && String(fila[cSin]).toUpperCase() === 'SI' });
+      return gastan.indexOf(c) >= 0 ? c : '';
+    };
 
     var borrados = 0, detalle = [];
     // De abajo hacia arriba: borrar una fila corre las que faltan por revisar.
     for (var i = datos.length - 1; i >= 1; i--) {
       if (ids.indexOf(String(datos[i][cId])) < 0) continue;
       detalle.push(fechaTexto(datos[i][cFecha]) + ' ' + String(datos[i][cNom] || ''));
-      if (cInc >= 0 && datos[i][cInc]) {
+      var codB = codigoDeFila(datos[i]);
+      if (codB) {
         registrarAlerta('INCIDENCIA BORRADA', { id: String(datos[i][cEmp] || ''), nombre: String(datos[i][cNom] || '') },
-          'Se borró su pedido ' + String(datos[i][cTipo] || '') + ' (' + String(datos[i][cInc]) + ') del ' +
+          'Se borró su pedido ' + String(datos[i][cTipo] || '') + ' (' + codB + ') del ' +
           fechaTexto(datos[i][cFecha]) + ', estado ' + String(datos[i][cEst] || '') +
           (cTope >= 0 && datos[i][cTope] ? ', incidencia ' + String(datos[i][cTope]).replace(/^'/, '') : '') +
           '. Borró: ' + (quien ? quien.nombre + ' (' + quien.usuario + ')' : 'administración') + '.', {}, '');
