@@ -3244,6 +3244,10 @@ let PERMISOS = [];                    // solicitudes de permiso, las manda el se
 let JEFES = [];                       // jefes de área (sin PIN), solo en el panel
 let PROGRAMACION = [];                // horarios asignados a mano, día por día
 let NOTAS_PROG = [];                  // las notas al pie del horario, por semana y área
+/* «Ver celulares vinculados». El botón #devVer queda reemplazado por la lista, así que
+   «Actualizar lista» y «Liberar» no pueden volver a leerlo de ahí (fallaba con
+   «Cannot read properties of null» y la lista nunca se veía). */
+let verCelularesVinculados = null;
 let PROG_NOTAS_EDIT = false;          // si el bloque de notas está abierto para escribir
 
 const saveCfg = ()=>save(K.cfg,CFG);
@@ -11209,7 +11213,7 @@ function tabCfg(b){
   if(bCola) bCola.onclick = async ()=>{ apiOut('Reintentando…'); await enviarCola(); renderTab(); };
 
   /* Celulares vinculados: ver y liberar */
-  $('#devVer').onclick = async ()=>{
+  $('#devVer').onclick = verCelularesVinculados = async ()=>{
     const cont = $('#devLista');
     cont.innerHTML = '<p style="font-size:13px;color:var(--muted);margin:0">Consultando…</p>';
     try{
@@ -11229,13 +11233,13 @@ function tabCfg(b){
           '<b>Sin vincular ('+sinCel.length+'):</b> '+sinCel.map(e=>esc(e.nombre)).join(', ')+
           '.<br>Se vinculan solos la primera vez que marcan.</p>' : '')+
         '<button class="btn btn-sm btn-line" id="devVer2" style="margin-top:12px">Actualizar lista</button>';
-      $('#devVer2').onclick = $('#devVer').onclick;
+      $('#devVer2').onclick = verCelularesVinculados;
       $$('.devLib').forEach(b=>b.onclick = async ()=>{
         if(!confirm('Se libera el celular de '+b.dataset.n+'.\n\nLa próxima vez que marque, quedará vinculado al teléfono que use.\n\n¿Continuar?')) return;
         b.disabled = true; b.textContent = 'Liberando…';
         try{
           const rr = await api('liberar', {id:b.dataset.id}, {timeout:25000});
-          if(rr && rr.ok){ toast('Celular de '+b.dataset.n+' liberado'); $('#devVer').onclick(); }
+          if(rr && rr.ok){ toast('Celular de '+b.dataset.n+' liberado'); verCelularesVinculados(); }
           else toast('No se pudo liberar');
         }catch(e){ toast('Sin conexión con el servidor'); b.disabled=false; b.textContent='Liberar'; }
       });
