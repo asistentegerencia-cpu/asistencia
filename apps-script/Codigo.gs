@@ -2685,7 +2685,8 @@ function marcar(p) {
     // --- Huella (llave de acceso) ---
     // Con llaveModo apagado devuelve null y nada de lo que sigue cambia. Va antes del
     // celular y del GPS: una firma inválida no debe dejar ningún celular vinculado.
-    var llave = llaveParaMarca(p, emp, cfg);
+    // manualAdmin ya pasó la comprobación de rol de arriba: solo ESA marca no pide huella.
+    var llave = llaveParaMarca(p, emp, cfg, manualAdmin);
     if (llave && llave.rechazar) return llave.rechazo;
 
     // v27 (controlCelulares, solo con exigirDispositivo): celular ajeno rechazado
@@ -3691,7 +3692,8 @@ var TEXTO_REVISION = {
   LLAVE_VENCIDA: 'la huella llegó fuera de tiempo',
   LLAVE_PENDIENTE: 'su huella espera aprobación',
   LLAVE_SIN_COMPROBAR: 'no se pudo comprobar la huella (se reintenta sola)',
-  LLAVE_INVALIDA: 'la huella no corresponde'
+  LLAVE_INVALIDA: 'la huella no corresponde',
+  LLAVE_REVOCADA: 'marcó con una huella que Administración ya retiró'
 };
 
 function textoRevision(rev, retrasoMin) {
@@ -4633,7 +4635,8 @@ function htmlResumenSemana(r, cfg) {
 var LLAVE_HOJA = 'Llaves';
 /* REGLA de siempre: una columna nueva va al final. */
 var LLAVE_COLS = ['emp_id','nombre','cred_id','clave_x','clave_y','alg','aaguid','proveedor','sincronizable',
-                  'dispositivo','equipo','desde_celular_aprobado','creada','estado','resuelto_por','resuelto_el','detalle'];
+                  'dispositivo','equipo','desde_celular_aprobado','creada','estado','resuelto_por','resuelto_el','detalle',
+                  'contador','creada_por','origen'];
 /* Se agregan al final de Marcajes, detrás de las de v27, solo con el interruptor encendido. */
 var LLAVE_COLS_MAR = ['llave','llave_detalle','llave_prueba'];
 function colsLlaveMar() { return colsV27('mar').concat(LLAVE_COLS_MAR); }
@@ -4645,6 +4648,8 @@ var LLAVE_MIN_FICHA_ALTA = 10;   // alta: 10 min para completar el desbloqueo
 var LLAVE_MAX_PENDIENTES = 3;    // altas esperando aprobación por persona
 var LLAVE_SEG_LENTO = 8;         // una consulta más lenta que esto pone el verificador en pausa
 var LLAVE_SEG_PAUSA = 300;       // pausa de 5 min: las marcas no esperan a un verificador caído
+var LLAVE_MAX_REVERIFICAR = 40;  // tope de marcas por corrida del disparador (cada una es una consulta)
+var LLAVE_SEG_REVERIFICAR = 240; // y de tiempo: el disparador no debe acercarse a los 6 min de Apps Script
 
 /* Quién guarda la llave (informativo para Administración, no decide nada). */
 var LLAVE_PROVEEDORES = {
@@ -4656,7 +4661,8 @@ var LLAVE_PROVEEDORES = {
 var LLAVE_BIEN = ['VERIFICADA', 'EXENTA', 'NO_APLICA'];
 /* El motivo de revisión (columna revision_motivo) de cada resultado, en obligatorio */
 var LLAVE_CODIGO = { SIN_LLAVE: 'LLAVE_SIN_ACTIVAR', SIN_FIRMA: 'LLAVE_SIN_FIRMA', VENCIDA: 'LLAVE_VENCIDA',
-                     LLAVE_PENDIENTE: 'LLAVE_PENDIENTE', SIN_COMPROBAR: 'LLAVE_SIN_COMPROBAR', INVALIDA: 'LLAVE_INVALIDA' };
+                     LLAVE_PENDIENTE: 'LLAVE_PENDIENTE', SIN_COMPROBAR: 'LLAVE_SIN_COMPROBAR', INVALIDA: 'LLAVE_INVALIDA',
+                     REVOCADA: 'LLAVE_REVOCADA' };
 
 function llaveModo(cfg) {
   var m = String((cfg || leerConfig()).llaveModo || '').trim().toLowerCase();
@@ -4672,18 +4678,29 @@ function llaveModo(cfg) {
  * Devuelve null con el interruptor apagado. Si no, {resultado, detalle, prueba,
  * rechazar?, rechazo?, codigo?} — codigo es el motivo de revisión a agregar.
  */
-function llaveParaMarca(p, emp, cfg) {
+function llaveParaMarca(p, emp, cfg, esManual) {
   var modo = llaveModo(cfg);
   if (modo === 'apagado') return null;
-  var r = llaveEvaluar_(p, emp);
+  llaveSecreto_();          // si hace falta crearla, que sea aquí, fuera del candado de marcar()
+  var r = llaveEvaluar_(p, emp, esManual === true);
   r.modo = modo;
   var diferido = (String(p.diferido) === 'true' || p.diferido === true) && !!p.fecha && !!p.hora;
+  if (r.alertaConfig) llaveAlertaConfig_(cfg, r.alertaConfig);
+  if (r.resultado === 'VERIFICADA' && r.llaveUsada) llaveTrasVerificada_(emp, r.llaveUsada, r.contador);
+  if (r.resultado === 'REVOCADA')
+    registrarAlerta('HUELLA RETIRADA USADA', emp, 'Marcó con una huella que Administración ya retiró: ' + r.detalle +
+                    '. La marca se guardó' + (modo === 'obligatorio' ? ' por revisar.' : '.'), p, '');
   if (r.resultado === 'INVALIDA') {
     var enCola = diferido ? ' (enviada desde la cola del celular)' : '';
-    var envio = avisarPorCorreo(cfg, 'Marca con una huella que no corresponde',
-      emp.nombre + ' intentó marcar con una firma que no corresponde' + enCola + '.\n\nDetalle: ' + r.detalle + '\n' +
-      'Fecha: ' + ahoraISO().fecha + ' ' + ahoraISO().hora + '\nEquipo usado: ' + (p.equipo || 'desconocido') + '\n\n' +
-      (modo === 'obligatorio' ? (diferido ? 'La marca se guardó POR REVISAR.' : 'La marca fue RECHAZADA.') : 'Modo avisar: la marca se registró igual.'));
+    // Tope: un correo por persona y por hora (llaveficha es abierta: cualquiera con
+    // un DNI podría generar un correo por intento y agotar la cuota de MailApp).
+    var envio = llavePuedeAvisar_(emp.id)
+      ? avisarPorCorreo(cfg, 'Marca con una huella que no corresponde',
+          emp.nombre + ' intentó marcar con una firma que no corresponde' + enCola + '.\n\nDetalle: ' + r.detalle + '\n' +
+          'Fecha: ' + ahoraISO().fecha + ' ' + ahoraISO().hora + '\nEquipo usado: ' + (p.equipo || 'desconocido') + '\n\n' +
+          (modo === 'obligatorio' ? (diferido ? 'La marca se guardó POR REVISAR.' : 'La marca fue RECHAZADA.') : 'Modo avisar: la marca se registró igual.') +
+          '\n\nSi se repite en la próxima hora, solo queda en Alertas (sin otro correo).')
+      : 'sin correo: ya se avisó de esta persona en la última hora';
     registrarAlerta('LLAVE INVÁLIDA', emp, 'Marca con una firma que no corresponde' + enCola + ': ' + r.detalle, p, envio);
     if (modo === 'obligatorio') {
       // Lo que sale de la cola nunca se rechaza (principio de v27): queda por revisar.
@@ -4716,8 +4733,11 @@ function llaveRespuesta(r, emp, p, resp) {
   return resp;
 }
 
-function llaveEvaluar_(p, emp) {
-  if (p.origen === 'MANUAL' || p.origen === 'DECLARADO') return { resultado: 'NO_APLICA', detalle: 'registro ' + p.origen };
+function llaveEvaluar_(p, emp, esManual) {
+  // Solo la marca MANUAL que marcar() ya comprobó (rol o lista de controlManuales)
+  // no pide huella. Cualquier otro origen que mande el celular (DECLARADO incluido)
+  // pasa por la huella como una marca normal.
+  if (esManual) return { resultado: 'NO_APLICA', detalle: 'registro manual de Administración' };
   var todas = llaveFilas_();
   var mias = todas.filter(function (k) { return String(k.emp_id) === String(emp.id); });
   if (mias.some(function (k) { return k.estado === 'EXENTA'; })) return { resultado: 'EXENTA', detalle: 'exenta por Administración' };
@@ -4744,15 +4764,19 @@ function llaveEvaluar_(p, emp) {
   // Una ficha vale 72 h con o sin señal: lo que acota una marca con señal es que
   // la hora firmada esté a menos de 10 min de la del servidor. (Exigir una ficha
   // de 15 min no protegía más: la misma firma podía mandarse como diferida.)
+  // Tolerancia SIMÉTRICA: 10 min hacia cada lado, más 1 min hacia atrás porque la
+  // hora firmada va truncada al minuto (las 08:59:50 se firman «08:59»). Antes, un
+  // celular 2 min atrasado salía VENCIDA y uno 9 min adelantado no.
   var ahora = Date.now(), firmada = llaveMsLima_(h.fecha, h.hora), vencida = '', nota = '';
+  var tolAtras = LLAVE_MIN_DESFASE * 60000 + 60000, tolAdelante = LLAVE_MIN_DESFASE * 60000;
   var diferido = (String(p.diferido) === 'true' || p.diferido === true) && !!p.fecha && !!p.hora;
   if (isNaN(firmada)) return { resultado: 'INVALIDA', detalle: 'fecha u hora firmadas ilegibles' };
   if (diferido && (String(p.fecha) !== String(h.fecha) || String(p.hora) !== String(h.hora)))
     return { resultado: 'INVALIDA', detalle: 'la hora enviada (' + p.fecha + ' ' + p.hora + ') no es la que se firmó' };
   if (ahora - f.ts > LLAVE_HORAS_FICHA * 3600000) vencida = 'ficha de más de ' + LLAVE_HORAS_FICHA + ' h';
-  else if (firmada < f.ts - 60000) vencida = 'hora firmada anterior a la ficha (¿reloj del celular atrasado?)';
-  else if (firmada > ahora + 60000 + (diferido ? 0 : LLAVE_MIN_DESFASE * 60000)) vencida = 'hora firmada en el futuro';
-  else if (!diferido && Math.abs(firmada - ahora) > LLAVE_MIN_DESFASE * 60000)
+  else if (firmada < f.ts - tolAtras) vencida = 'hora firmada anterior a la ficha (¿reloj del celular atrasado?)';
+  else if (firmada > ahora + tolAdelante) vencida = 'hora firmada en el futuro (¿reloj del celular adelantado?)';
+  else if (!diferido && firmada < ahora - tolAtras)
     vencida = 'hora del teléfono desfasada ' + Math.round((firmada - ahora) / 60000) + ' min';
   if (ahora - f.ts > LLAVE_MIN_FICHA_FRESCA * 60000) nota = 'ficha de hace ' + llaveDuracion_(ahora - f.ts);
   if (diferido) nota = 'firmada sin señal a las ' + h.hora + (nota ? ', ' + nota : '');
@@ -4763,6 +4787,12 @@ function llaveEvaluar_(p, emp) {
   if (!llave) return { resultado: 'INVALIDA', detalle: 'llave desconocida', prueba: prueba };
   if (String(llave.emp_id) !== String(emp.id))
     return { resultado: 'INVALIDA', detalle: 'llave registrada a nombre de otra persona (' + llave.emp_id + ')', prueba: prueba };
+  // Una huella que Administración retiró o rechazó: es una decisión administrativa,
+  // no una suplantación (el celular puede tenerla aún en su lista unos minutos).
+  // Se guarda con su motivo, por revisar en obligatorio, sin rechazo ni correo.
+  if (llave.estado === 'REVOCADA' || llave.estado === 'RECHAZADA')
+    return { resultado: 'REVOCADA', detalle: 'huella ' + (llave.estado === 'REVOCADA' ? 'retirada' : 'rechazada') + ' por Administración' +
+             (llave.detalle ? ' (' + String(llave.detalle).slice(0, 80) + ')' : ''), prueba: prueba };
   if (llave.estado !== 'APROBADA' && llave.estado !== 'PENDIENTE')
     return { resultado: 'INVALIDA', detalle: 'llave ' + String(llave.estado || 'sin estado').toLowerCase(), prueba: prueba };
   if (String(llave.dispositivo || '') && String(llave.dispositivo) !== String(p.deviceId || ''))
@@ -4771,17 +4801,119 @@ function llaveEvaluar_(p, emp) {
   return llaveConcluir_(llave, { a: h.authenticatorData, d: h.clientDataJSON, s: h.firma, r: reto, v: vencida, n: nota }, prueba, false);
 }
 
+/* Motivos del verificador que prueban una firma falsa: la cuenta criptográfica no
+   cierra, el desafío no es el de esta marca o el teléfono no verificó al dueño.
+   Todo lo demás (respuesta rara, error interno, sitio mal configurado en el Worker)
+   NO acusa a la persona: queda SIN_COMPROBAR y se avisa una vez a Sistemas.
+   «formato» es una prueba del celular ilegible (el Worker la distingue de «interno»,
+   su propio error, y de «clave», una llave guardada que no se puede leer). */
+var LLAVE_MOTIVOS_FALSA = ['firma', 'desafio', 'uv', 'presencia', 'tipo', 'formato'];
+
 /* pr = {a, d, s, r, v, n}: lo que se guardó en llave_prueba. */
 function llaveConcluir_(llave, pr, prueba, forzar) {
   var v = llaveLlamar_('/verificar', { clave: { x: String(llave.clave_x), y: String(llave.clave_y) }, authenticatorData: pr.a,
-                                       clientDataJSON: pr.d, firma: pr.s, retoEsperado: pr.r }, forzar);
+                                       clientDataJSON: pr.d, firma: pr.s, retoEsperado: pr.r,
+                                       contadorAnterior: Number(llave.contador) || 0 }, forzar);
   var nota = pr.n ? ' (' + pr.n + ')' : '';
   if (v.caido) return { resultado: 'SIN_COMPROBAR', detalle: 'el verificador no respondió: ' + v.error, prueba: prueba };
-  if (!v.ok) return { resultado: 'INVALIDA', detalle: (v.motivo || 'firma') + ': ' + (v.error || 'no corresponde'), prueba: prueba };
+  if (typeof v.ok !== 'boolean') {
+    return { resultado: 'SIN_COMPROBAR', detalle: 'respuesta del verificador sin resultado', prueba: prueba,
+             alertaConfig: 'El verificador respondió algo que no es un sí o un no (' + JSON.stringify(v).slice(0, 80) + ').' };
+  }
+  if (!v.ok) {
+    var mot = String(v.motivo || '');
+    var falsa = LLAVE_MOTIVOS_FALSA.indexOf(mot) >= 0 ||
+                ((mot === 'rp' || mot === 'origen') && !llaveCoincideConAlta_(llave, pr));
+    if (falsa) return { resultado: 'INVALIDA', detalle: (mot || 'firma') + ': ' + (v.error || 'no corresponde'), prueba: prueba };
+    return { resultado: 'SIN_COMPROBAR', detalle: 'el verificador no pudo comprobarla (' + mot + ': ' + String(v.error || '').slice(0, 80) + ')',
+             prueba: prueba,
+             alertaConfig: (mot === 'rp' || mot === 'origen')
+               ? 'El verificador rechaza el sitio con el que se activaron las huellas (' + mot + ': ' + String(v.error || '') +
+                 '). Revisa RP_ID y ORIGENES del Worker: ¿quedó el del entorno de prueba?'
+               : 'El verificador no pudo comprobar una huella (' + mot + ': ' + String(v.error || '').slice(0, 100) +
+                 '). Si pasa con todas las marcas, revisa el Worker.' };
+  }
+  // Orden: lo vencido primero. Una huella pendiente no puede esconder una hora
+  // firmada fuera de regla (si no, aprobar la huella daría la marca por buena).
+  if (pr.v) return { resultado: 'VENCIDA', detalle: pr.v + (llave.estado === 'PENDIENTE' ? ', huella sin aprobar' : '') + nota, prueba: prueba };
   if (llave.estado === 'PENDIENTE') return { resultado: 'LLAVE_PENDIENTE', detalle: 'firma correcta, huella sin aprobar' + nota, prueba: prueba };
-  if (pr.v) return { resultado: 'VENCIDA', detalle: pr.v + nota, prueba: prueba };
   return { resultado: 'VERIFICADA', detalle: (llave.proveedor || 'llave') + (v.bs ? ', sincronizada' : '') +
-           (v.contadorSospechoso ? ', contador repetido' : '') + nota, prueba: prueba };
+           (v.contadorSospechoso ? ', contador repetido (¿copia de la llave?)' : '') + nota, prueba: prueba,
+           llaveUsada: llave, contador: Number(v.contador) || 0 };
+}
+
+/**
+ * El Worker dijo «otro sitio» (rp u origen). ¿Es de verdad otro sitio o es el
+ * Worker el que está mal configurado? Se compara la firma con lo que se guardó al
+ * activar la huella: mismo origen, sin marco ajeno, y la huella del sitio (rpIdHash)
+ * igual al dominio de ese origen. Si coincide, el problema está en el Worker.
+ */
+function llaveCoincideConAlta_(llave, pr) {
+  var origen = String(llave.origen || '');
+  var host = (origen.match(/^https?:\/\/([^\/:]+)/) || [])[1];
+  if (!host) return false;
+  try {
+    var cd = JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(llavePad_(String(pr.d)))).getDataAsString());
+    if (!cd || cd.origin !== origen || cd.crossOrigin === true) return false;
+    var ad = Utilities.base64DecodeWebSafe(llavePad_(String(pr.a)));
+    if (!ad || ad.length < 37) return false;
+    return llaveB64u_(ad.slice(0, 32)) === llaveB64u_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, host, Utilities.Charset.UTF_8));
+  } catch (e) { return false; }
+}
+
+/* Un aviso de configuración por hora, no uno por marca. Solo en Alertas, sin correo:
+   el correo de alertas es para señales sobre una persona y esto es de Sistemas. */
+function llaveAlertaConfig_(cfg, texto) {
+  try {
+    var cache = CacheService.getScriptCache();
+    if (cache.get('llave_alerta_cfg')) return;
+    cache.put('llave_alerta_cfg', '1', 3600);
+  } catch (e) { }
+  registrarAlerta('VERIFICADOR DE HUELLAS', { id: '', nombre: '' }, texto +
+    ' Las marcas no se pierden: quedan sin comprobar y se reintentan solas cada 15 min. (Este aviso sale como mucho una vez por hora.)', {}, '');
+}
+
+/* Un correo de «huella que no corresponde» por persona y por hora. */
+function llavePuedeAvisar_(empId) {
+  try {
+    var cache = CacheService.getScriptCache(), k = 'llave_correo_' + empId;
+    if (cache.get(k)) return false;
+    cache.put(k, '1', 3600);
+  } catch (e) { }
+  return true;
+}
+
+/**
+ * Después de una marca VERIFICADA: guarda el contador (para detectar una copia de
+ * la llave) y, si esa huella es la más nueva de la persona, retira las anteriores.
+ * Así, aprobar una huella nueva no deja sin marcar a quien sigue con la de siempre:
+ * la vieja se retira recién cuando la persona usa la nueva.
+ */
+function llaveTrasVerificada_(emp, k, contador) {
+  var nueva = k.resuelto_el ? new Date(k.resuelto_el).getTime() : 0;
+  var viejas = llaveFilas_().filter(function (x) {
+    return String(x.emp_id) === String(emp.id) && x.estado === 'APROBADA' && String(x.cred_id) !== String(k.cred_id) &&
+           (x.resuelto_el ? new Date(x.resuelto_el).getTime() : 0) < nueva;
+  }).map(function (x) { return String(x.cred_id); });
+  var subeContador = contador > (Number(k.contador) || 0);
+  if (!viejas.length && !subeContador) return;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return;          // no es imprescindible: se hará en la próxima marca
+  try {
+    var h = asegurarColumnas(LLAVE_HOJA, LLAVE_COLS);
+    var datos = h.getDataRange().getValues(), cab = datos[0].map(String);
+    var cC = cab.indexOf('cred_id'), cS = cab.indexOf('estado');
+    var poner = function (i, campo, valor) { if (cab.indexOf(campo) >= 0) h.getRange(i + 1, cab.indexOf(campo) + 1).setValue(valor); };
+    for (var i = 1; i < datos.length; i++) {
+      var c = String(datos[i][cC]);
+      if (c === String(k.cred_id) && subeContador) poner(i, 'contador', contador);
+      if (viejas.indexOf(c) >= 0 && String(datos[i][cS]) === 'APROBADA') {
+        poner(i, 'estado', 'REVOCADA'); poner(i, 'resuelto_por', 'sistema'); poner(i, 'resuelto_el', new Date());
+        poner(i, 'detalle', 'reemplazada: la persona ya marcó con su huella nueva');
+      }
+    }
+  } finally { lock.releaseLock(); }
+  if (viejas.length) registrarAlerta('HUELLA REEMPLAZADA', emp, 'Marcó con su huella nueva; la anterior quedó retirada.', {}, '');
 }
 
 /**
@@ -4795,17 +4927,32 @@ function llaveReverificar() {
   if (llaveModo(cfg) === 'apagado') return { ok: true, revisadas: 0 };
   var m = marcasRecientes(1500);
   if (m.cab.indexOf('llave') < 0) return { ok: true, revisadas: 0 };
-  var llaves = llaveFilas_(), hechos = {}, n = 0;
+  var llaves = llaveFilas_(), hechos = {}, n = 0, consultas = 0, t0 = Date.now(), alertaCfg = '';
   m.filas.forEach(function (o) {
     if (String(o.llave) !== 'SIN_COMPROBAR') return;
+    // Tope por corrida: lo que no alcance queda para la siguiente (cada 15 min)
+    if (consultas >= LLAVE_MAX_REVERIFICAR || Date.now() - t0 > LLAVE_SEG_REVERIFICAR * 1000) return;
     var pr; try { pr = JSON.parse(o.llave_prueba); } catch (e) { return; }
     var k = null;
     for (var i = 0; i < llaves.length; i++) if (String(llaves[i].cred_id) === String(pr.c)) k = llaves[i];
-    var res = (!k || String(k.emp_id) !== String(o.emp_id))
-      ? { resultado: 'INVALIDA', detalle: 'llave desconocida o de otra persona' }
-      : llaveConcluir_(k, pr, '', true);
+    var res;
+    if (!k || String(k.emp_id) !== String(o.emp_id)) res = { resultado: 'INVALIDA', detalle: 'llave desconocida o de otra persona' };
+    // Se mira el estado de HOY de la huella: si Administración la rechazó o la retiró
+    // mientras la marca esperaba, la marca no puede quedar aprobada sola.
+    // (Salvo la que retiró el sistema al usar la persona su huella nueva DESPUÉS de esta
+    // marca: cuando marcó, esa huella valía.)
+    else if (k.estado === 'REVOCADA' && String(k.resuelto_por) === 'sistema' &&
+             new Date(k.resuelto_el).getTime() > new Date(o.ts_servidor).getTime()) {
+      consultas++; res = llaveConcluir_(Object.assign({}, k, { estado: 'APROBADA' }), pr, '', true);
+    }
+    else if (k.estado !== 'APROBADA' && k.estado !== 'PENDIENTE')
+      res = { resultado: 'INVALIDA', detalle: 'la huella fue ' + (k.estado === 'RECHAZADA' ? 'rechazada' : 'retirada') +
+              ' por Administración mientras la marca esperaba' };
+    else { consultas++; res = llaveConcluir_(k, pr, '', true); }
+    if (res.alertaConfig) alertaCfg = res.alertaConfig;
     if (res.resultado !== 'SIN_COMPROBAR') hechos[String(o.id)] = res;
   });
+  if (alertaCfg) llaveAlertaConfig_(cfg, alertaCfg);
   if (!Object.keys(hechos).length) return { ok: true, revisadas: 0 };
 
   var avisar = [];
@@ -4865,10 +5012,15 @@ function llaveFicha(p) {
   var emp = buscarEmp(leerPersonal(), p.id || p.dni || p.ident || '');
   if (!emp || !emp.activo) return { ok: false, error: 'No encontramos a esa persona.', motivo: 'no_encontrado' };
   var mias = llaveFilas_().filter(function (k) { return String(k.emp_id) === emp.id; });
-  return { ok: true, modo: modo, ficha: llaveEmitirFicha_('M', emp.id, p.deviceId), ts: Date.now(),
-           exenta: mias.some(function (k) { return k.estado === 'EXENTA'; }),
+  // Esta acción es abierta (basta un id o un DNI): que alguien esté exento solo se
+  // le dice a su propio celular aprobado, para no publicar a quién no se le pide huella.
+  var cel = leerCelulares()[emp.id];
+  var suyo = !!(cel && cel.disp && cel.disp === String(p.deviceId || ''));
+  var r = { ok: true, modo: modo, ficha: llaveEmitirFicha_('M', emp.id, p.deviceId), ts: Date.now(),
            llaves: mias.filter(function (k) { return k.estado === 'APROBADA' || k.estado === 'PENDIENTE'; })
                        .map(function (k) { return { id: String(k.cred_id), estado: String(k.estado) }; }) };
+  if (suyo && mias.some(function (k) { return k.estado === 'EXENTA'; })) r.exenta = true;
+  return r;
 }
 
 /** 'llaveopciones': lo que el teléfono necesita para crear la llave. */
@@ -4908,6 +5060,13 @@ function llaveAlta(p) {
   if (v.caido) return { ok: false, motivo: 'verificador', error: 'No pudimos registrar tu huella ahora. Inténtalo en unos minutos; tus marcas siguen como siempre.' };
   if (!v.ok) return { ok: false, motivo: 'llave_invalida', error: 'El teléfono no confirmó al dueño (' + (v.motivo || '') + '). Vuelve a intentarlo.' };
 
+  // Desde qué sesión del panel (si la había abierta en ese navegador) y qué sitio:
+  // sirven para que nadie apruebe lo que creó él mismo y para distinguir, si el
+  // verificador dice «otro sitio», un Worker mal configurado de un sitio ajeno.
+  var autor = usuarioDe(p);
+  var origenAlta = '';
+  try { origenAlta = String(JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(llavePad_(String(p.clientDataJSON)))).getDataAsString()).origin || ''); }
+  catch (e) { origenAlta = ''; }
   var desdeAprobado = false;
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
@@ -4924,7 +5083,8 @@ function llaveAlta(p) {
       aaguid: "'" + v.aaguid, proveedor: LLAVE_PROVEEDORES[v.aaguid] || 'otro o sin identificar',
       sincronizable: v.be ? 'SI' : 'NO', dispositivo: String(p.deviceId || ''), equipo: String(p.equipo || '').slice(0, 120),
       desde_celular_aprobado: desdeAprobado ? 'SI' : 'NO', creada: new Date(), estado: 'PENDIENTE',
-      resuelto_por: '', resuelto_el: '', detalle: ''
+      resuelto_por: '', resuelto_el: '', detalle: '',
+      contador: Number(v.contador) || 0, creada_por: autor ? autor.usuario : '', origen: origenAlta.slice(0, 120)
     });
   } finally { lock.releaseLock(); }
   var texto = 'Pidió activar su huella' + (desdeAprobado ? ' desde su celular aprobado.' :
@@ -4976,11 +5136,15 @@ function llaveResolver(p) {
     };
     var sello = function (o) { o.resuelto_por = firma; o.resuelto_el = new Date(); return o; };
     if (dec === 'APROBAR') {
-      // Solo si esa llave existe y espera: si no, nada se revoca por error.
-      var hay = false;
+      // Solo si esa llave existe y espera: si no, nada se cambia por error.
+      var fila = null;
       for (var j = 1; j < datos.length; j++)
-        if (String(datos[j][cE]) === emp.id && String(datos[j][cC]) === credId && String(datos[j][cS]) === 'PENDIENTE') hay = true;
-      if (!hay) return { ok: false, error: 'Esa huella no está esperando aprobación.' };
+        if (String(datos[j][cE]) === emp.id && String(datos[j][cC]) === credId && String(datos[j][cS]) === 'PENDIENTE') fila = j;
+      if (fila === null) return { ok: false, error: 'Esa huella no está esperando aprobación.' };
+      // Nadie aprueba una huella que salió de su propio celular o de su propia sesión
+      // del panel: sería activar una huella a nombre de otro y aprobársela uno mismo.
+      var deAqui = llaveCreadaPor_(auth.x, datos[fila], cab);
+      if (deAqui) return { ok: false, motivo: 'no_autorizado', error: 'Esa huella se activó ' + deAqui + ': la tiene que aprobar otra persona.' };
     }
     if (dec === 'EXENTAR') {
       if (datos.some(function (d, i) { return i > 0 && String(d[cE]) === emp.id && String(d[cS]) === 'EXENTA'; }))
@@ -4994,7 +5158,10 @@ function llaveResolver(p) {
         var est = String(datos[i][cS]), esta = credId && String(datos[i][cC]) === credId;
         if (dec === 'QUITAR_EXENCION' && est === 'EXENTA') poner(i, sello({ estado: 'SIN_EXENCION' }));
         if (dec === 'APROBAR' && esta && est === 'PENDIENTE') poner(i, sello({ estado: 'APROBADA' }));
-        if (dec === 'APROBAR' && !esta && est === 'APROBADA') poner(i, sello({ estado: 'REVOCADA', detalle: 'reemplazada por una huella nueva' }));
+        // La huella anterior NO se retira al aprobar la nueva: se retira sola cuando la
+        // persona marque con la nueva (llaveTrasVerificada_). Así un error al aprobar
+        // no deja a nadie rechazado con su propia huella.
+        if (dec === 'APROBAR' && !esta && est === 'APROBADA') poner(i, { detalle: 'se retira cuando use su huella nueva' });
         if (dec === 'RECHAZAR' && esta && est === 'PENDIENTE') poner(i, sello({ estado: 'RECHAZADA', detalle: String(p.motivo || '').slice(0, 200) }));
         if (dec === 'REVOCAR' && esta && (est === 'APROBADA' || est === 'PENDIENTE'))
           poner(i, sello({ estado: 'REVOCADA', detalle: String(p.motivo || '').slice(0, 200) }));
@@ -5013,6 +5180,26 @@ function llaveResolver(p) {
     dec + ' por ' + firma + (credId ? ' (huella ' + credId.slice(0, 10) + '…)' : '') + (p.motivo ? ': ' + String(p.motivo).slice(0, 120) : '') +
     (marcas ? '. ' + marcas + ' marca(s) quedan aprobadas.' : '.'), {}, '');
   return { ok: true, decision: dec, cambios: cambios, marcasAprobadas: marcas };
+}
+
+/**
+ * ¿Salió esta huella del celular o de la sesión de quien aprueba? Devuelve el texto
+ * del motivo o ''. Se mira: la sesión del panel abierta al activarla, su celular
+ * vinculado (también el que espera aprobación), los aparatos de sus propias huellas
+ * y los celulares desde los que marcó hace poco.
+ */
+function llaveCreadaPor_(x, fila, cab) {
+  var c = function (k) { var i = cab.indexOf(k); return i >= 0 ? String(fila[i] == null ? '' : fila[i]) : ''; };
+  if (c('creada_por') && c('creada_por') === String(x.usuario)) return 'con tu sesión del panel abierta';
+  var disp = c('dispositivo');
+  if (!disp) return '';
+  var cel = leerCelulares()[x.empId];
+  if (cel && (cel.disp === disp || cel.pend === disp)) return 'desde tu celular';
+  if (llaveFilas_().some(function (k) { return String(k.emp_id) === String(x.empId) && String(k.dispositivo) === disp; }))
+    return 'desde el celular de tu propia huella';
+  if (filasUltimas(HOJA.mar, COLS.mar, 400).some(function (m) { return String(m.emp_id) === String(x.empId) && String(m.dispositivo) === disp; }))
+    return 'desde un celular con el que tú marcaste';
+  return '';
 }
 
 /** Para el panel (arranque de administración): las llaves sin la parte pública. */
@@ -5036,10 +5223,18 @@ function llaveFilas_() {
 function llaveSecreto_() {
   var pr = PropertiesService.getScriptProperties();
   var s = pr.getProperty('LLAVE_SECRETO');
-  if (!s) {
-    s = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
-    pr.setProperty('LLAVE_SECRETO', s);
-  }
+  if (s) return s;
+  // Con candado: dos pedidos a la vez crearían dos secretos y las fichas del
+  // primero dejarían de valer. (llaveParaMarca lo crea antes del candado de marcar.)
+  var lock = LockService.getScriptLock();
+  var tengo = lock.tryLock(15000);
+  try {
+    s = pr.getProperty('LLAVE_SECRETO');
+    if (!s) {
+      s = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+      pr.setProperty('LLAVE_SECRETO', s);
+    }
+  } finally { if (tengo) lock.releaseLock(); }
   return s;
 }
 
