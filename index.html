@@ -3245,6 +3245,7 @@ let PERMISOS = [];                    // solicitudes de permiso, las manda el se
 let JEFES = [];                       // jefes de área (sin PIN), solo en el panel
 let PROGRAMACION = [];                // horarios asignados a mano, día por día
 let NOTAS_PROG = [];                  // las notas al pie del horario, por semana y área
+let BLOQ_FILAS = 0;                   // filas de la hoja Bloqueos (la sub pestaña aparece si hay alguna)
 let PROG_NOTAS_EDIT = false;          // si el bloque de notas está abierto para escribir
 
 const saveCfg = ()=>save(K.cfg,CFG);
@@ -3497,6 +3498,53 @@ function idDispositivo(){
   return d;
 }
 
+/* ---- Bloqueos de ubicación ----
+   Cuando la ubicación impide marcar la entrada, se le cuenta al servidor con qué
+   lectura pasó: distancia a la sede, precisión (±m), cuántos segundos tenía la
+   lectura y si era la «aproximada». Sin coordenadas. Con eso Administración ve
+   si fue una mala lectura dentro de la oficina o alguien que estaba lejos.
+   Solo informa: va por fuera de api() (no cambia el aviso de conexión), sin
+   reintentos ni cola, y si falla no pasa nada. Se apaga con registroBloqueos = false. */
+function datosLectura(){
+  const sd = GEO.sede ? todasLasSedes().find(x=>x.id===GEO.sede) : null;
+  return {
+    gps: GEO.estado,
+    dist: GEO.dist==null ? '' : GEO.dist,
+    radio: sd ? sd.radio : (+CFG.radio || 150),
+    precision: GEO.precision==null || GEO.lat==null ? '' : GEO.precision,
+    edad: GEO.ts && GEO.lat!=null ? Math.max(0, Math.round((Date.now() - GEO.ts)/1000)) : '',
+    aproximada: !!(GEO.precision >= 1000),
+    sede: GEO.sede || ''
+  };
+}
+function enviarBloqueo(datos){
+  try{
+    if(!hayServidor()) return;
+    const v = String(CFG.registroBloqueos==null ? '' : CFG.registroBloqueos).trim().toLowerCase();
+    if(v==='false' || v==='no' || v==='0') return;
+    const ctrl = new AbortController();
+    const corte = setTimeout(()=>ctrl.abort(), 15000);
+    fetch(CFG.apiUrl, {method:'POST', body:JSON.stringify(Object.assign({accion:'bloqueo'}, datos)),
+                       redirect:'follow', signal:ctrl.signal})
+      .then(()=>clearTimeout(corte), ()=>clearTimeout(corte));
+  }catch(e){ /* solo informa */ }
+}
+/* El botón de entrada quedó bloqueado por la ubicación (ya sin afinar): un aviso
+   cada 10 minutos como mucho por celular, aunque la pantalla se repinte. */
+const BLOQ_AVISO_MS = 10*60000;
+function avisarBloqueoLocal(emp){
+  try{
+    if(!emp || (GEO.estado!=='fuera' && GEO.estado!=='error')) return;
+    const ult = load('ca_blq_ult', null);
+    if(ult && ult.empId===emp.id && Date.now() - ult.ts < BLOQ_AVISO_MS) return;
+    localStorage.setItem('ca_blq_ult', JSON.stringify({ts:Date.now(), empId:emp.id}));
+    enviarBloqueo(Object.assign({id:emp.id, ident:emp.dni || emp.tel || emp.email || emp.id,
+      motivo: GEO.estado==='error' ? 'sin_ubicacion' : 'fuera_zona',
+      detalle: GEO.estado==='error' ? String(GEO.msg||'') : '',
+      equipo: infoEquipo(), deviceId: idDispositivo()}, datosLectura()));
+  }catch(e){ }
+}
+
 /* Reintenta los marcajes que quedaron en cola. Se llama al arrancar, al volver
    la conexión, cada dos minutos y al abrir el panel. */
 let colaEnCurso = false;
@@ -3563,8 +3611,10 @@ async function sincronizarArranque(){
     pintarSubtitulo();
   }
   DISP_FILAS = (typeof r.dispositivosFilas === 'number') ? r.dispositivosFilas : null;
+  if(typeof r.bloqueosFilas === 'number') BLOQ_FILAS = r.bloqueosFilas;
   if(r.cfg) CFG.tieneCorreoAlertas = !!r.cfg.tieneCorreoAlertas;
   if(r.cfg) leerControles(r.cfg);
+  if(r.cfg) CFG.registroBloqueos = r.cfg.registroBloqueos == null ? '' : String(r.cfg.registroBloqueos);
   if(r.cfg){
     // El servidor manda en las reglas del negocio; lo del equipo se queda local
     ['turnos','feriados','tolerancia','umbralGrave','lat','lng','radio','gpsModo','sabadosTrabajados','domingosTrabajados',
@@ -6506,6 +6556,7 @@ function pintarBoton(emp){
       return;
     }
     if(icn) icn.innerHTML = ico('lock');
+    if(btn.dataset.tipo==='ENTRADA') avisarBloqueoLocal(emp);
     if(GEO.estado==='error'){
       // el problema es el permiso o la señal, no la distancia
       hint.textContent = 'Activa tu ubicación para poder marcar';
@@ -6884,6 +6935,7 @@ async function marcar(){
     btn.disabled = true;
     $('#mkBtnLabel').textContent = 'REGISTRANDO…';
     $('#mkBtnHint').textContent  = 'Un momento';
+    const lectura = datosLectura();     // cómo estaba el GPS al tocar el botón
     const datosMarcaje = {
       ident: emp.dni || emp.tel || emp.email || emp.id,
       id: emp.id, cid, tipo,
@@ -6944,6 +6996,9 @@ async function marcar(){
           throw new Error('servidor ocupado');   // lo recoge el catch y lo encola
         }
         ULTIMO_PROBLEMA = {hora: hhmm(new Date()), tipo, motivo: r.motivo, error: r.error || ''};
+        // El servidor ya anotó el rechazo; el celular le agrega la precisión de la lectura
+        if(r.motivo==='fuera_zona' || r.motivo==='sin_ubicacion')
+          enviarBloqueo(Object.assign({id:emp.id, ident:datosMarcaje.ident, cid}, lectura));
         btn.disabled=false; $('#mkBtnLabel').textContent = etiquetaPrevia;
         // El rechazo por dispositivo merece una explicación en pantalla, no un aviso que se va
         if(r.motivo==='otro_dispositivo' || r.motivo==='sin_dispositivo'){
@@ -8490,9 +8545,11 @@ function tabReportes(b){
     if(REP_SUB==='sup') h += bloqueSuplantacion(ANA.desde, ANA.hasta);
     if(REP_SUB==='rev') h += '<div id="revOut"></div>';
     if(REP_SUB==='man') h += '<div id="manOut"></div>';
+    if(REP_SUB==='blq') h += '<div id="blqOut"></div>';
     $('#aOut').innerHTML = h;
     if(REP_SUB==='rev') pintarPorRevisar($('#revOut'));
     if(REP_SUB==='man') pintarManuales($('#manOut'), ANA.desde, ANA.hasta, ANA_EMP);
+    if(REP_SUB==='blq') pintarBloqueos($('#blqOut'), ANA.desde, ANA.hasta, ANA_EMP);
 
     const det = $('#anD');
     if(det) det.onchange = ()=>{ ANA_DET = det.value; pintar(); };
@@ -10372,6 +10429,8 @@ function subsReportes(){
   const s = [['res','Resumen'],['col','Colaboradores'],['mar','Marcajes'],['aus','Ausencias y permisos'],['sup','Suplantación']];
   if(ROL === 'admin' && (ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales'))) s.push(['rev','Por revisar']);
   if(ctlOn('controlManuales')) s.push(['man','Marcas manuales']);
+  // Aparece en cuanto la ubicación bloqueó a alguien al menos una vez
+  if(BLOQ_FILAS > 0 || REP_SUB === 'blq') s.push(['blq','Bloqueos de ubicación']);
   return s;
 }
 
@@ -10563,6 +10622,87 @@ async function revisarMarcasPanel(ids, decision, cont){
    quién, con qué motivo, y las señales que piden mirar: que alguien se cargó lo
    suyo, que no dice quién la cargó o que el motivo habla de trabajar desde casa. */
 const MAN = {clave:'', datos:null, ts:0};
+
+/* ---------- Bloqueos de ubicación ----------
+   Cada vez que la ubicación no dejó marcar una entrada. La pregunta que responde:
+   ¿estaba lejos de verdad o estaba en la oficina con una mala lectura del GPS?
+   La precisión (±m) es el radio de duda del celular: si cubre lo que le faltaba
+   para entrar en la zona, pudo estar dentro. */
+const BLQ = {clave:'', datos:null, ts:0};
+const CLASIF_BLQ = {
+  FALLA_LECTURA: ['Probable falla de lectura', 'tag-warn'],
+  LEJOS:         ['Realmente lejos', 'tag-bad'],
+  SIN_UBICACION: ['Sin ubicación (permiso o señal)', 'tag-neutral'],
+  SIN_PRECISION: ['Sin dato de precisión', 'tag-neutral']
+};
+async function cargarBloqueos(desde, hasta, forzar){
+  const k = desde+'|'+hasta;
+  if(!forzar && BLQ.clave===k && BLQ.datos && Date.now() - BLQ.ts < 60000) return BLQ.datos;
+  const r = await api('bloqueos', {desde, hasta}, {timeout:40000});
+  if(!r || !r.ok) throw new Error((r && r.error) || 'el servidor no respondió');
+  BLQ.clave = k; BLQ.datos = r; BLQ.ts = Date.now();
+  return r;
+}
+function metros(m){ return m==null ? '—' : (m>=1000 ? (m/1000).toFixed(1)+' km' : Math.round(m)+' m'); }
+async function pintarBloqueos(cont, desde, hasta, empId){
+  if(!cont) return;
+  cont.innerHTML = '<div class="tblwrap"><div class="empty">Trayendo los bloqueos de ubicación…</div></div>';
+  let r;
+  try{ r = await cargarBloqueos(desde, hasta); }
+  catch(e){ if(cont.isConnected) cont.innerHTML = '<div class="alert alert-bad">No se pudo traer el reporte: '+esc(e.message)+'</div>'; return; }
+  if(!cont.isConnected) return;
+  const bs = (r.bloqueos||[]).filter(x=>!empId || x.empId===empId);
+  const cuenta = l=>({total:l.length, falla:l.filter(x=>x.clasif==='FALLA_LECTURA').length, lejos:l.filter(x=>x.clasif==='LEJOS').length,
+                      sinUb:l.filter(x=>x.clasif==='SIN_UBICACION').length, sinPr:l.filter(x=>x.clasif==='SIN_PRECISION').length});
+  const n = cuenta(bs);
+  const agrupar = f=>{ const m = {}; bs.forEach(x=>{ (m[f(x)] = m[f(x)] || []).push(x); }); return m; };
+  const porEmp = agrupar(x=>x.empId), porDia = agrupar(x=>x.fecha);
+  const tag = c=>{ const x = CLASIF_BLQ[c] || [c, 'tag-neutral']; return '<span class="tag '+x[1]+'" style="font-size:9px">'+esc(x[0])+'</span>'; };
+  const celda = (v, cls)=>'<td class="num">'+(v ? (cls ? '<span class="tag '+cls+'">'+v+'</span>' : v) : '0')+'</td>';
+  const MAX = 300;
+  const filasEmp = Object.keys(porEmp).map(id=>{ const l = porEmp[id]; return {id, nombre:l[0].nombre, l, c:cuenta(l)}; })
+    .sort((a,b)=>b.c.falla-a.c.falla || b.c.total-a.c.total);
+  cont.innerHTML =
+    '<p class="hint" style="margin:0 0 12px">Cada vez que la ubicación no dejó marcar una entrada: el botón quedó bloqueado en el celular o el servidor la rechazó. '+
+      '<b>Probable falla de lectura</b>: la precisión del GPS (±m) alcanzaba para que la persona estuviera dentro de la zona; '+
+      '<b>realmente lejos</b>: ni con esa duda llegaba. No se guardan coordenadas, solo la distancia y la precisión.</p>'+
+    (r.activo===false ? '<div class="alert alert-warn" style="text-align:left">El registro está apagado (<b>registroBloqueos</b> = false en la hoja Config): no se anotan bloqueos nuevos.</div>' : '')+
+    '<div class="alert '+(n.falla ? 'alert-warn' : 'alert-ok')+'" style="margin-bottom:16px;text-align:left">'+
+      '<b>'+n.total+' bloqueo'+(n.total===1?'':'s')+'</b> en el periodo'+
+      (n.falla ? ' · <b>'+n.falla+'</b> probable'+(n.falla===1?'':'s')+' falla'+(n.falla===1?'':'s')+' de lectura' : '')+
+      (n.lejos ? ' · <b>'+n.lejos+'</b> realmente lejos' : '')+
+      (n.sinUb ? ' · <b>'+n.sinUb+'</b> sin ubicación' : '')+
+      (n.sinPr ? ' · <b>'+n.sinPr+'</b> sin dato de precisión' : '')+'.</div>'+
+    (bs.length
+      ? '<h3 style="margin:0 0 8px;font-size:15px">Por persona</h3>'+
+        '<div class="tblwrap" style="margin-bottom:22px"><div class="tblscroll"><table><thead><tr><th>Colaborador</th><th>Bloqueos</th><th>Falla de lectura</th><th>Lejos</th><th>Sin ubicación</th><th>Días</th><th>Último equipo</th></tr></thead><tbody>'+
+        filasEmp.map(x=>'<tr><td class="name">'+esc(nombrePropio(x.nombre))+'</td>'+celda(x.c.total)+celda(x.c.falla,'tag-warn')+celda(x.c.lejos,'tag-bad')+celda(x.c.sinUb)+
+          '<td class="num">'+new Set(x.l.map(b=>b.fecha)).size+'</td>'+
+          '<td style="font-size:12px;color:var(--muted);white-space:normal">'+esc((x.l.find(b=>b.equipo)||{}).equipo || '—')+'</td></tr>').join('')+
+        '</tbody></table></div></div>'+
+        '<h3 style="margin:0 0 8px;font-size:15px">Por día</h3>'+
+        '<div class="tblwrap" style="margin-bottom:22px"><div class="tblscroll"><table><thead><tr><th>Día</th><th>Bloqueos</th><th>Personas</th><th>Falla de lectura</th><th>Lejos</th><th>Sin ubicación</th></tr></thead><tbody>'+
+        Object.keys(porDia).sort().reverse().map(d=>{ const l = porDia[d], c = cuenta(l);
+          return '<tr><td class="num">'+esc(fechaCorta(d))+'</td>'+celda(c.total)+'<td class="num">'+new Set(l.map(b=>b.empId)).size+'</td>'+
+            celda(c.falla,'tag-warn')+celda(c.lejos,'tag-bad')+celda(c.sinUb)+'</tr>'; }).join('')+
+        '</tbody></table></div></div>'+
+        '<h3 style="margin:0 0 8px;font-size:15px">Cada bloqueo</h3>'+
+        '<div class="tblwrap"><div class="tblscroll"><table class="tcards"><thead><tr><th>Colaborador</th><th>Día</th><th>Hora</th><th>Dónde</th><th>Distancia</th><th>Le faltaba</th><th>Precisión</th><th>Edad</th><th>Equipo</th><th>Lectura</th></tr></thead><tbody>'+
+        bs.slice(0, MAX).map(b=>'<tr>'+
+          '<td class="name">'+esc(nombrePropio(b.nombre))+'</td>'+
+          '<td class="num" data-l="Día">'+esc(fechaCorta(b.fecha))+'</td>'+
+          '<td class="num" data-l="Hora">'+esc(b.hora)+'</td>'+
+          '<td data-l="Dónde">'+(b.origen==='SERVIDOR' ? 'Rechazó el servidor' : 'Botón bloqueado')+'</td>'+
+          '<td class="num" data-l="Distancia">'+metros(b.dist)+'</td>'+
+          '<td class="num" data-l="Le faltaba">'+(b.sobrante==null ? '—' : metros(Math.max(0, b.sobrante)))+'</td>'+
+          '<td class="num" data-l="Precisión">'+(b.precision==null ? '—' : '±'+metros(b.precision))+(b.aproximada ? ' <span class="tag tag-warn" style="font-size:9px">APROXIMADA</span>' : '')+'</td>'+
+          '<td class="num" data-l="Edad">'+(b.edadS==null ? '—' : b.edadS+' s')+'</td>'+
+          '<td class="tc-wide" data-l="Equipo" style="white-space:normal;font-size:12px">'+esc(b.equipo || '—')+(b.detalle ? '<div style="color:var(--muted)">'+esc(b.detalle)+'</div>' : '')+'</td>'+
+          '<td data-l="Lectura">'+tag(b.clasif)+'</td>'+
+        '</tr>').join('')+'</tbody></table></div></div>'+
+        (bs.length > MAX ? '<p style="font-size:12.5px;color:var(--muted)">Se muestran los '+MAX+' más recientes de '+bs.length+'.</p>' : '')
+      : '<div class="tblwrap"><div class="empty">Nadie quedó bloqueado por la ubicación en el periodo.</div></div>');
+}
 
 async function cargarManuales(desde, hasta, forzar){
   const k = desde+'|'+hasta;

@@ -29,7 +29,8 @@ var HOJA = {
   pro: 'Programacion',
   not: 'NotasProg',
   jef: 'Jefes',
-  usu: 'Usuarios'
+  usu: 'Usuarios',
+  blq: 'Bloqueos'
 };
 
 var COLS = {
@@ -71,7 +72,14 @@ var COLS = {
      padrón no los borre. El PIN se guarda solo como huella (hash), nunca tal cual. */
   jef: ['emp_id','nombre','areas','pin_hash','actualizado'],
   // Quienes entran al panel con nombre propio. La clave se guarda como huella, nunca tal cual.
-  usu: ['usuario','nombre','rol','pass_hash','activo','actualizado','areas','emp_id']
+  usu: ['usuario','nombre','rol','pass_hash','activo','actualizado','areas','emp_id'],
+  /* Cada vez que la ubicación impide marcar una entrada: la rechaza el servidor
+     (origen SERVIDOR) o el celular deja el botón bloqueado (origen CELULAR). Sirve
+     para distinguir un falso «fuera de zona» (alguien en la oficina con una mala
+     lectura) de alguien que de verdad estaba lejos. Por privacidad NO se guardan
+     las coordenadas: con la distancia a la sede y la precisión basta para eso. */
+  blq: ['ts_servidor','fecha','hora','emp_id','nombre','origen','motivo','tipo','dist','radio',
+        'precision','edad_s','aproximada','gps','sede','equipo','dispositivo','cid','detalle']
 };
 
 /* v27: columnas de los controles de Config. NO están en COLS a propósito: con los
@@ -243,6 +251,9 @@ function enrutar(p) {
                         return arranque(rol === 'servicio' ? '' : rol, p);
     case 'identificar': return identificar(p);
     case 'marcar':      return marcar(p);
+    // El celular cuenta que la ubicación le bloqueó la entrada (solo informa:
+    // nunca cambia una marca y siempre responde ok)
+    case 'bloqueo':     return reportarBloqueo(p);
     case 'mios':        return mios(p);
     case 'permiso':     return pedirPermiso(p);
     // Jefes de área: se identifican con su DNI y su PIN en cada pedido
@@ -293,6 +304,10 @@ function enrutar(p) {
     case 'config':      return rolDe(p) === 'admin' ? guardarConfig(p)       : NO_AUTORIZADO;
     case 'guardarjefe': return rolDe(p) === 'admin' ? guardarJefe(p)         : NO_AUTORIZADO;
     case 'usuarios':    return rolDe(p) === 'admin' ? listarUsuarios()        : NO_AUTORIZADO;
+    // Reportes → Bloqueos de ubicación (el jefe de área ve solo a su gente)
+    case 'bloqueos':    rol = rolDe(p);
+                        if (!rol || rol === 'servicio') return NO_AUTORIZADO;
+                        return listarBloqueos(p, rol === 'area' ? ambitoDe(p) : null);
     case 'guardarusuario': return rolDe(p) === 'admin' ? guardarUsuario(p)    : NO_AUTORIZADO;
 
     default:            return { ok: false, error: 'Acción desconocida: ' + accion };
@@ -948,6 +963,7 @@ function arranque(rol, p) {
     // cuadra con el número de personas, el panel lo avisa.
     try { r.dispositivosFilas = filas(HOJA.dev, COLS.dev).length; } catch (e) { r.dispositivosFilas = null; }
     r.alertas = leerAlertas(60);
+    r.bloqueosFilas = contarBloqueos();
     r.permisos = leerPermisos();
     r.programacion = leerProgramacion();
     r.notasProg = leerNotasProg();
@@ -968,6 +984,7 @@ function arranque(rol, p) {
     r.dispositivos = dsp;
     r.dispositivosFilas = null;
     r.alertas = leerAlertas(60).filter(mio);
+    r.bloqueosFilas = contarBloqueos();
     r.permisos = leerPermisos().filter(mio);
     r.programacion = leerProgramacion().filter(mio);
     r.notasProg = [];
@@ -2920,11 +2937,13 @@ function marcar(p) {
     if (vaAValidarGps && !permisoCasa) {
       if (p.lat === undefined || p.lat === '' || p.lat === null ||
           p.lng === undefined || p.lng === '' || p.lng === null) {
+        registrarBloqueoServidor(emp, cfg, p, 'sin_ubicacion', tipo, null, diferido);
         return { ok: false, motivo: 'sin_ubicacion',
                  error: 'Sin ubicación activada no se puede registrar tu asistencia. ' +
                         'Actívala y vuelve a intentar.' };
       }
       if (fueraZona) {
+        registrarBloqueoServidor(emp, cfg, p, 'fuera_zona', tipo, ubic, diferido);
         return { ok: false, motivo: 'fuera_zona',
                  error: 'Estás a ' + dist + ' m de ' + (ubic.sedeNombre || 'la oficina') +
                         '. Acércate e inténtalo de nuevo.' };
@@ -3103,6 +3122,177 @@ function marcar(p) {
     lock.releaseLock();
     if (despues) { try { despues(); } catch (e) { } }
   }
+}
+
+/* ══════════════════════════════════════════════════════════════
+   BLOQUEOS DE UBICACIÓN
+   Un rechazo por ubicación no dejaba rastro: no había forma de saber si quien
+   quedó «fuera de zona» estaba de verdad lejos o dentro de la oficina con una
+   mala lectura del GPS. Esto lo anota, sin tocar la marca ni la respuesta:
+     · el servidor, cuando rechaza una entrada por fuera_zona o sin_ubicacion;
+     · el celular, cuando deja el botón de entrada bloqueado por la ubicación
+       (es lo más frecuente: con el modo «bloquear» la entrada casi nunca llega
+       al servidor), y para completar el rechazo del servidor con la precisión.
+   Solo informa: se apaga con registroBloqueos = false en Config. Un fallo aquí
+   nunca tumba un marcaje (todo va en try/catch y la respuesta no cambia).
+   ══════════════════════════════════════════════════════════════ */
+var BLOQ_MAX = 40;            // filas por persona cada 6 horas, como mucho
+var BLOQ_CELULAR_SEG = 180;   // del celular, una cada 3 minutos por persona
+
+function registroBloqueosActivo(cfg) {
+  var v = String(cfg && cfg.registroBloqueos != null ? cfg.registroBloqueos : '').trim().toLowerCase();
+  return !(v === 'false' || v === 'no' || v === '0');
+}
+
+function numBloq(v, max) {
+  if (v === undefined || v === null || v === '') return '';
+  var n = Number(v);
+  if (isNaN(n) || n < 0) return '';
+  return Math.min(Math.round(n), max || 100000000);
+}
+function txtBloq(v, n) { return String(v == null ? '' : v).replace(/[\r\n\t]+/g, ' ').slice(0, n || 80); }
+
+/* Tope por persona: el pedido del celular es abierto y nadie debe poder llenar la hoja. */
+function cupoBloqueo(empId) {
+  try {
+    var c = CacheService.getScriptCache(), k = 'blq_n_' + empId;
+    var n = Number(c.get(k)) || 0;
+    if (n >= BLOQ_MAX) return false;
+    c.put(k, String(n + 1), 21600);
+  } catch (e) { }
+  return true;
+}
+
+function anotarBloqueo(fila) {
+  var h = asegurarColumnas(HOJA.blq, COLS.blq);
+  anexar(h, HOJA.blq, COLS.blq, fila);
+}
+
+function radioDeSede(emp, cfg, sedeId) {
+  var s = sedesDe(emp, cfg);
+  for (var i = 0; i < s.length; i++) if (s[i].id === sedeId) return s[i].radio;
+  return s.length ? s[0].radio : '';
+}
+
+/* Lo llama marcar() justo antes de devolver el rechazo. No cambia la respuesta. */
+function registrarBloqueoServidor(emp, cfg, p, motivo, tipo, ubic, diferido) {
+  try {
+    if (!registroBloqueosActivo(cfg) || !cupoBloqueo(emp.id)) return;
+    var ah = ahoraISO();
+    anotarBloqueo({
+      ts_servidor: new Date(), fecha: ah.fecha, hora: ah.hora, emp_id: emp.id, nombre: emp.nombre,
+      origen: 'SERVIDOR', motivo: motivo, tipo: tipo,
+      dist: (ubic && ubic.dist !== null && ubic.dist !== undefined) ? ubic.dist : '',
+      radio: (ubic && ubic.sede) ? radioDeSede(emp, cfg, ubic.sede) : '',
+      precision: '', edad_s: '', aproximada: '',
+      gps: txtBloq(p.gps, 20), sede: (ubic && ubic.sede) || '',
+      equipo: txtBloq(p.equipo, 80), dispositivo: txtBloq(p.deviceId, 40), cid: txtBloq(p.cid, 40),
+      detalle: diferido ? 'enviada desde la cola del celular' : ''
+    });
+  } catch (e) { /* solo informa: nunca puede tumbar un marcaje */ }
+}
+
+/**
+ * Pedido abierto del celular. Dos casos:
+ *   · con cid: completa la fila que escribió marcar() con la precisión y la edad
+ *     de la lectura, que solo conoce el celular;
+ *   · sin cid: el celular dejó el botón de entrada bloqueado por la ubicación.
+ * Responde siempre ok (ignorado:true si no anotó nada): no hay nada que reintentar.
+ */
+function reportarBloqueo(p) {
+  var NADA = { ok: true, ignorado: true };
+  try {
+    var cfg = leerConfig();
+    if (!registroBloqueosActivo(cfg)) return NADA;
+    var emp = buscarEmp(leerPersonal(), p.id || p.ident || '');
+    if (!emp || !emp.activo) return NADA;
+    var precision = numBloq(p.precision);
+    var aprox = String(p.aproximada) === 'true' || p.aproximada === true || (precision !== '' && precision >= 1000);
+    var edad = numBloq(p.edad, 864000);
+    var cid = txtBloq(p.cid, 40);
+
+    if (cid) {
+      var h = libro().getSheetByName(HOJA.blq);
+      if (!h) return NADA;
+      var total = h.getLastRow();
+      if (total < 2) return NADA;
+      var cab = cabDe(HOJA.blq, COLS.blq);
+      var cCid = cab.indexOf('cid'), cEmp = cab.indexOf('emp_id'), cPre = cab.indexOf('precision');
+      if (cCid < 0 || cEmp < 0 || cPre < 0) return NADA;
+      var desde = Math.max(2, total - 49);
+      var datos = h.getRange(desde, 1, total - desde + 1, cab.length).getValues();
+      for (var i = datos.length - 1; i >= 0; i--) {
+        if (String(datos[i][cCid]) !== cid || String(datos[i][cEmp]) !== emp.id) continue;
+        if (datos[i][cPre] !== '' && datos[i][cPre] !== null) return NADA;      // ya estaba completa
+        var obj = {};
+        for (var j = 0; j < cab.length; j++) if (cab[j]) obj[cab[j]] = datos[i][j];
+        obj.precision = precision; obj.edad_s = edad; obj.aproximada = aprox ? 'SI' : 'NO';
+        h.getRange(desde + i, 1, 1, cab.length).setValues([filaSegunCab(cab, obj)]);
+        return { ok: true };
+      }
+      return NADA;
+    }
+
+    try {
+      var c = CacheService.getScriptCache(), k = 'blq_cel_' + emp.id;
+      if (c.get(k)) return NADA;
+      c.put(k, '1', BLOQ_CELULAR_SEG);
+    } catch (e) { }
+    if (!cupoBloqueo(emp.id)) return NADA;
+    var motivo = ['fuera_zona', 'sin_ubicacion'].indexOf(String(p.motivo)) >= 0 ? String(p.motivo) : 'fuera_zona';
+    var ah = ahoraISO();
+    anotarBloqueo({
+      ts_servidor: new Date(), fecha: ah.fecha, hora: ah.hora, emp_id: emp.id, nombre: emp.nombre,
+      origen: 'CELULAR', motivo: motivo, tipo: 'ENTRADA',
+      dist: motivo === 'fuera_zona' ? numBloq(p.dist) : '', radio: numBloq(p.radio, 100000),
+      precision: precision, edad_s: edad, aproximada: aprox ? 'SI' : 'NO',
+      gps: txtBloq(p.gps, 20), sede: txtBloq(p.sede, 30), equipo: txtBloq(p.equipo, 80),
+      dispositivo: txtBloq(p.deviceId, 40), cid: '', detalle: txtBloq(p.detalle, 80)
+    });
+    return { ok: true };
+  } catch (e) { return NADA; }
+}
+
+/* ¿Falla de lectura o de verdad lejos? La precisión es el radio de duda del
+   celular: si alcanza para cubrir lo que le faltaba para entrar en la zona, la
+   persona pudo estar dentro. */
+function clasificarBloqueo(b) {
+  if (b.aproximada) return 'FALLA_LECTURA';
+  if (b.dist === null) return 'SIN_UBICACION';
+  if (b.precision === null) return 'SIN_PRECISION';
+  var sobrante = b.radio !== null ? b.dist - b.radio : b.dist;
+  return b.precision >= sobrante ? 'FALLA_LECTURA' : 'LEJOS';
+}
+
+/* Cuántas filas tiene la hoja (sin leerlas): el panel muestra la sub pestaña solo si hay algo */
+function contarBloqueos() {
+  try { var h = libro().getSheetByName(HOJA.blq); return h ? Math.max(0, h.getLastRow() - 1) : 0; }
+  catch (e) { return 0; }
+}
+
+function listarBloqueos(p, amb) {
+  var hoyF = ahoraISO().fecha;
+  var desde = p.desde || diaDespues(hoyF, -30), hasta = p.hasta || hoyF;
+  var activo = registroBloqueosActivo(leerConfig());
+  var h = libro().getSheetByName(HOJA.blq);
+  if (!h || h.getLastRow() < 2) return { ok: true, activo: activo, bloqueos: [] };
+  var n = function (v) { return (v === '' || v === null || v === undefined || isNaN(Number(v))) ? null : Number(v); };
+  var out = filasDesde(HOJA.blq, COLS.blq, desde).map(function (f) {
+    var b = {
+      fecha: fechaTexto(f.fecha), hora: horaTexto(f.hora), empId: String(f.emp_id || ''), nombre: String(f.nombre || ''),
+      origen: String(f.origen || ''), motivo: String(f.motivo || ''), tipo: String(f.tipo || ''),
+      dist: n(f.dist), radio: n(f.radio), precision: n(f.precision), edadS: n(f.edad_s),
+      aproximada: String(f.aproximada).toUpperCase() === 'SI', gps: String(f.gps || ''), sede: String(f.sede || ''),
+      equipo: String(f.equipo || ''), detalle: String(f.detalle || '')
+    };
+    b.sobrante = (b.dist !== null && b.radio !== null) ? b.dist - b.radio : null;
+    b.clasif = clasificarBloqueo(b);
+    return b;
+  }).filter(function (b) {
+    return b.fecha >= desde && b.fecha <= hasta && (!amb || amb.ids[b.empId]);
+  });
+  out.reverse();
+  return { ok: true, activo: activo, desde: desde, hasta: hasta, bloqueos: out };
 }
 
 function reporte(p, amb) {
@@ -3315,7 +3505,9 @@ function guardarConfig(p) {
 
 var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'controlDiferidos', 'servicioN8n',
                       'manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'casaDiasAnticipacion',
-                      'casaJefe', 'casaTopeMes', 'correoGerencia', 'diferidoHorasMax', 'diferidoMinRevisar'];
+                      'casaJefe', 'casaTopeMes', 'correoGerencia', 'diferidoHorasMax', 'diferidoMinRevisar',
+                      // registro de bloqueos de ubicación: ENCENDIDO salvo «false» (solo informa)
+                      'registroBloqueos'];
 // Las que nombran usuarios o correos: no viajan a los celulares
 var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia'];
 
