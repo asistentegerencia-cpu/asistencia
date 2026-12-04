@@ -3761,6 +3761,15 @@ function sePuedeRepintar(){
   if(document.querySelector('details.hdrop[open]')) return false;
   return TAB !== 'cfg';
 }
+/* ¿Hay en Configuración algo escrito y sin guardar? Entonces las cargas que llegan
+   solas al abrir el panel no repintan: el formulario se rehacía y se perdía lo escrito.
+   Sin nada a medio editar se repinta como siempre. */
+function cfgAMedias(){
+  if(TAB !== 'cfg') return false;
+  if(document.querySelector('#cSaveBar.sucio')) return true;
+  const ae = document.activeElement;
+  return !!(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.closest('#adBody'));
+}
 async function refrescarPanel(forzar){
   if(!hayServidor() || PANEL_SYNC.corriendo) return false;
   PANEL_SYNC.corriendo = true;
@@ -7250,11 +7259,11 @@ function abrirAdmin(){
       .then(res=>{ if(res[0]||res[1]){ PANEL_SYNC.ult = Date.now(); PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; }
                    else falloAlAbrir('el servidor no devolvió datos'); },
             e=>{ falloAlAbrir((e && e.message) || 'sin respuesta'); })
-      .then(()=>{ PANEL_SYNC.corriendo = false; renderTab(); })
+      .then(()=>{ PANEL_SYNC.corriendo = false; if(cfgAMedias()) pintarEstadoSync(); else renderTab(); })
       // El inicio de operación llega con el arranque: recién ahí se sabe desde cuándo traer
       .then(()=>{ const r = rangoSync();
                   return r.desde < sem.desde ? sincronizarMarcajes(r.desde, diaISO(sem.desde, -1)) : false; })
-      .then(ok=>{ if(ok) renderTab(); })
+      .then(ok=>{ if(ok && !cfgAMedias()) renderTab(); })
       .catch(()=>{ /* el panel sigue con lo local */ });
   }
 }
