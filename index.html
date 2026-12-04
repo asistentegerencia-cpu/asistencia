@@ -3441,8 +3441,15 @@ async function api(accion, datos, opts){
   }
 }
 
+/* Marcas que el servidor confirmó en esta sesión, con su número de orden. Una
+   respuesta de 'mios' pedida ANTES de la confirmación trae la hoja sin esa marca y
+   no debe sacarla del celular: volvía a ofrecer MARCAR ENTRADA y un segundo toque
+   daba duplicado. Ver sincronizarMios. */
+let CONFIRMADAS = {}, CONFIRMADAS_N = 0;
+
 /* Mete o actualiza en MAR un marcaje que ya confirmó el servidor */
 function integrarMarcaje(m){
+  if(m.cid) CONFIRMADAS[m.cid] = ++CONFIRMADAS_N;
   const reg = Object.assign({}, m, {srv:true, pendiente:false});
   const i = MAR.findIndex(x => (m.cid && x.cid===m.cid) || (m.id && x.id===m.id));
   if(i>=0) MAR[i] = reg; else MAR.push(reg);
@@ -3870,6 +3877,7 @@ async function sincronizarMios(emp, desde, hasta, forzar){
   // Se anota antes de pedir para que dos repintados seguidos no salgan los dos a
   // la vez; si el pedido falla se borra la marca y el siguiente puede reintentar.
   MIOS_ULT[emp.id] = ahora;
+  const confirmadasAlPedir = CONFIRMADAS_N;
 
   let r;
   try{
@@ -3909,11 +3917,14 @@ async function sincronizarMios(emp, desde, hasta, forzar){
   }
 
   const enCola = new Set(COLA.map(x=>x.cid).filter(Boolean));
+  const delServidor = new Set(r.marcajes.map(m=>m.cid).filter(Boolean));
   const antes = MAR.length;
   MAR = MAR.filter(m=>{
     if(m.empId !== emp.id) return true;                      // de otra persona: no me meto
     if(m.fecha < desde || m.fecha > hasta) return true;      // fuera del rango consultado
     if(m.cid && enCola.has(m.cid)) return true;              // sin enviar todavía: se queda
+    // Confirmada después de pedir: esta respuesta es de antes y todavía no la trae
+    if(m.cid && (CONFIRMADAS[m.cid]||0) > confirmadasAlPedir && !delServidor.has(m.cid)) return true;
     return false;                                            // en el rango manda el servidor
   }).concat(r.marcajes.map(m=>Object.assign({}, m, {srv:true, pendiente:false})));
   saveMar();
