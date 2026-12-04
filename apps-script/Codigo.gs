@@ -94,6 +94,33 @@ var COLS_V27 = {
 };
 function colsV27(k) { return COLS[k].concat(COLS_V27[k]); }
 
+/* Paquete «incidencias con evidencia» (interruptor controlIncidencias, apagado por
+   defecto; ver revision/incidencias/DISENO.md). Una incidencia es una fila de
+   Permisos con la columna 'incidencia' llena: no hay hoja nueva. Mismas reglas que
+   COLS_V27: fuera de COLS, al final, y solo la primera vez que se escribe una
+   incidencia con el interruptor encendido. El orden canónico es uno solo
+   (COLS + COLS_V27 + COLS_INC) para que asegurarColumnas no lo lea como «otro
+   orden»; si la hoja aún no tiene las dos de v27, se agregan vacías antes.
+   Permisos pasa de 18 o 20 columnas a 39: más que la rejilla de 26, así que
+   asegurarColumnas la amplía antes de escribir y toda lectura usa anchoSeguro.
+   Solo las compactas (incidencia, motivo, tope, aprobación previa, memorándum)
+   entran en la memoria compartida (leerPermisos); ubicación, celular y evidencia
+   se leen de la fila cuando hacen falta. */
+var COLS_INC = {
+  //   incidencia        → NO_PUDE_MARCAR | CASA_EMERGENCIA | OLVIDO_SALIDA | OLVIDO_ENTRADA | JORNADA_SIN_MARCAR
+  //   incidencia_motivo → UBICACION | HORARIO | CELULAR | APP | OTRO (solo NO_PUDE_MARCAR)
+  //   cuenta_tope       → SI | NO (si entra en el tope de su grupo)
+  //   tope_n            → número de esa incidencia en el periodo al pedirla, p. ej. 4/3
+  //   requiere_previa   → SI: no tiene efecto hasta que RR.HH. la apruebe
+  //   requiere_motivo   → TOPE, LEJOS, SIN_UBICACION, CELULAR (y notas como HORARIO_SIN_TRAMO)
+  //   memorandum        → '' | CORRESPONDE | ENTREGADO | NO_APLICA (olvidos de salida)
+  //   copias            → resultado del correo de copia (enviado a 4, cuota baja, falló: …)
+  per: ['incidencia', 'incidencia_motivo', 'cuenta_tope', 'tope_n', 'requiere_previa', 'requiere_motivo',
+        'lat', 'lng', 'precision', 'dist', 'dispositivo', 'evidencia', 'evidencia_el', 'evidencia_meta',
+        'evidencia_vista', 'marca_ids', 'intentos', 'memorandum', 'copias']
+};
+function colsInc(k) { return COLS[k].concat(COLS_V27[k] || [], COLS_INC[k]); }
+
 /* ══════════════════════════════════════════════════════════════
    ENTRADA HTTP
    ══════════════════════════════════════════════════════════════ */
@@ -858,7 +885,7 @@ function leerConfigDeHoja() {
     else if (['lat','lng','radio','tolerancia','umbralGrave','cierreMargenMin','refrigerioMin','refrigerioDesdeMin'].indexOf(k) >= 0) v = Number(v);
     // Si la hoja convirtió la fecha en fecha/hora, dejarla como texto AAAA-MM-DD.
     // Un "2026-08-24T05:00:00.000Z" rompe las comparaciones y esconde las faltas del día.
-    else if (k === 'inicioOperacion') v = fechaTexto(v);
+    else if (k === 'inicioOperacion' || k === 'incidenciasDesde') v = fechaTexto(v);
     cfg[k] = v;
   });
   if (!cfg.turnos || !cfg.turnos.length) {
@@ -1332,6 +1359,18 @@ function leerPermisosDeHoja() {
     };
     // v27: solo si se pidió sin la anticipación exigida (las filas viejas no lo traen)
     if (String(f.sin_aviso || '').toUpperCase() === 'SI') { o.sinAviso = true; o.diasAviso = Number(f.dias_aviso) || 0; }
+    // Incidencias: solo los campos compactos y solo en las filas que los tienen. La
+    // ubicación, el celular y la evidencia no entran aquí: esto va a la memoria
+    // compartida (100 KB) y a «mios», que abre con solo el DNI.
+    if (f.incidencia) {
+      o.incidencia = String(f.incidencia);
+      if (f.incidencia_motivo) o.incidenciaMotivo = String(f.incidencia_motivo);
+      if (String(f.cuenta_tope || '').toUpperCase() === 'SI') o.cuentaTope = true;
+      if (f.tope_n) o.topeN = String(f.tope_n);
+      if (String(f.requiere_previa || '').toUpperCase() === 'SI') o.requierePrevia = true;
+      if (f.evidencia) o.tieneEvidencia = true;
+    }
+    if (f.memorandum) o.memorandum = String(f.memorandum).split(' ')[0];
     return o;
   });
 }
@@ -3315,9 +3354,18 @@ function guardarConfig(p) {
 
 var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'controlDiferidos', 'servicioN8n',
                       'manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'casaDiasAnticipacion',
-                      'casaJefe', 'casaTopeMes', 'correoGerencia', 'diferidoHorasMax', 'diferidoMinRevisar'];
+                      'casaJefe', 'casaTopeMes', 'correoGerencia', 'diferidoHorasMax', 'diferidoMinRevisar',
+                      // Incidencias con evidencia (ver la sección INCIDENCIAS). Todas aquí,
+                      // también las de etapas que todavía no actúan: así guardar
+                      // Configuración desde un panel que no las conoce no las borra.
+                      'controlIncidencias', 'incidenciasDesde', 'incidenciaTopeMes', 'incidenciaTopeCodigos',
+                      'incidenciaVentana', 'incidenciaCuentaRechazadas', 'incidenciaDistMax', 'olvidoSalidaTope',
+                      'memorandumModo', 'copiaSolicitudes', 'copiaTipos', 'copiaJefe', 'evidenciaExigida',
+                      'evidenciaPlazoH', 'evidenciaLectores', 'evidenciaDias', 'casaAvisoModo',
+                      'casaHorasAnticipacion', 'tramoMargenMin'];
 // Las que nombran usuarios o correos: no viajan a los celulares
-var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia'];
+var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia',
+                               'copiaSolicitudes', 'evidenciaLectores'];
 
 function controlActivo(cfg, k) {
   var v = String(cfg && cfg[k] != null ? cfg[k] : '').trim().toLowerCase();
@@ -3346,10 +3394,21 @@ function correosLista(txt) {
    esto, cambiar una tolerancia apagaría los controles sin que nadie lo note. */
 function conservarControles(cfg, pares) {
   var previo = leerConfigDeHoja();
+  var puestos = {};
   CLAVES_CONTROL.forEach(function (k) {
     var v = cfg[k] !== undefined ? cfg[k] : previo[k];
-    if (v !== undefined && v !== null && String(v) !== '') pares.push([k, String(v)]);
+    // La fecha desde la que cuentan los topes de incidencias no se borra con un
+    // campo vacío: si se perdiera, se volvería a fijar con la fecha del día y
+    // los topes «olvidarían» lo ya usado.
+    if (k === 'incidenciasDesde' && (v === undefined || v === null || String(v) === '')) v = previo[k];
+    if (k === 'incidenciasDesde' && v) v = "'" + fechaTexto(v);
+    if (v !== undefined && v !== null && String(v) !== '') { pares.push([k, String(v)]); puestos[k] = String(v); }
   });
+  // Primer encendido de controlIncidencias: desde hoy cuentan los topes (nada
+  // anterior, por ejemplo los fallos de la app de B1, gasta cupo).
+  if (controlActivo(puestos, 'controlIncidencias') && !puestos.incidenciasDesde) {
+    pares.push(['incidenciasDesde', "'" + ahoraISO().fecha]);
+  }
 }
 
 function sinTildes(s) { return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, ''); }
@@ -3629,6 +3688,105 @@ function avisarCasa(cfg, emp, fecha, motivo, casa) {
                     ' día(s) hábiles de anticipación (emergencia).', {}, envio);
   }
   return envio;
+}
+
+/* ══════════════════════════════════════════════════════════════
+   INCIDENCIAS CON EVIDENCIA (interruptor controlIncidencias)
+   Pedidos B2 a B7 de RR.HH.; diseño en revision/incidencias/DISENO.md.
+   Apagado (sin la fila, o con un valor distinto de true/SI/1) nada de esto
+   actúa: ninguna hoja gana columnas, ningún correo cambia, ningún rechazo nuevo.
+   Parámetros de Config, todos con un valor prudente si faltan:
+     incidenciasDesde                fecha del primer encendido (se llena sola);
+                                     nada anterior cuenta para los topes
+     incidenciaTopeMes          3    tope de «no pude marcar» y casa por emergencia
+     incidenciaTopeCodigos           qué cuenta para ese tope (NO_PUDE_MARCAR,CASA_EMERGENCIA)
+     incidenciaVentana          mes  'mes' calendario o '30dias' corridos
+     incidenciaCuentaRechazadas SI   una rechazada también gasta cupo
+     incidenciaDistMax          300  metros (ver reglaUbicacionInc)
+     olvidoSalidaTope           3    olvidos de salida sin consecuencia (tope aparte)
+     memorandumModo             avisar  'avisar' (marca y correo) o 'apagado'
+     copiaSolicitudes                correos o usuarios del panel; vacío = sin copias
+     copiaTipos                      qué solicitudes llevan copia
+     copiaJefe                  SI   la jefa o jefe del área recibe la copia
+   Las de evidencia, casaAvisoModo y tramoMargenMin son de etapas posteriores:
+   están en CLAVES_CONTROL para que no se pierdan, pero todavía no actúan.
+   ══════════════════════════════════════════════════════════════ */
+
+var INC_TOPE_CODIGOS = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
+var INC_POR_TIPO = { ENTRADA_FALLIDA: 'NO_PUDE_MARCAR', SALIDA_OLVIDO: 'OLVIDO_SALIDA',
+                     ENTRADA_OLVIDO: 'OLVIDO_ENTRADA', JORNADA: 'JORNADA_SIN_MARCAR' };
+var INC_MOTIVOS = ['UBICACION', 'HORARIO', 'CELULAR', 'APP', 'OTRO'];
+
+function incidenciasActivas(cfg) { return controlActivo(cfg, 'controlIncidencias'); }
+
+/* Una lista de códigos de Config (separados por coma), en mayúsculas. */
+function listaCodigosCfg(cfg, k, porDefecto) {
+  var v = cfg && cfg[k] != null && String(cfg[k]).trim() !== '' ? String(cfg[k]) : porDefecto;
+  return String(v).split(/[,;|\s]+/).map(function (x) { return x.trim().toUpperCase(); })
+    .filter(function (x) { return x; });
+}
+
+/* SI/NO de Config con su valor por defecto si falta. */
+function siNoCfg(cfg, k, porDefecto) {
+  var v = String(cfg && cfg[k] != null ? cfg[k] : '').trim().toLowerCase();
+  if (!v) return porDefecto;
+  return v === 'si' || v === 'sí' || v === 'true' || v === '1';
+}
+
+/* El código de incidencia de una fila de Permisos: el escrito o, si la fila se
+   escribió con el interruptor apagado, el que corresponde a su tipo. */
+function codigoIncidencia(x) {
+  if (x.incidencia) return x.incidencia;
+  if (x.tipo === 'CASA') return x.sinAviso ? 'CASA_EMERGENCIA' : '';
+  return INC_POR_TIPO[x.tipo] || '';
+}
+
+/* ¿La fecha f cae en el periodo de ref? Mes calendario, o los 30 días que
+   terminan en ref (incidenciaVentana = 30dias). */
+function enVentanaInc(cfg, f, ref) {
+  if (String(cfg.incidenciaVentana || '').trim().toLowerCase() === '30dias') {
+    return f <= ref && f >= diaDespues(ref, -29);
+  }
+  return f.slice(0, 7) === ref.slice(0, 7);
+}
+
+/**
+ * Cuántas incidencias de esos códigos tiene la persona en el periodo de `fecha`:
+ * una por día y código (tocar dos veces no gasta dos), solo desde
+ * incidenciasDesde, y las rechazadas según incidenciaCuentaRechazadas (o lo que
+ * diga conRechazadas). {n, claves: {'fecha|CODIGO': true}, dias: [fechas en orden]}
+ */
+function contarIncidencias(emp, fecha, codigos, cfg, permisos, conRechazadas) {
+  var desde = fechaTexto(cfg.incidenciasDesde) || '';
+  if (conRechazadas === undefined) conRechazadas = siNoCfg(cfg, 'incidenciaCuentaRechazadas', true);
+  var claves = {}, dias = {};
+  (permisos || []).forEach(function (x) {
+    if (String(x.empId) !== String(emp.id)) return;
+    var c = codigoIncidencia(x);
+    if (!c || codigos.indexOf(c) < 0) return;
+    if (!x.fecha || (desde && x.fecha < desde) || !enVentanaInc(cfg, x.fecha, fecha)) return;
+    if (x.estado === 'RECHAZADO' && !conRechazadas) return;
+    claves[x.fecha + '|' + c] = true;
+    dias[x.fecha] = true;
+  });
+  return { n: Object.keys(claves).length, claves: claves, dias: Object.keys(dias).sort() };
+}
+
+/* Si el interruptor se encendió editando la hoja a mano, la fecha desde la que
+   cuentan los topes todavía no existe: se fija la primera vez que se usa. Se
+   llama dentro del candado. */
+function asegurarIncidenciasDesde(cfg) {
+  var d = fechaTexto(cfg.incidenciasDesde);
+  if (d || !incidenciasActivas(cfg)) return d;
+  try {
+    var previo = fechaTexto(leerConfigDeHoja().incidenciasDesde);
+    if (previo) { cfg.incidenciasDesde = previo; return previo; }
+    d = ahoraISO().fecha;
+    hoja(HOJA.cfg, COLS.cfg).appendRow(['incidenciasDesde', "'" + d]);
+    try { CacheService.getScriptCache().remove('memo_cfg'); } catch (e) { }
+  } catch (e) { d = ahoraISO().fecha; }
+  cfg.incidenciasDesde = d;
+  return d;
 }
 
 /* ── Marcas por revisar (controlDiferidos y controlCelulares) ── */
