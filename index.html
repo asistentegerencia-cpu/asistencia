@@ -6219,7 +6219,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
     const tope = CTL.olvidoSalidaTope == null || String(CTL.olvidoSalidaTope) === '' ? 3 : (Number(CTL.olvidoSalidaTope) || 0);
     const treinta = String(CTL.incidenciaVentana||'').toLowerCase()==='30dias';
     box.style.display = '';
-    box.innerHTML = (treinta ? 'En los últimos 30 días llevas ' : 'Este mes llevas ')+'<b>'+n+' olvido'+(n===1?'':'s')+' de salida</b>.'+
+    box.innerHTML = (treinta ? 'En 30 días corridos llevas ' : 'Este mes llevas ')+'<b>'+n+' olvido'+(n===1?'':'s')+' de salida</b>.'+
       (tope > 0 && String(CTL.memorandumModo||'').toLowerCase()!=='apagado'
         ? ' Desde el '+(ORDINAL_INC[tope+1] || (tope+1)+'.º')+', RR.HH. evalúa un memorándum.' : '');
   }
@@ -6378,15 +6378,22 @@ function solicitarPermiso(emp, tipoInicial, pre){
   };
 }
 
-/* Incidencias (B6): días distintos con «Olvidé marcar mi salida» en el periodo de la fecha f
-   (mes calendario o 30 días corridos), desde incidenciasDesde. Rechazados incluidos, como el servidor. */
+/* Incidencias (B6): días distintos con «Olvidé marcar mi salida» en el periodo de la fecha f,
+   desde incidenciasDesde y con los rechazados, como el servidor. Mes calendario, o con
+   30 días corridos la ventana de 30 días que contiene a f y más olvidos tiene (contarIncidencias). */
 function olvidosSalidaDe(empId, f){
   const desde = String(CTL.incidenciasDesde||'');
   const treinta = String(CTL.incidenciaVentana||'').toLowerCase()==='30dias';
-  const ini = treinta ? hoyISO(new Date(new Date(f+'T12:00:00').getTime()-29*86400000)) : f.slice(0,7)+'-01';
-  const dias = new Set(PERMISOS.filter(x=>x.empId===empId && x.tipo==='SALIDA_OLVIDO' && x.fecha>=ini &&
-    (treinta ? x.fecha<=f : x.fecha.slice(0,7)===f.slice(0,7)) && (!desde || x.fecha>=desde)).map(x=>x.fecha));
-  return dias.size;
+  const fechas = [...new Set(PERMISOS.filter(x=>x.empId===empId && x.tipo==='SALIDA_OLVIDO' &&
+    (!desde || x.fecha>=desde)).map(x=>x.fecha))];
+  if(!treinta) return fechas.filter(x=>x.slice(0,7)===f.slice(0,7)).length;
+  const dia = k => hoyISO(new Date(new Date(f+'T12:00:00').getTime()+k*86400000));
+  let max = 0;
+  for(let k=0; k<30; k++){
+    const ini = dia(k-29), fin = dia(k);
+    max = Math.max(max, fechas.filter(x=>x>=ini && x<=fin).length);
+  }
+  return max;
 }
 
 /* --- Salida sin registrar de un día anterior ---
@@ -10871,9 +10878,9 @@ async function tabControles(b){
             '<input type="checkbox" class="ctlTopeCod" value="'+k+'"'+(sel.indexOf(k)>=0?' checked':'')+'> '+esc(t)+'</label>').join('')+
           '</div>'+ayuda('Tocar dos veces el mismo día cuenta una. El olvido de salida tiene su propio tope.')+'</div></div>'; })()+
       '<div class="frow"><div><label>Periodo del tope</label><select id="ctl_incidenciaVentana" data-opt="incidenciaVentana">'+
-        [['','Mes calendario'],['30dias','Últimos 30 días corridos']]
+        [['','Mes calendario'],['30dias','30 días corridos']]
           .map(([k,t])=>'<option value="'+k+'"'+(v('incidenciaVentana').toLowerCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select>'+
-        ayuda('Con 30 días corridos no se pueden juntar 3 a fin de mes y 3 a inicio del siguiente.')+'</div></div>'+
+        ayuda('Con 30 días corridos, ninguna ventana de 30 días seguidos puede pasar el tope: no se juntan 3 a fin de mes y 3 a inicio del siguiente.')+'</div></div>'+
       '<div class="frow"><div><label>Una rechazada</label><select id="ctl_incidenciaCuentaRechazadas" data-opt="incidenciaCuentaRechazadas">'+
         [['','También gasta del tope'],['NO','No gasta del tope']]
           .map(([k,t])=>'<option value="'+k+'"'+(v('incidenciaCuentaRechazadas').toUpperCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select></div></div>'+

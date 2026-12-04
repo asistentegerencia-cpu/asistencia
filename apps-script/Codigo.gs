@@ -1593,7 +1593,7 @@ function pedirPermiso(p) {
     // (Con el interruptor encendido se cuentan DÍAS distintos, no solicitudes: el día
     // en que se pidió la misma corrección tres veces contaba tres. El de salida lo
     // reemplaza el memorándum, salvo con memorandumModo = apagado.)
-    if (inc && (tipo === 'ENTRADA_OLVIDO' || (tipo === 'SALIDA_OLVIDO' && inc.memoModo === 'apagado'))) {
+    if (inc && !inc.antes && (tipo === 'ENTRADA_OLVIDO' || (tipo === 'SALIDA_OLVIDO' && inc.memoModo === 'apagado'))) {
       var cOlv = contarIncidencias(emp, fecha, [inc.codigo], cfgInc, perLock, true);
       var nuevoDia = !cOlv.claves[fecha + '|' + inc.codigo];
       var nOlv = cOlv.n + (nuevoDia ? 1 : 0);
@@ -3823,12 +3823,13 @@ function codigoIncidencia(x) {
   return INC_POR_TIPO[x.tipo] || '';
 }
 
-/* ¿La fecha f cae en el periodo de ref? Mes calendario, o los 30 días que
-   terminan en ref (incidenciaVentana = 30dias). */
+function ventana30Inc(cfg) { return String(cfg.incidenciaVentana || '').trim().toLowerCase() === '30dias'; }
+
+/* ¿La fecha f puede compartir periodo con ref? Mes calendario, o (30dias) a
+   menos de 30 días hacia atrás O hacia adelante: un pedido puede ser de un día
+   anterior a otros ya pedidos (un olvido de ayer pedido después del de hoy). */
 function enVentanaInc(cfg, f, ref) {
-  if (String(cfg.incidenciaVentana || '').trim().toLowerCase() === '30dias') {
-    return f <= ref && f >= diaDespues(ref, -29);
-  }
+  if (ventana30Inc(cfg)) return f >= diaDespues(ref, -29) && f <= diaDespues(ref, 29);
   return f.slice(0, 7) === ref.slice(0, 7);
 }
 
@@ -3837,6 +3838,14 @@ function enVentanaInc(cfg, f, ref) {
  * una por día y código (tocar dos veces no gasta dos), solo desde
  * incidenciasDesde, y las rechazadas según incidenciaCuentaRechazadas (o lo que
  * diga conRechazadas). {n, claves: {'fecha|CODIGO': true}, dias: [fechas en orden]}
+ *
+ * Con «mes», el periodo es el mes calendario de `fecha`. Con «30dias» la regla es:
+ * NINGUNA ventana de 30 días corridos que contenga `fecha` puede pasar el tope.
+ * Se miran las 30 ventanas posibles (la que termina en `fecha`, la que termina un
+ * día después, … la que empieza en `fecha`) y n es la que más tiene; dias son los
+ * de esa ventana. Así da igual el orden en que se pidan: un olvido del día 8
+ * pedido después del del día 9 ve al del 9. (claves trae todo lo de ±29 días, que
+ * es lo que sirve para saber si ese día y código ya estaban.)
  */
 function contarIncidencias(emp, fecha, codigos, cfg, permisos, conRechazadas) {
   var desde = fechaTexto(cfg.incidenciasDesde) || '';
@@ -3851,7 +3860,17 @@ function contarIncidencias(emp, fecha, codigos, cfg, permisos, conRechazadas) {
     claves[x.fecha + '|' + c] = true;
     dias[x.fecha] = true;
   });
-  return { n: Object.keys(claves).length, claves: claves, dias: Object.keys(dias).sort() };
+  if (!ventana30Inc(cfg)) return { n: Object.keys(claves).length, claves: claves, dias: Object.keys(dias).sort() };
+  var lista = Object.keys(claves), mejor = { n: -1, dias: [] };
+  for (var k = 0; k < 30; k++) {
+    var ini = diaDespues(fecha, k - 29), fin = diaDespues(fecha, k), d = {}, n = 0;
+    lista.forEach(function (cl) {
+      var f = cl.split('|')[0];
+      if (f >= ini && f <= fin) { n++; d[f] = true; }
+    });
+    if (n > mejor.n) mejor = { n: n, dias: Object.keys(d).sort() };
+  }
+  return { n: mejor.n, claves: claves, dias: mejor.dias };
 }
 
 /* Si el interruptor se encendió editando la hoja a mano, la fecha desde la que
@@ -4001,12 +4020,17 @@ function prepararIncidencia(cfg, emp, emps, tipo, casa, p, fecha) {
  * cuenta, n, topeN, topeTexto y previa, y devuelve las columnas de la fila.
  */
 function cerrarIncidencia(cfg, emp, fecha, inc, permisos) {
-  asegurarIncidenciasDesde(cfg);
+  var desde = asegurarIncidenciasDesde(cfg);
   var codTope = listaCodigosCfg(cfg, 'incidenciaTopeCodigos', INC_TOPE_CODIGOS);
-  inc.cuenta = codTope.indexOf(inc.codigo) >= 0;
+  // Un día anterior a incidenciasDesde no cuenta para ningún tope (contarIncidencias
+  // ya lo deja fuera en lo que hay): tampoco el que se está pidiendo.
+  inc.antes = !!desde && fecha < desde;
+  inc.cuenta = codTope.indexOf(inc.codigo) >= 0 && !inc.antes;
   inc.topeN = ''; inc.topeTexto = ''; inc.memorandum = '';
-  inc.periodo = String(cfg.incidenciaVentana || '').trim().toLowerCase() === '30dias' ? 'en los últimos 30 días' : 'este mes';
-  if (inc.codigo === 'OLVIDO_SALIDA') {
+  inc.periodo = ventana30Inc(cfg) ? 'en 30 días corridos' : 'este mes';
+  if (inc.antes) {
+    // sin conteo: ni tope, ni memorándum, ni aviso de olvidos
+  } else if (inc.codigo === 'OLVIDO_SALIDA') {
     // B6: tope propio (olvidoSalidaTope), por días distintos y con las rechazadas
     // (el olvido existió igual). La misma corrección pedida varias veces el mismo
     // día cuenta una, y solo un día nuevo pasado el tope marca memorándum.
@@ -4071,7 +4095,8 @@ var ORDINALES = ['', 'primero', 'segundo', 'tercero', 'cuarto', 'quinto', 'sexto
 
 /* Qué le dice la app a la persona al pedir una salida olvidada (B6). */
 function avisoOlvidoSalida(inc) {
-  var lleva = (inc.periodo === 'este mes' ? 'Este mes llevas ' : 'En los últimos 30 días llevas ') +
+  if (inc.antes) return undefined;                                  // anterior al inicio del control
+  var lleva = (inc.periodo === 'este mes' ? 'Este mes llevas ' : 'En 30 días corridos llevas ') +
               inc.n + ' olvido' + (inc.n === 1 ? '' : 's') + ' de salida';
   if (!(inc.tope > 0) || inc.memoModo === 'apagado') return lleva + '.';
   if (inc.n > inc.tope) return lleva + (inc.memorandum === 'NO_APLICA' ? '.' : ': RR.HH. evalúa un memorándum.');
