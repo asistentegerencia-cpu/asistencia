@@ -1366,7 +1366,7 @@ function leerPermisosDeHoja() {
       o.incidencia = String(f.incidencia);
       if (f.incidencia_motivo) o.incidenciaMotivo = String(f.incidencia_motivo);
       if (String(f.cuenta_tope || '').toUpperCase() === 'SI') o.cuentaTope = true;
-      if (f.tope_n) o.topeN = String(f.tope_n);
+      if (f.tope_n) o.topeN = String(f.tope_n).replace(/^'/, '');
       if (String(f.requiere_previa || '').toUpperCase() === 'SI') o.requierePrevia = true;
       if (f.evidencia) o.tieneEvidencia = true;
     }
@@ -1492,6 +1492,10 @@ function pedirPermiso(p) {
   var cfgInc = leerConfig();
   var plan = planCopia(cfgInc, emp, tipo);
   var llegada = ahoraISO();
+  // Etapa 2: celular, ubicación y motivo de la incidencia, fuera del candado. El
+  // conteo del tope va dentro, con la hoja recién leída. Apagado, inc es null.
+  var inc = incidenciasActivas(cfgInc) ? prepararIncidencia(cfgInc, emp, emps, tipo, casa, p, fecha) : null;
+  if (inc && inc.rechazo) return inc.rechazo;
 
   // Los correos se mandan DESPUÉS de soltar el candado: cada uno tarda alrededor de
   // un segundo, y mientras el candado está tomado nadie puede marcar.
@@ -1501,7 +1505,10 @@ function pedirPermiso(p) {
   try {
     // Una sola solicitud viva por persona, día y tipo: si no, se acumulan
     // duplicados de quien toca el botón dos veces y administración no sabe cuál resolver.
-    var yaHay = leerPermisos().filter(function (x) {
+    // (Incidencias: con la hoja recién leída. La memoria se leyó antes del candado
+    // y no ve lo que otro pedido escribió mientras este esperaba.)
+    var perLock = inc ? leerPermisosDeHoja() : null;
+    var yaHay = (perLock || leerPermisos()).filter(function (x) {
       return String(x.empId) === emp.id && x.fecha === fecha &&
              x.tipo === tipo && x.estado === 'PENDIENTE';
     });
@@ -1509,6 +1516,9 @@ function pedirPermiso(p) {
       return { ok: true, duplicado: true, permiso: yaHay[0],
                aviso: 'Ya tienes una solicitud pendiente para ese día.' };
     }
+    if (inc && tipo === 'ENTRADA_FALLIDA' && perLock.some(function (x) {
+      return String(x.empId) === emp.id && x.tipo === 'ENTRADA_FALLIDA' && x.fecha === fecha && x.estado !== 'RECHAZADO';
+    })) return { ok: false, error: 'Ya registraste tu llegada de hoy. Ahora puedes marcar tu salida.' };
 
     if (casa && numeroCfg(cfgPer, 'casaTopeMes', 0, false) > 0) {
       var errTope2 = topeCasa(emp, fecha, cfgPer, leerPermisosDeHoja());
@@ -1521,9 +1531,10 @@ function pedirPermiso(p) {
     }
 
     var conCopia = !!plan && String(p.sinCorreo) !== 'true';
-    var h = asegurarColumnas(HOJA.per, plan ? colsInc('per') : casa ? colsV27('per') : COLS.per);
+    var h = asegurarColumnas(HOJA.per, (plan || inc) ? colsInc('per') : casa ? colsV27('per') : COLS.per);
+    var colsDeInc = inc ? cerrarIncidencia(cfgInc, emp, fecha, inc, perLock) : {};
     var id = 'P' + new Date().getTime() + Math.floor(Math.random() * 900 + 100);
-    anexar(h, HOJA.per, COLS.per, {
+    anexar(h, HOJA.per, COLS.per, mezclar(colsDeInc, {
       ts_servidor: new Date(), id: id, emp_id: emp.id, nombre: emp.nombre, tipo: tipo,
       fecha: "'" + fecha, hora: "'" + horaTexto(p.hora || ''),
       hora_fin: "'" + horaTexto(p.horaFin || ''), motivo: motivo,
@@ -1531,7 +1542,7 @@ function pedirPermiso(p) {
       adjunto: adjuntoUrl, visto_jefe: '', visto_jefe_por: '', visto_jefe_el: '',
       sin_aviso: casa ? (casa.sinAviso ? 'SI' : 'NO') : '', dias_aviso: casa ? casa.dias : '',
       copias: conCopia ? 'pendiente' : ''
-    });
+    }));
 
     if (plan) {
       // B2: una sola copia en lugar de los tres correos de siempre. Un pedido de
@@ -1540,7 +1551,11 @@ function pedirPermiso(p) {
         var res = avisarSolicitud(cfgInc, emp, plan, {
           tipo: tipo, fecha: fecha, hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
           llegada: llegada.fecha + ' ' + llegada.hora, motivo: motivo,
-          senales: [casa && casa.sinAviso ? 'SIN AVISO' : ''] });
+          senales: senalesIncidencia(inc, casa), tope: inc ? inc.topeTexto : '',
+          estadoTexto: inc && inc.previa
+            ? 'Requiere aprobación previa (' + inc.motivos.join(', ') + '): ' +
+              (tipo === 'ENTRADA_FALLIDA' ? 'la llegada no cuenta hasta que se apruebe.' : 'no tiene efecto hasta que se apruebe.')
+            : '' });
         anotarPermiso(id, { copias: res });
         // La alerta de casa sin aviso queda igual que con avisarCasa
         if (casa && casa.sinAviso) {
@@ -1573,11 +1588,21 @@ function pedirPermiso(p) {
       if (olvidos >= 3) correos.push(avisarOlvidos.bind(null, emp, olvidos, mes, tipo === 'ENTRADA_OLVIDO' ? 'entrada' : 'salida'));
     }
 
-    return { ok: true, permiso: { id: id, empId: emp.id, nombre: emp.nombre, tipo: tipo,
-                                  fecha: fecha, motivo: motivo, estado: 'PENDIENTE',
-                                  hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
-                                  adjunto: adjuntoUrl },
-             aviso: casa && casa.sinAviso ? casa.aviso : undefined };
+    var permiso = { id: id, empId: emp.id, nombre: emp.nombre, tipo: tipo,
+                    fecha: fecha, motivo: motivo, estado: 'PENDIENTE',
+                    hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
+                    adjunto: adjuntoUrl };
+    if (inc) {
+      // Los mismos campos compactos que leerPermisos (nunca ubicación ni celular)
+      permiso.incidencia = inc.codigo;
+      if (inc.motivoInc) permiso.incidenciaMotivo = inc.motivoInc;
+      if (inc.cuenta) permiso.cuentaTope = true;
+      if (inc.topeN) permiso.topeN = inc.topeN;
+      if (inc.previa) permiso.requierePrevia = true;
+    }
+    return { ok: true, permiso: permiso,
+             aviso: inc && inc.previa ? avisoPrevia(inc, tipo, horaTexto(p.hora || ''))
+                  : casa && casa.sinAviso ? casa.aviso : undefined };
   } finally {
     lock.releaseLock();
     correos.forEach(function (enviar) { try { enviar(); } catch (e) { } });
@@ -1762,12 +1787,22 @@ function borrarPermiso(p) {
     if (datos.length < 2) return { ok: true, borrados: 0 };
     var cab = datos[0];
     var cId = cab.indexOf('id'), cNom = cab.indexOf('nombre'), cFecha = cab.indexOf('fecha');
+    var cInc = cab.indexOf('incidencia'), cEmp = cab.indexOf('emp_id'), cTipo = cab.indexOf('tipo');
+    var cEst = cab.indexOf('estado'), cTope = cab.indexOf('tope_n');
+    var quien = usuarioDe(p);
 
     var borrados = 0, detalle = [];
     // De abajo hacia arriba: borrar una fila corre las que faltan por revisar.
     for (var i = datos.length - 1; i >= 1; i--) {
       if (ids.indexOf(String(datos[i][cId])) < 0) continue;
       detalle.push(fechaTexto(datos[i][cFecha]) + ' ' + String(datos[i][cNom] || ''));
+      if (cInc >= 0 && datos[i][cInc]) {
+        registrarAlerta('INCIDENCIA BORRADA', { id: String(datos[i][cEmp] || ''), nombre: String(datos[i][cNom] || '') },
+          'Se borró su pedido ' + String(datos[i][cTipo] || '') + ' (' + String(datos[i][cInc]) + ') del ' +
+          fechaTexto(datos[i][cFecha]) + ', estado ' + String(datos[i][cEst] || '') +
+          (cTope >= 0 && datos[i][cTope] ? ', incidencia ' + String(datos[i][cTope]).replace(/^'/, '') : '') +
+          '. Borró: ' + (quien ? quien.nombre + ' (' + quien.usuario + ')' : 'administración') + '.', {}, '');
+      }
       h.deleteRow(i + 1);
       borrados++;
     }
@@ -3814,6 +3849,190 @@ function asegurarIncidenciasDesde(cfg) {
   return d;
 }
 
+/* ── Etapa 2: modelo y tope ────────────────────────────────────────────────
+   Con el interruptor encendido, cada solicitud de incidencia escribe sus columnas
+   (COLS_INC) y las que pasan por el tope se cuentan DENTRO del candado con la hoja
+   recién leída. «Aprobación previa» (requiere_previa = SI) no bloquea el registro:
+   lo que espera es el efecto (contar como llegada, eximir del GPS). */
+
+/* El código de incidencia de la solicitud que se está pidiendo, o ''. Casa solo
+   es incidencia si se pidió sin la anticipación exigida (controlCasa). */
+function codigoDeSolicitud(tipo, casa) {
+  if (tipo === 'CASA') return casa && casa.sinAviso ? 'CASA_EMERGENCIA' : '';
+  return INC_POR_TIPO[tipo] || '';
+}
+
+function numeroLectura(v) {
+  if (v === undefined || v === null || v === '') return null;
+  var n = Number(v);
+  return isNaN(n) ? null : n;
+}
+
+/* «A 4,8 KM» o «A 450 M», para el asunto de la copia. */
+function textoDistancia(d) {
+  if (d === '' || d === null || d === undefined) return '';
+  d = Number(d);
+  return d >= 1000 ? 'A ' + String(Math.round(d / 100) / 10).replace('.', ',') + ' KM' : 'A ' + Math.round(d) + ' M';
+}
+
+/**
+ * Regla de ubicación de «No pude marcar». LEJOS solo si la lectura está a más de
+ * incidenciaDistMax de TODAS sus sedes y ninguna cabe en el círculo de error
+ * (dist − precisión > radio): la «ubicación aproximada» de ±2 km que incluye la
+ * oficina no castiga a quien está dentro; una lectura precisa a 5 km, sí.
+ * Sin lectura: SIN_UBICACION. Quien trabaja en casa en ese momento (modalidad,
+ * tramo remoto o permiso de casa aprobado) no pasa por la regla.
+ */
+function reglaUbicacionInc(emp, cfg, p, fecha, hora) {
+  var lat = numeroLectura(p.lat), lng = numeroLectura(p.lng);
+  var prec = numeroLectura(p.precision);
+  if (prec === null || prec < 0) prec = 0;
+  var out = { lat: lat === null ? '' : lat, lng: lng === null ? '' : lng,
+              precision: lat === null ? '' : Math.round(prec), dist: '', motivo: '' };
+  if (String(emp.modalidad || 'PRESENCIAL') !== 'PRESENCIAL') return out;
+  var tramo = segmentoEn(leerProgramacion(), emp.id, fecha, hora, true);
+  if (tramo && tramo.modalidad === 'REMOTO') return out;
+  if (permisoAprobado(emp.id, fecha, 'CASA')) return out;
+  if (lat === null || lng === null) { out.motivo = 'SIN_UBICACION'; return out; }
+  if (!cfg.lat) return out;                                   // sin sede configurada no hay con qué comparar
+  var max = numeroCfg(cfg, 'incidenciaDistMax', 300, false);
+  var mejor = null, cabe = false;
+  sedesDe(emp, cfg).forEach(function (x) {
+    var d = Math.round(haversine(lat, lng, x.lat, x.lng));
+    if (mejor === null || d < mejor) mejor = d;
+    if (d <= max || d - prec <= x.radio) cabe = true;
+  });
+  out.dist = mejor === null ? '' : mejor;
+  if (!cabe) out.motivo = 'LEJOS';
+  return out;
+}
+
+/**
+ * Control de celular de «No pude marcar» y de casa de emergencia (solo con
+ * exigirDispositivo y controlCelulares). Celular aprobado de otra persona:
+ * {rechazo} (otro_dispositivo, definitivo) con alerta y correo. Celular nuevo o
+ * sin identificar (la app de hoy no lo manda con las solicitudes): {motivo:
+ * 'CELULAR'}, aprobación previa. Nunca deja el celular esperando aprobación: eso
+ * lo hace solo una marca.
+ */
+function celularDeIncidencia(emp, emps, cfg, p, tipo) {
+  if (String(cfg.exigirDispositivo) !== 'true' || !controlActivo(cfg, 'controlCelulares')) return {};
+  var dev = String(p.deviceId || '');
+  if (!dev) return { motivo: 'CELULAR' };
+  var cels = leerCelulares();
+  var mio = cels[emp.id] || { disp: '' };
+  if (mio.disp && mio.disp === dev) return {};
+  var dueno = duenoDeCelular(cels, dev, emp.id);
+  if (dueno) {
+    var otroNombre = nombreDeEmp(emps, dueno, cels);
+    var que = NOMBRE_SOLICITUD[tipo] || tipo;
+    var envio = avisarPorCorreo(cfg, 'Pedido de incidencia desde el celular de otra persona',
+      emp.nombre + ' intentó pedir «' + que + '» desde el celular de ' + otroNombre + '.\n\n' +
+      'Fecha: ' + ahoraISO().fecha + ' ' + ahoraISO().hora + '\n' +
+      'Equipo usado: ' + (p.equipo || 'desconocido') + '\n\n' +
+      'El pedido fue RECHAZADO. Cada persona pide sus incidencias desde su propio celular.');
+    registrarAlerta('INCIDENCIA RECHAZADA · celular de otra persona', emp,
+      'Intentó pedir «' + que + '» desde el celular de ' + otroNombre + '. Rechazado.', p, envio);
+    return { rechazo: respuestaCelularAjeno(emp, otroNombre) };
+  }
+  return { motivo: 'CELULAR' };
+}
+
+/* «Llegué antes y no me dejó»: ¿tiene hoy un tramo que empiece más tarde que ahora? */
+function tieneTramoPosterior(emp, fecha, hora, cfg) {
+  var h = horarioDe(emp, fecha, cfg, leerProgramacion());
+  if (!h) return false;
+  var ahora = aMin(hora);
+  var inicios = h.tramos && h.tramos.length ? h.tramos.map(function (t) { return t.entrada; }) : [h.in];
+  return inicios.some(function (x) { return x && aMin(x) > ahora; });
+}
+
+/**
+ * Lo que se decide FUERA del candado sobre una solicitud de incidencia: celular,
+ * ubicación y motivo. {rechazo} corta el pedido. Si no, {codigo, motivoInc,
+ * motivos[] (los que piden aprobación previa), notas[] (para quien revisa, no
+ * bloquean), ubic, dispositivo}.
+ */
+function prepararIncidencia(cfg, emp, emps, tipo, casa, p, fecha) {
+  var codigo = codigoDeSolicitud(tipo, casa);
+  if (!codigo) return null;
+  var inc = { codigo: codigo, motivoInc: '', motivos: [], notas: [],
+              ubic: { lat: '', lng: '', precision: '', dist: '', motivo: '' }, dispositivo: String(p.deviceId || '') };
+  if (codigo === 'NO_PUDE_MARCAR' || codigo === 'CASA_EMERGENCIA') {
+    var cel = celularDeIncidencia(emp, emps, cfg, p, tipo);
+    if (cel.rechazo) return { rechazo: cel.rechazo };
+    if (codigo === 'NO_PUDE_MARCAR') {
+      var m = String(p.incidenciaMotivo || '').trim().toUpperCase();
+      inc.motivoInc = INC_MOTIVOS.indexOf(m) >= 0 ? m : '';
+      inc.ubic = reglaUbicacionInc(emp, cfg, p, fecha, ahoraISO().hora);
+      if (inc.ubic.motivo) inc.motivos.push(inc.ubic.motivo);
+      if (inc.motivoInc === 'HORARIO' && !tieneTramoPosterior(emp, fecha, ahoraISO().hora, cfg)) inc.notas.push('HORARIO_SIN_TRAMO');
+    }
+    if (cel.motivo) inc.motivos.push(cel.motivo);
+  }
+  return inc;
+}
+
+/**
+ * Lo que se decide DENTRO del candado: el conteo con la hoja recién leída (dos
+ * pedidos simultáneos no pasan los dos con el último cupo). Completa inc con
+ * cuenta, n, topeN, topeTexto y previa, y devuelve las columnas de la fila.
+ */
+function cerrarIncidencia(cfg, emp, fecha, inc, permisos) {
+  asegurarIncidenciasDesde(cfg);
+  var codTope = listaCodigosCfg(cfg, 'incidenciaTopeCodigos', INC_TOPE_CODIGOS);
+  inc.cuenta = codTope.indexOf(inc.codigo) >= 0;
+  inc.topeN = ''; inc.topeTexto = '';
+  if (inc.cuenta) {
+    var cnt = contarIncidencias(emp, fecha, codTope, cfg, permisos);
+    inc.n = cnt.n + (cnt.claves[fecha + '|' + inc.codigo] ? 0 : 1);   // el mismo día y código no gasta otro
+    var tope = numeroCfg(cfg, 'incidenciaTopeMes', 3, false);          // 0 = sin tope
+    inc.topeN = tope > 0 ? inc.n + '/' + tope : String(inc.n);
+    inc.topeTexto = tope > 0 ? inc.n + ' de ' + tope : String(inc.n);
+    inc.tope = tope;
+    inc.periodo = String(cfg.incidenciaVentana || '').trim().toLowerCase() === '30dias' ? 'en los últimos 30 días' : 'este mes';
+    if (tope > 0 && inc.n > tope) inc.motivos.unshift('TOPE');
+  }
+  inc.previa = inc.motivos.length > 0;
+  return {
+    incidencia: inc.codigo, incidencia_motivo: inc.motivoInc,
+    cuenta_tope: inc.cuenta ? 'SI' : 'NO',
+    tope_n: inc.topeN ? "'" + inc.topeN : '',                         // texto: «3/3» no es una fecha
+    requiere_previa: inc.previa ? 'SI' : '',
+    requiere_motivo: inc.motivos.concat(inc.notas).join(','),
+    lat: inc.ubic.lat, lng: inc.ubic.lng, precision: inc.ubic.precision, dist: inc.ubic.dist,
+    dispositivo: inc.dispositivo
+  };
+}
+
+/* Las señales del asunto de la copia (B2). */
+function senalesIncidencia(inc, casa) {
+  var s = [];
+  if (casa && casa.sinAviso) s.push('SIN AVISO');
+  if (!inc) return s;
+  inc.motivos.forEach(function (m) {
+    if (m === 'TOPE') s.push('PASA EL TOPE');
+    else if (m === 'LEJOS') s.push(textoDistancia(inc.ubic.dist));
+    else if (m === 'SIN_UBICACION') s.push('SIN UBICACIÓN');
+    else if (m === 'CELULAR') s.push('CELULAR NO APROBADO');
+  });
+  return s;
+}
+
+/* Qué le dice la app a la persona cuando su incidencia quedó con aprobación previa. */
+function avisoPrevia(inc, tipo, hora) {
+  var por = inc.motivos.map(function (m) {
+    return { TOPE: 'ya usaste ' + (inc.n - 1) + ' de ' + inc.tope + ' ' + inc.periodo,
+             LEJOS: 'tu ubicación no coincide con tu lugar de trabajo',
+             SIN_UBICACION: 'no llegó tu ubicación',
+             CELULAR: 'no es tu celular aprobado' }[m] || '';
+  }).filter(function (x) { return x; }).join('; ');
+  var cabeza = tipo === 'ENTRADA_FALLIDA'
+    ? 'Tu llegada quedó registrada a las ' + hora + '. RR.HH. tiene que aprobarla para que cuente'
+    : 'Tu pedido quedó registrado. RR.HH. tiene que aprobarlo antes';
+  return cabeza + (por ? ' (' + por + ').' : '.');
+}
+
 /* ── B2: copia de las solicitudes ──────────────────────────────────────────
    Con el interruptor encendido y alguien en copiaSolicitudes, las solicitudes de
    los tipos de copiaTipos mandan UN correo (a la primera persona de la lista, el
@@ -4474,7 +4693,8 @@ function resumenSemana(p) {
   var permisos = leerPermisos(), aprob = {}, llegada = {}, pendientes = [];
   permisos.forEach(function (x) {
     if (x.estado === 'APROBADO') aprob[x.empId + '|' + x.fecha + '|' + x.tipo] = x;
-    if ((x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') && x.estado !== 'RECHAZADO') llegada[x.empId + '|' + x.fecha] = x;
+    if ((x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') && x.estado !== 'RECHAZADO' &&
+        (!x.requierePrevia || x.estado === 'APROBADO')) llegada[x.empId + '|' + x.fecha] = x;
     if (x.estado === 'PENDIENTE') pendientes.push(x);
   });
   var aus = leerAusencias();
@@ -4660,9 +4880,13 @@ function resumenDia(p) {
   var aprobado = function (id, f, tipo) {
     return buscar(id, f, function (x) { return x.estado === 'APROBADO' && x.tipo === tipo; });
   };
-  var llegadaDe = function (id, f) {
+  // Incidencias: la llegada con aprobación previa (pasó el tope, lejos, sin
+  // ubicación, celular no aprobado) no cuenta como presente hasta aprobarse.
+  // Solo existe en filas escritas con controlIncidencias encendido.
+  var llegadaDe = function (id, f, conPrevia) {
     return buscar(id, f, function (x) {
-      return (x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') && x.estado !== 'RECHAZADO';
+      return (x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') && x.estado !== 'RECHAZADO' &&
+             (conPrevia || !x.requierePrevia || x.estado === 'APROBADO');
     });
   };
   var aus = leerAusencias();
@@ -4673,13 +4897,13 @@ function resumenDia(p) {
   var tol = Number(cfg.tolerancia) || 0;
 
   var presentes = 0, programados = 0, minutos = 0;
-  var faltan = [], tardes = [], llegadas = [], conPermiso = [], sinSalidaAyer = [];
+  var faltan = [], tardes = [], llegadas = [], previas = [], conPermiso = [], sinSalidaAyer = [];
   emps.forEach(function (emp) {
     var n = nombreCorto(emp.nombre);
 
     // Ayer: marcó entrada (o registró su llegada) y no marcó salida ni pidió corregirla
     var jAyer = jornadaResumen(emp, ayer, porDia, cfg, prog);
-    if (!jAyer.salida && (jAyer.entrada || llegadaDe(emp.id, ayer)) &&
+    if (!jAyer.salida && (jAyer.entrada || llegadaDe(emp.id, ayer, true)) &&
         !buscar(emp.id, ayer, function (x) { return x.tipo === 'SALIDA_OLVIDO' && x.estado === 'PENDIENTE'; }))
       sinSalidaAyer.push({ n: n, d: '' });
 
@@ -4701,6 +4925,8 @@ function resumenDia(p) {
       if (lleg.tipo === 'ENTRADA_FALLIDA' && lleg.estado === 'PENDIENTE') llegadas.push({ n: n, d: lleg.hora || '' });
       return;
     }
+    var previa = !j.entrada ? llegadaDe(emp.id, hoy, true) : null;
+    if (previa) { previas.push({ n: n, d: (previa.hora || '') + (previa.topeN ? ' · ' + previa.topeN : '') }); return; }
     if (j.entrada) {
       presentes++;
       var ev = evaluarEntrada(emp, j.entrada.fecha, j.entrada.hora, cfg, prog);
@@ -4742,6 +4968,7 @@ function resumenDia(p) {
       { titulo: 'No marcaron entrada', items: faltan },
       { titulo: 'Llegaron tarde', items: tardes.map(function (x) { return { n: x.n, d: x.d }; }) },
       { titulo: 'Llegada registrada sin poder marcar (por aprobar)', items: llegadas },
+      { titulo: 'Llegada registrada, espera aprobación previa (no cuenta)', items: previas },
       { titulo: 'Con permiso, comisión o ausencia', items: conPermiso },
       { titulo: 'Ayer no marcaron salida', items: sinSalidaAyer }
     ].filter(function (s) { return s.items.length; }),

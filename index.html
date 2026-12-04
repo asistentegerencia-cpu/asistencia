@@ -3600,12 +3600,17 @@ const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlD
   'correoGerencia','diferidoHorasMax','diferidoMinRevisar',
   // Incidencias con evidencia (interruptor controlIncidencias): solo las que ya actúan.
   // Las de etapas posteriores las conserva el servidor aunque el panel no las mande.
-  'controlIncidencias','copiaSolicitudes','copiaTipos','copiaJefe'];
+  'controlIncidencias','copiaSolicitudes','copiaTipos','copiaJefe',
+  'incidenciasDesde','incidenciaTopeMes','incidenciaTopeCodigos','incidenciaVentana','incidenciaCuentaRechazadas','incidenciaDistMax'];
 /* Incidencias: qué solicitudes pueden llevar copia (tipo del servidor) y las que la llevan si no se elige nada */
 const TIPOS_COPIA = [['ENTRADA_FALLIDA','No pude marcar mi entrada'],['SALIDA_OLVIDO','Olvidé marcar mi salida'],
   ['ENTRADA_OLVIDO','Olvidé marcar mi entrada'],['JORNADA','Trabajé y no marqué'],['CASA','Trabajar desde casa'],
   ['TARDANZA','Llegar tarde'],['SALIDA_ANTES','Salir antes'],['DIA','Día de permiso, vacaciones y descanso médico']];
 const COPIA_TIPOS_DEF = 'ENTRADA_FALLIDA,SALIDA_OLVIDO,ENTRADA_OLVIDO,JORNADA,CASA';
+/* Qué incidencias gastan del tope del mes (el olvido de salida tiene su tope aparte) */
+const TOPE_CODIGOS = [['NO_PUDE_MARCAR','No pude marcar mi entrada'],['CASA_EMERGENCIA','Casa de emergencia (sin aviso)'],
+  ['OLVIDO_ENTRADA','Olvidé marcar mi entrada'],['JORNADA_SIN_MARCAR','Trabajé y no marqué']];
+const TOPE_CODIGOS_DEF = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
 let CTL = {};          // lo que mandó el servidor (las listas de usuarios y correos, solo a administración)
 let CEL_PEND = {};     // {empId: {pend, desde, tenia}}: celulares nuevos esperando aprobación
 function leerControles(cfg){
@@ -10795,6 +10800,26 @@ async function tabControles(b){
       '<div class="frow"><div><label>Jefa o jefe del área</label><select id="ctl_copiaJefe" data-opt="copiaJefe">'+
         [['','Recibe la copia'],['NO','No recibe la copia']]
           .map(([k,t])=>'<option value="'+k+'"'+(v('copiaJefe').toUpperCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select></div></div>'+
+      '<p class="hint" style="margin-top:18px">Tope de incidencias. Dentro del tope, «No pude marcar» cuenta como llegada desde ese momento y se revisa después. '+
+        'Pasado el tope, lejos de la sede, sin ubicación o desde un celular que no es el aprobado, queda registrada igual pero espera '+
+        'aprobación previa de RR.HH. para contar. Nunca se pierde el pedido.</p>'+
+      num('incidenciaTopeMes', 'Incidencias por persona sin aprobación previa', '3', '0: sin tope.')+
+      (()=>{ const sel = (v('incidenciaTopeCodigos')||TOPE_CODIGOS_DEF).split(/[,;|\s]+/).map(x=>x.trim().toUpperCase());
+        return '<div class="frow"><div><label>Qué gasta del tope</label><div style="display:flex;flex-wrap:wrap;gap:6px 16px">'+
+          TOPE_CODIGOS.map(([k,t])=>'<label style="display:flex;gap:6px;align-items:center;font-weight:500;margin:0">'+
+            '<input type="checkbox" class="ctlTopeCod" value="'+k+'"'+(sel.indexOf(k)>=0?' checked':'')+'> '+esc(t)+'</label>').join('')+
+          '</div>'+ayuda('Tocar dos veces el mismo día cuenta una. El olvido de salida tiene su propio tope.')+'</div></div>'; })()+
+      '<div class="frow"><div><label>Periodo del tope</label><select id="ctl_incidenciaVentana" data-opt="incidenciaVentana">'+
+        [['','Mes calendario'],['30dias','Últimos 30 días corridos']]
+          .map(([k,t])=>'<option value="'+k+'"'+(v('incidenciaVentana').toLowerCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select>'+
+        ayuda('Con 30 días corridos no se pueden juntar 3 a fin de mes y 3 a inicio del siguiente.')+'</div></div>'+
+      '<div class="frow"><div><label>Una rechazada</label><select id="ctl_incidenciaCuentaRechazadas" data-opt="incidenciaCuentaRechazadas">'+
+        [['','También gasta del tope'],['NO','No gasta del tope']]
+          .map(([k,t])=>'<option value="'+k+'"'+(v('incidenciaCuentaRechazadas').toUpperCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select></div></div>'+
+      num('incidenciaDistMax', 'Metros de la sede para «No pude marcar»', '300',
+          'Más lejos que eso, y sin que la sede quepa en el margen de error de la lectura, va a aprobación previa.')+
+      '<div class="frow"><div><label>Cuenta desde</label><input id="ctl_incidenciasDesde" data-opt="incidenciasDesde" type="date" value="'+esc(v('incidenciasDesde'))+'">'+
+        ayuda('Se llena sola al encender. Lo anterior a esta fecha no gasta del tope.')+'</div></div>'+
     '</div>'+
 
     '<div class="cfg" style="grid-column:1/-1"><h3>Quién resuelve lo de RR.HH.</h3>'+
@@ -10840,12 +10865,20 @@ async function tabControles(b){
       if(!marc.length && copiaLista.length) return err('Marca al menos una solicitud que lleve copia, o vacía la lista de quiénes la reciben.');
       val.copiaTipos = marc.join(',') === COPIA_TIPOS_DEF ? '' : marc.join(',');
     }
+    const topeCods = Array.from(b.querySelectorAll('.ctlTopeCod'));
+    if(topeCods.length){
+      const marc = topeCods.filter(c=>c.checked).map(c=>c.value);
+      if(!marc.length) return err('Marca al menos una incidencia que gaste del tope (para no tener tope, escribe 0 en el número).');
+      val.incidenciaTopeCodigos = marc.join(',') === TOPE_CODIGOS_DEF ? '' : marc.join(',');
+    }
+    if(val.incidenciasDesde && !/^\d{4}-\d{2}-\d{2}$/.test(val.incidenciasDesde)) return err('Cuenta desde: elige una fecha.');
     const copiaMalos = copiaLista.filter(x=>x.indexOf('@')>=0 && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
     if(copiaMalos.length) return err('Quiénes reciben la copia: correo no válido: '+esc(copiaMalos.join(', '))+'.');
     val.correoGerencia = val.correoGerencia.split(/[,;\s]+/).filter(Boolean).join(', ');
 
     for(const [k, nombre, max] of [['casaDiasAnticipacion','Días hábiles de anticipación',30],['casaTopeMes','Tope de días desde casa',31],
-                                   ['diferidoHorasMax','Horas de retraso',720],['diferidoMinRevisar','Minutos de retraso',240]]){
+                                   ['diferidoHorasMax','Horas de retraso',720],['diferidoMinRevisar','Minutos de retraso',240],
+                                   ['incidenciaTopeMes','Incidencias sin aprobación previa',31],['incidenciaDistMax','Metros de la sede',50000]]){
       if(val[k]==='') continue;
       if(!/^\d+$/.test(val[k]) || +val[k] > max) return err(esc(nombre)+': escribe un número entero entre 0 y '+max+'.');
     }
