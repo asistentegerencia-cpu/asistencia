@@ -3581,11 +3581,21 @@ function idDispositivo(){
 }
 
 /* ---- Bloqueos de ubicación ----
-   Si al marcar la entrada el GPS no da «dentro», el pedido de marcar lleva además
-   cómo era la lectura: precisión (±m), cuántos segundos tenía y si era la
-   «aproximada». Si el servidor la rechaza por la ubicación, lo anota con eso (sin
-   coordenadas) y Administración ve si fue una mala lectura o alguien lejos.
-   Con el GPS «dentro» el pedido es el de siempre. */
+   El pedido de marcar lleva además cómo era la lectura: precisión (±m), cuántos
+   segundos tenía y si era la «aproximada». Si el servidor la rechaza por la
+   ubicación, lo anota con eso (sin coordenadas) y Administración ve si fue una
+   mala lectura o alguien lejos. Va siempre, también con el GPS «dentro»: el
+   servidor puede ver fuera lo que el celular vio dentro.
+
+   En modo «bloquear», con el celular viendo «fuera» o sin ubicación, el botón de
+   la entrada se puede tocar igual: el pedido va al servidor, que es quien valida.
+   Lo normal es que lo rechace y lo anote (así se miden los falsos «fuera de
+   zona»); si él ve otra cosa (un tramo desde casa recién puesto, otra sede), lo
+   acepta. La persona ve el mismo aviso de siempre. Sin conexión no se encola. */
+function consultaServidor(){
+  return CFG.gpsModo === 'bloquear' && (GEO.estado === 'fuera' || GEO.estado === 'error') && !GEO.afinando && hayServidor();
+}
+const avisoBloqueo = ()=> GEO.estado === 'error' ? 'Activa tu ubicación para poder marcar' : 'No se puede marcar fuera de la oficina';
 function datosLectura(){
   return {
     precision: GEO.precision==null || GEO.lat==null ? '' : GEO.precision,
@@ -5473,7 +5483,7 @@ document.addEventListener('visibilitychange', ()=>{
   if(marcarVisible() && GEO_WATCH===null && GEO.estado!=='off' && ubicacionVieja()) refrescarUbicacion(true);
 });
 setInterval(()=>{
-  if(marcarVisible() && GEO_WATCH===null && GEO.estado==='fuera' && $('#btnMark').disabled &&
+  if(marcarVisible() && GEO_WATCH===null && GEO.estado==='fuera' && ($('#btnMark').disabled || $('#btnMark').dataset.consulta==='1') &&
      Date.now() - (GEO.ts||0) > 30000) refrescarUbicacion(true);
 }, 30000);
 
@@ -6567,6 +6577,7 @@ function pintarBoton(emp){
   const j = jornadaDe(emp.id, hoyISO());
   const btn=$('#btnMark'), lab=$('#mkBtnLabel'), hint=$('#mkBtnHint'), al=$('#mkAlert'), icn=$('#mkBtnIcon');
   al.innerHTML='';
+  btn.dataset.consulta = '';
   const llegada = !j.entrada ? llegadaRegistrada(emp.id, hoyISO()) : null;
   // Pasada la medianoche, la salida del tramo de anoche que quedó abierto
   const anoche = (!j.entrada && !llegada) ? salidaDeAnoche(emp) : null;
@@ -6614,6 +6625,8 @@ function pintarBoton(emp){
 
   if(!gpsPermite(btn.dataset.tipo)){
     btn.disabled = true;
+    // Mismo aspecto y aviso, pero se puede tocar: decide el servidor (ver consultaServidor)
+    if(consultaServidor()){ btn.disabled = false; btn.dataset.consulta = '1'; }
     if(GEO.afinando){
       btn.className='markbtn mb-wait';
       if(icn) icn.innerHTML = '<span class="spin"></span>';
@@ -6949,7 +6962,8 @@ async function marcar(){
   if(CFG.gpsModo!=='off' && GEO.estado==='dentro' && ubicacionVieja() && fueraBloquea()){
     await refrescarUbicacion(true);
   }
-  if(!gpsPermite($('#btnMark').dataset.tipo || 'ENTRADA')){ toast('No se puede marcar fuera de la oficina'); return; }
+  const consulta = !gpsPermite($('#btnMark').dataset.tipo || 'ENTRADA');
+  if(consulta && !consultaServidor()){ toast('No se puede marcar fuera de la oficina'); return; }
 
   const now = new Date();
   let fecha = hoyISO(now), hora = hhmm(now);
@@ -7008,7 +7022,7 @@ async function marcar(){
       sede: GEO.sede || 'PRINCIPAL', sedeNombre: GEO.sedeNombre || sedePrincipal().nombre
     };
     // Cómo estaba el GPS al tocar el botón, por si el servidor rechaza por la ubicación
-    if(GEO.estado !== 'dentro') Object.assign(datosMarcaje, datosLectura());
+    Object.assign(datosMarcaje, datosLectura());
     try{
       let r = await api('marcar', datosMarcaje, {timeout:45000});
 
@@ -7088,10 +7102,22 @@ async function marcar(){
             'Mañana, al abrir la app, podrás pedir la corrección de tu salida.</div>';
           return;
         }
+        if(consulta && (r.motivo==='fuera_zona' || r.motivo==='sin_ubicacion')){
+          toast(avisoBloqueo());           // lo de siempre; el aviso de la pantalla se repinta igual
+          return renderMark();
+        }
         toast(r.error || 'El servidor rechazó el marcaje');
         return renderMark();
       }
     }catch(e){
+      // Un intento que el celular ya veía fuera no se guarda para después: sin el
+      // servidor no hay quien lo valide, y quedaría como «registrado sin conexión».
+      if(consulta){
+        ULTIMO_PROBLEMA = {hora: hhmm(new Date()), tipo, motivo: GEO.estado==='error' ? 'sin_ubicacion' : 'fuera_zona', error: avisoBloqueo()};
+        btn.disabled = false; $('#mkBtnLabel').textContent = etiquetaPrevia;
+        toast(avisoBloqueo());
+        return renderMark();
+      }
       // Sin conexión: se guarda localmente y se reintenta después
       ULTIMO_PROBLEMA = {hora: hhmm(new Date()), tipo, motivo: 'sin_conexion',
                          error: 'No se pudo conectar con el servidor; quedó guardado para enviarse después.'};
