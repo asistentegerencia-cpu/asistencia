@@ -292,6 +292,8 @@ function enrutar(p) {
                         if (rol === 'area' && (p.ids || p.id)) return borrarMarcajes(mezclar(p, { desde: '', hasta: '' }), ambitoDe(p));
                         return NO_AUTORIZADO;
     case 'liberar':     return rolDe(p) === 'admin' ? liberarDispositivo(p)  : NO_AUTORIZADO;
+    // «Ver celulares vinculados»: con qué equipo se vinculó cada uno y sus rechazos
+    case 'celulares':   return rolDe(p) === 'admin' ? listarCelulares()      : NO_AUTORIZADO;
     // v27: resolver de un toque lo que quedó por revisar
     case 'celular':     return rolDe(p) === 'admin' ? resolverCelular(p)     : NO_AUTORIZADO;
     case 'revisarmarcas': return rolDe(p) === 'admin' ? revisarMarcas(p)     : NO_AUTORIZADO;
@@ -2410,6 +2412,68 @@ function registrarDispositivo(emp, deviceId) {
     }
   }
   h.appendRow(valores);
+}
+
+/* ── Celulares vinculados, para entender un rechazo de un vistazo ──────────
+   Lo aprendido el 04/12: un asesor nuevo no podía marcar porque su primera marca
+   la hizo desde otro navegador (un enlace abierto dentro de WhatsApp), y ese quedó
+   como «su celular». La hoja Dispositivos solo guarda un identificador; el equipo
+   y el navegador salen de lo que declaró el celular en sus marcas, y los intentos
+   rechazados, de la hoja Alertas. Solo lee: la regla no cambia. */
+function fechaHoraTexto(v) {
+  if (v === '' || v === null || v === undefined) return '';
+  if (Object.prototype.toString.call(v) === '[object Date]') {
+    return isNaN(v.getTime()) ? '' : Utilities.formatDate(v, TZ, 'yyyy-MM-dd HH:mm');
+  }
+  return String(v);
+}
+
+/* El id lo arma la app: 'D' + la hora en que ese navegador abrió la app por
+   primera vez (base 36) + 6 caracteres al azar. De ahí sale esa fecha. */
+function creadoDelId(id) {
+  var m = /^D([0-9a-z]+)[0-9a-z]{6}$/.exec(String(id || ''));
+  if (!m) return '';
+  var ms = parseInt(m[1], 36);
+  if (!(ms > 1704067200000 && ms < new Date().getTime() + 86400000)) return '';
+  return Utilities.formatDate(new Date(ms), TZ, 'yyyy-MM-dd HH:mm');
+}
+
+function listarCelulares() {
+  var porEmp = {}, out = [], minDesde = '';
+  filas(HOJA.dev, COLS.dev).forEach(function (f) {
+    if (!f.emp_id) return;
+    var x = { empId: String(f.emp_id), nombre: String(f.nombre || ''), dispositivo: String(f.dispositivo || ''),
+              desde: fechaHoraTexto(f.desde), idCreado: creadoDelId(f.dispositivo),
+              pendiente: String(f.dispositivo_pendiente || ''),
+              equipo: '', primeraMarca: '', marcas: 0, intentos: 0, ultimoIntento: null, equiposRechazados: [] };
+    porEmp[x.empId] = x; out.push(x);
+    var d = x.desde.slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d) && (!minDesde || d < minDesde)) minDesde = d;
+  });
+  if (!out.length) return { ok: true, celulares: [] };
+  // El equipo con que se vinculó: lo que declaró el celular en su primera marca con ese id
+  var mar = filasDesde(HOJA.mar, COLS.mar, minDesde || '0000-01-01');
+  for (var i = 0; i < mar.length; i++) {
+    var x = porEmp[String(mar[i].emp_id)];
+    if (!x || !x.dispositivo || String(mar[i].dispositivo) !== x.dispositivo) continue;
+    x.marcas++;
+    if (!x.primeraMarca) { x.primeraMarca = fechaTexto(mar[i].fecha) + ' ' + horaTexto(mar[i].hora); x.equipo = String(mar[i].equipo || ''); }
+  }
+  // Intentos rechazados desde otro equipo, desde que tiene este vínculo
+  var hAle = libro().getSheetByName(HOJA.ale);
+  if (hAle && hAle.getLastRow() > 1) {
+    filas(HOJA.ale, COLS.ale).forEach(function (a) {
+      var y = porEmp[String(a.emp_id)];
+      if (!y || String(a.tipo || '').indexOf('MARCAJE RECHAZADO') !== 0) return;
+      var f = fechaTexto(a.fecha);
+      if (y.desde && f < y.desde.slice(0, 10)) return;
+      y.intentos++;
+      var eq = String(a.equipo || '');
+      y.ultimoIntento = { fecha: f, hora: horaTexto(a.hora), equipo: eq };
+      if (eq && y.equiposRechazados.indexOf(eq) < 0 && y.equiposRechazados.length < 5) y.equiposRechazados.push(eq);
+    });
+  }
+  return { ok: true, celulares: out };
 }
 
 /** Libera el vínculo para que la persona pueda registrar otro celular. */

@@ -541,6 +541,7 @@ function ico(n, extra){
         <div class="id-icon" id="idIcon"></div>
         <h1>Hola</h1>
         <p class="lead">Ingresa tu número de DNI para vincular este equipo. Solo te lo pediremos esta vez.</p>
+        <div id="idOtraApp"></div>
         <div id="idAlert"></div>
         <div class="field">
           <label for="inpId">Número de DNI</label>
@@ -566,6 +567,7 @@ function ico(n, extra){
         </div>
         <div class="statusrow"><span class="chip chip-idle" id="gpsChip"><span class="dot"></span><span id="gpsTxt">Verificando ubicación…</span></span></div>
         <div id="mkPend"></div>
+        <div id="mkOtraApp"></div>
         <div id="mkAlert"></div>
         <div id="mkAvisos"></div>
         <button class="markbtn mb-in" id="btnMark" disabled>
@@ -3245,6 +3247,10 @@ let PERMISOS = [];                    // solicitudes de permiso, las manda el se
 let JEFES = [];                       // jefes de área (sin PIN), solo en el panel
 let PROGRAMACION = [];                // horarios asignados a mano, día por día
 let NOTAS_PROG = [];                  // las notas al pie del horario, por semana y área
+/* «Ver celulares vinculados». El botón #devVer queda reemplazado por la lista, así que
+   «Actualizar lista» y «Liberar» no pueden volver a leerlo de ahí (fallaba con
+   «Cannot read properties of null» y la lista nunca se veía). */
+let verCelularesVinculados = null;
 let BLOQ_FILAS = 0;                   // filas de la hoja Bloqueos (la sub pestaña aparece si hay alguna)
 let PROG_NOTAS_EDIT = false;          // si el bloque de notas está abierto para escribir
 
@@ -3489,6 +3495,37 @@ function infoEquipo(){
 
   if(yaInstalada()) nav = (nav?nav+' · ':'') + 'app instalada';
   return [modelo, so, nav].filter(Boolean).join(' · ') || 'desconocido';
+}
+
+/* ¿La página corre dentro de otra app (el navegador de WhatsApp, Facebook,
+   Instagram…)? Ese navegador guarda sus datos aparte: la primera marca desde ahí
+   vincula ESE navegador, y después la app instalada queda rechazada como «otro
+   celular». Pasó el 04/12 con un asesor nuevo. Devuelve el nombre de la app o ''. */
+function dentroDeOtraApp(){
+  const ua = navigator.userAgent || '';
+  if(/WhatsApp/i.test(ua))                       return 'WhatsApp';
+  if(/Instagram/.test(ua))                       return 'Instagram';
+  if(/FBAN|FBAV|FB_IAB|FBIOS|Messenger/.test(ua)) return 'Facebook';
+  if(/musical_ly|BytedanceWebview|TikTok/i.test(ua)) return 'TikTok';
+  if(/; wv\)/.test(ua))                          return 'otra app';
+  return '';
+}
+/* Se avisa ANTES de la primera marca: mientras este navegador no haya marcado bien
+   una vez. No bloquea nada; solo explica. */
+function avisoOtraApp(){
+  const app = dentroDeOtraApp();
+  if(!app) return '';
+  let yaMarco = false;
+  try{ yaMarco = !!localStorage.getItem('ca_marco_aqui'); }catch(e){}
+  if(yaMarco) return '';
+  const donde = app==='otra app' ? 'dentro de otra aplicación' : 'dentro de '+app;
+  return '<div class="alert alert-warn" style="text-align:left"><b>Estás abriendo la asistencia '+esc(donde)+'.</b> '+
+    'La primera vez que marques, tu asistencia quedará amarrada a <b>este</b> navegador, y después no podrás marcar desde la app. '+
+    'Mejor ciérralo y abre la app desde su <b>ícono</b> en tu celular. Si todavía no la tienes, toca los tres puntos (⋮ o ···) y elige '+
+    '<b>«Abrir en el navegador»</b> (Chrome o Safari) para instalarla desde ahí.</div>';
+}
+function pintarAvisoOtraApp(){
+  ['#idOtraApp','#mkOtraApp'].forEach(s=>{ const x = $(s); if(x) x.innerHTML = avisoOtraApp(); });
 }
 
 /* Identificador estable de este navegador, para la auditoría del servidor */
@@ -5497,6 +5534,7 @@ function nombrePropio(t){
 }
 
 function renderId(){
+  pintarAvisoOtraApp();
   const ic = $('#idIcon'); if(ic && !ic.innerHTML) ic.innerHTML = ico('idcard');
   const ih = $('#idHintIco'); if(ih && !ih.innerHTML) ih.innerHTML = ico('pin');
   show('viewId');
@@ -5620,6 +5658,7 @@ function renderMark(){
   const emp = EMP.find(e=>e.id===DEV.empId);
   if(!emp){ DEV=null; localStorage.removeItem(K.dev); return renderId(); }
   show('viewMark');
+  pintarAvisoOtraApp();
   // Su programación guardada en el celular: así, al abrir, ya sabe si a esta hora
   // le toca casa, aunque el servidor tarde o no haya señal. Sin esto el botón se
   // bloqueaba "fuera de zona" en el tramo desde casa hasta que respondía el servidor.
@@ -6047,7 +6086,7 @@ function diagnosticoMarcaje(emp){
   if(ULTIMO_PROBLEMA && ULTIMO_PROBLEMA.motivo!=='sin_conexion'){
     const m = ULTIMO_PROBLEMA.motivo;
     items.push({ok:false, titulo:'Último intento ('+ULTIMO_PROBLEMA.hora+')', detalle:ULTIMO_PROBLEMA.error||m,
-      consejo: (m==='otro_dispositivo'||m==='sin_dispositivo') ? 'Tu cuenta está vinculada a otro celular. Administración tiene que liberarlo para que puedas marcar desde este.'
+      consejo: (m==='otro_dispositivo'||m==='sin_dispositivo') ? 'Tu asistencia está amarrada a otro celular o a otro navegador. Abre la app desde el ícono instalado (no desde un enlace de WhatsApp). Si ya lo hiciste, pide a Administración que libere tu celular.'
              : m==='fuera_zona' ? 'El sistema te ubicó fuera de tu sede. Acércate a la entrada y vuelve a intentar.'
              : m==='sin_ubicacion' ? 'No llegó tu ubicación. Actívala y vuelve a intentar.'
              : m==='sin_entrada' ? 'No hay una entrada registrada hoy. Si te olvidaste de marcarla, pide el permiso "Trabajé y no marqué".'
@@ -6973,6 +7012,8 @@ async function marcar(){
         fecha = reg.fecha; hora = reg.hora;
         ev = {estado:reg.estado, tardanza:reg.tardanza, anticipada:reg.anticipada};
         integrarMarcaje(reg);
+        try{ localStorage.setItem('ca_marco_aqui', '1'); }catch(e){}
+        pintarAvisoOtraApp();
         if(r.duplicado){
           btn.disabled=false; $('#mkBtnLabel').textContent = etiquetaPrevia;
           toast(r.aviso || 'Ese marcaje ya estaba registrado');
@@ -7002,9 +7043,17 @@ async function marcar(){
         btn.disabled=false; $('#mkBtnLabel').textContent = etiquetaPrevia;
         // El rechazo por dispositivo merece una explicación en pantalla, no un aviso que se va
         if(r.motivo==='otro_dispositivo' || r.motivo==='sin_dispositivo'){
+          const app = dentroDeOtraApp();
           $('#mkAlert').innerHTML = '<div class="alert alert-bad" style="text-align:left">'+
             '<b>No puedes marcar desde este celular.</b><br>'+
-            esc(r.error||'')+'</div>';
+            esc(r.error||'')+
+            (r.motivo==='otro_dispositivo'
+              ? '<div style="margin-top:8px"><b>Qué hacer:</b><br>'+
+                (app ? '· Ahora la estás abriendo <b>dentro de '+esc(app==='otra app' ? 'otra aplicación' : app)+'</b>. Ciérrala.<br>' : '')+
+                '1. Abre la asistencia desde el <b>ícono instalado</b> en tu celular, no desde un enlace de WhatsApp.<br>'+
+                '2. Si ya la abriste desde el ícono y sale este mensaje, pide a <b>Administración</b> que libere tu celular.</div>'
+              : '')+
+            '</div>';
           return;
         }
         if(tipo==='SALIDA' && (r.motivo==='fuera_zona' || r.motivo==='sin_ubicacion')){
@@ -11128,6 +11177,60 @@ function editarJefe(empId){
   };
 }
 
+/* «Ver celulares vinculados» (servidor con la acción 'celulares'). Para cada persona:
+   el equipo y el navegador con que se vinculó, desde cuándo, y los intentos que el
+   servidor le rechazó desde otro equipo. Así se entiende de un vistazo el caso del
+   04/12: alguien que «no puede marcar» porque su primera marca fue desde otro
+   navegador (un enlace abierto dentro de WhatsApp). */
+function fechaHoraCorta(s){
+  s = String(s||'');
+  if(!/^\d{4}-\d{2}-\d{2}/.test(s)) return s || '—';
+  return fechaCorta(s.slice(0,10)) + (s.length > 10 ? ' '+s.slice(11,16) : '');
+}
+function pintarCelularesVinculados(cont, lista){
+  const por = {}; lista.forEach(c=>{ por[c.empId] = c; });
+  const conCel = EMP.filter(e=>e.activo && e.modalidad!=='EXENTO' && por[e.id] && por[e.id].dispositivo)
+    .sort((a,b)=>(por[b.id].intentos||0)-(por[a.id].intentos||0) || a.nombre.localeCompare(b.nombre));
+  const sinCel = EMP.filter(e=>e.activo && e.modalidad!=='EXENTO' && !(por[e.id] && por[e.id].dispositivo));
+  const nRech = conCel.filter(e=>por[e.id].intentos > 0).length;
+  cont.innerHTML =
+    (nRech ? '<div class="alert alert-warn" style="text-align:left;margin-bottom:12px"><b>'+nRech+' persona'+(nRech===1?'':'s')+
+      ' con intentos rechazados desde otro equipo.</b> Compara el equipo: si es su mismo celular con otro navegador '+
+      '(por ejemplo, abrió el enlace dentro de WhatsApp), pídele que abra la app desde el ícono instalado; si cambió de celular, libéralo.</div>' : '')+
+    '<div class="tblscroll"><table class="tcards"><thead><tr><th>Colaborador</th><th>Se vinculó con</th><th>Desde</th><th>Rechazos desde otro equipo</th><th></th></tr></thead><tbody>'+
+    (conCel.length ? conCel.map(e=>{
+      const c = por[e.id];
+      return '<tr>'+
+        '<td class="name">'+esc(e.nombre)+'</td>'+
+        '<td class="tc-wide" data-l="Se vinculó con" style="white-space:normal">'+(c.equipo ? esc(c.equipo) : '<span style="color:var(--muted)">sin marcas desde este celular</span>')+
+          '<div style="font-size:11px;color:var(--muted)">'+esc(String(c.dispositivo).slice(0,12))+'…'+
+          (c.idCreado ? ' · ese navegador abrió la app el '+esc(fechaHoraCorta(c.idCreado)) : '')+'</div>'+
+          (c.pendiente ? '<span class="tag tag-warn" style="font-size:9px">OTRO CELULAR ESPERA APROBACIÓN</span>' : '')+'</td>'+
+        '<td class="num" data-l="Desde">'+esc(fechaHoraCorta(c.desde))+'</td>'+
+        '<td class="tc-wide" data-l="Rechazos" style="white-space:normal">'+(c.intentos
+          ? '<span class="tag tag-bad">'+c.intentos+'</span>'+(c.ultimoIntento
+              ? ' <span style="font-size:12px">último '+esc(fechaCorta(c.ultimoIntento.fecha))+' '+esc(c.ultimoIntento.hora||'')+
+                (c.ultimoIntento.equipo ? ' desde <b>'+esc(c.ultimoIntento.equipo)+'</b>' : '')+'</span>' : '')
+          : '<span style="color:var(--muted)">ninguno</span>')+'</td>'+
+        '<td><button class="btn btn-sm btn-line devLib" data-id="'+e.id+'" data-n="'+esc(e.nombre)+'">Liberar</button></td>'+
+      '</tr>'; }).join('') : '<tr><td colspan="5"><div class="empty">Todavía nadie tiene celular vinculado.</div></td></tr>')+
+    '</tbody></table></div>'+
+    (sinCel.length ? '<p style="font-size:12.5px;color:var(--muted);margin:12px 0 0;line-height:1.55">'+
+      '<b>Sin vincular ('+sinCel.length+'):</b> '+sinCel.map(e=>esc(e.nombre)).join(', ')+
+      '.<br>Se vinculan solos la primera vez que marcan: que esa primera vez sea desde la app instalada.</p>' : '')+
+    '<button class="btn btn-sm btn-line" id="devVer2" style="margin-top:12px">Actualizar lista</button>';
+  $('#devVer2').onclick = verCelularesVinculados;
+  $$('.devLib').forEach(b=>b.onclick = async ()=>{
+    if(!confirm('Se libera el celular de '+b.dataset.n+'.\n\nLa próxima vez que marque, quedará vinculado al teléfono que use.\n\n¿Continuar?')) return;
+    b.disabled = true; b.textContent = 'Liberando…';
+    try{
+      const rr = await api('liberar', {id:b.dataset.id}, {timeout:25000});
+      if(rr && rr.ok){ toast('Celular de '+b.dataset.n+' liberado'); verCelularesVinculados(); }
+      else toast('No se pudo liberar');
+    }catch(e){ toast('Sin conexión con el servidor'); b.disabled=false; b.textContent='Liberar'; }
+  });
+}
+
 /* El celular al que está amarrada esa persona, con el modelo que se sacó de sus
    marcajes. Sale del cruce de dos cosas: el vínculo lo guarda el servidor y el
    modelo viene de lo que declaró el teléfono al marcar. */
@@ -12234,10 +12337,15 @@ function tabCfg(b){
   if(bCola) bCola.onclick = async ()=>{ apiOut('Reintentando…'); await enviarCola(); renderTab(); };
 
   /* Celulares vinculados: ver y liberar */
-  $('#devVer').onclick = async ()=>{
+  $('#devVer').onclick = verCelularesVinculados = async ()=>{
     const cont = $('#devLista');
     cont.innerHTML = '<p style="font-size:13px;color:var(--muted);margin:0">Consultando…</p>';
     try{
+      // Lo nuevo: con qué equipo se vinculó cada uno y cuántos rechazos lleva. Un
+      // servidor anterior no conoce 'celulares' y entonces se muestra lo de siempre.
+      let rc = null;
+      try{ rc = await api('celulares', {}, {timeout:25000}); }catch(e){ rc = null; }
+      if(rc && rc.ok && Array.isArray(rc.celulares)){ pintarCelularesVinculados(cont, rc.celulares); return; }
       const r = await api('arranque', {}, {timeout:25000});
       const devs = (r && r.dispositivos) || {};
       const conCel = EMP.filter(e=>e.activo && e.modalidad!=='EXENTO' && devs[e.id]);
@@ -12254,13 +12362,13 @@ function tabCfg(b){
           '<b>Sin vincular ('+sinCel.length+'):</b> '+sinCel.map(e=>esc(e.nombre)).join(', ')+
           '.<br>Se vinculan solos la primera vez que marcan.</p>' : '')+
         '<button class="btn btn-sm btn-line" id="devVer2" style="margin-top:12px">Actualizar lista</button>';
-      $('#devVer2').onclick = $('#devVer').onclick;
+      $('#devVer2').onclick = verCelularesVinculados;
       $$('.devLib').forEach(b=>b.onclick = async ()=>{
         if(!confirm('Se libera el celular de '+b.dataset.n+'.\n\nLa próxima vez que marque, quedará vinculado al teléfono que use.\n\n¿Continuar?')) return;
         b.disabled = true; b.textContent = 'Liberando…';
         try{
           const rr = await api('liberar', {id:b.dataset.id}, {timeout:25000});
-          if(rr && rr.ok){ toast('Celular de '+b.dataset.n+' liberado'); $('#devVer').onclick(); }
+          if(rr && rr.ok){ toast('Celular de '+b.dataset.n+' liberado'); verCelularesVinculados(); }
           else toast('No se pudo liberar');
         }catch(e){ toast('Sin conexión con el servidor'); b.disabled=false; b.textContent='Liberar'; }
       });
