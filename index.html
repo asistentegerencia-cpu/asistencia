@@ -3956,8 +3956,8 @@ async function refrescarPanel(forzar){
     const res = await Promise.allSettled([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)]);
     const alguno = res.some(x=>x.status==='fulfilled' && x.value);
     if(alguno) PANEL_SYNC.ult = Date.now();
-    if(res.every(x=>x.status==='fulfilled' && x.value)) FOTO_T = 0;
     else error = res.map(x=>x.status==='rejected' && x.reason ? x.reason.message : '').filter(Boolean)[0] || 'el servidor no devolvió datos';
+    if(res.every(x=>x.status==='fulfilled' && x.value)) FOTO_T = 0;   // lo que se ve ya está al día
   }catch(e){
     error = (e && e.message) || 'sin respuesta';
   }finally{
@@ -7684,8 +7684,8 @@ function abrirAdmin(){
     PANEL_SYNC.corriendo = true;
     Promise.all([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)])
       .then(res=>{ if(res[0]||res[1]){ PANEL_SYNC.ult = Date.now(); PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; }
-                   if(res[0] && res[1]) FOTO_T = 0;
-                   else falloAlAbrir('el servidor no devolvió datos'); },
+                   else falloAlAbrir('el servidor no devolvió datos');
+                   if(res[0] && res[1]) FOTO_T = 0; },
             e=>{ falloAlAbrir((e && e.message) || 'sin respuesta'); })
       .then(()=>{ PANEL_SYNC.corriendo = false; renderTab(); pintarFoto(); })
       // El inicio de operación llega con el arranque: recién ahí se sabe desde cuándo traer
