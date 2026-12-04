@@ -5885,8 +5885,13 @@ function ayudaMarcar(emp){
     bl.disabled = true; bl.textContent = 'Registrando…';
     const motivo = 'No pude marcar: '+items.filter(x=>!x.ok).map(x=>x.titulo+' ('+x.detalle+')').join('; ');
     try{
+      // No se bloquea: queda constancia de desde qué celular se pidió, y el servidor
+      // marca ALERTA para Administración si no es el vinculado de esta persona.
       const r = await api('permiso', {ident: emp.dni || emp.tel || emp.email || emp.id, tipo:'ENTRADA_FALLIDA',
-                                      fecha: hoyISO(), motivo: motivo.slice(0, 400)}, {timeout:30000});
+                                      fecha: hoyISO(), motivo: motivo.slice(0, 400),
+                                      deviceId: idDispositivo(), equipo: infoEquipo(), gpsEstado: GEO.estado || '',
+                                      dist: GEO.dist==null ? '' : GEO.dist, precision: GEO.precision==null ? '' : GEO.precision,
+                                      sedeNombre: GEO.sedeNombre || ''}, {timeout:30000});
       if(!r || !r.ok) throw new Error((r && r.error) || 'No se pudo registrar');
       if(r.permiso) PERMISOS.push(r.permiso);
       m.remove(); toast('Llegada registrada. Al irte, marca tu salida.'); renderMark();
@@ -9509,6 +9514,8 @@ function tabPermisos(b){
       '<td class="num" data-l="Hora">'+esc(p.hora ? (p.horaFin ? p.hora+'–'+p.horaFin : p.hora) : '—')+'</td>'+
       '<td class="tc-wide" data-l="Motivo" style="white-space:normal;min-width:180px">'+esc(motivoSinMarca(p))+
         (p.adjunto ? '<div><a href="'+esc(p.adjunto)+'" target="_blank" rel="noopener" style="font-size:13px;font-weight:700;color:var(--navy)">'+ico('clip')+' Ver certificado</a></div>' : '')+
+        (p.constancia ? '<div style="font-size:11.5px;line-height:1.4;margin-top:3px;'+
+          (/^ALERTA/.test(p.constancia) ? 'color:var(--danger);font-weight:700' : 'color:var(--muted)')+'">'+esc(p.constancia)+'</div>' : '')+
         (t.id==='VACACIONES' && saldoVac(EMP.find(e=>e.id===p.empId)||{}) ?
           '<div style="font-size:11.5px;color:var(--muted)">Saldo: '+saldoVac(EMP.find(e=>e.id===p.empId)).saldo+' días</div>' : '')+'</td>'+
       '<td class="tc-wide" data-l="Estado">'+(p.estado==='PENDIENTE' && p.vistoJefe ? '<span class="tag tag-ok" style="margin-bottom:4px">VISTO JEFE</span><br>' :

@@ -56,7 +56,9 @@ var COLS = {
      posición. Ya pasó dos veces: con 'equipo' en Marcajes y con 'hora_fin' aquí. */
   per: ['ts_servidor','id','emp_id','nombre','tipo','fecha','hora','motivo',
         'estado','resuelto_por','resuelto_el','comentario','hora_fin',
-        'adjunto','visto_jefe','visto_jefe_por','visto_jefe_el','resuelto_usuario'],
+        'adjunto','visto_jefe','visto_jefe_por','visto_jefe_el','resuelto_usuario',
+        // desde qué celular se pidió «No pude marcar mi entrada», con ALERTA si no es el suyo
+        'constancia_celular'],
   /* Horario asignado a una persona para un día concreto. Manda sobre su turno:
      el equipo de ventas se reparte la jornada y cada quien cubre una franja
      distinta, así que el turno fijo no alcanza. */
@@ -323,6 +325,11 @@ function mios(p) {
   });
   var misPermisos = leerPermisos().filter(function (x) {
     return String(x.empId) === String(emp.id);
+  }).map(function (x) {
+    if (!x.constancia) return x;
+    var c = {};
+    for (var k in x) if (x.hasOwnProperty(k) && k !== 'constancia') c[k] = x[k];
+    return c;
   });
   // Y sus ausencias registradas: sin ellas, «Mis marcas» mostraría como falta
   // un día de vacaciones o de comisión.
@@ -1260,7 +1267,7 @@ function leerPermisosDeHoja() {
   var out;
   try { out = filas(HOJA.per, COLS.per); } catch (e) { return []; }
   return out.filter(function (f) { return f.id; }).map(function (f) {
-    return {
+    var o = {
       id: String(f.id), empId: String(f.emp_id), nombre: String(f.nombre || ''),
       tipo: String(f.tipo || ''), fecha: fechaTexto(f.fecha),
       hora: horaTexto(f.hora), horaFin: horaTexto(f.hora_fin),
@@ -1272,6 +1279,8 @@ function leerPermisosDeHoja() {
       vistoJefePor: String(f.visto_jefe_por || ''), vistoJefeEl: fechaTexto(f.visto_jefe_el),
       resueltoUsuario: String(f.resuelto_usuario || '')
     };
+    if (f.constancia_celular) o.constancia = String(f.constancia_celular);
+    return o;
   });
 }
 
@@ -1349,6 +1358,7 @@ function pedirPermiso(p) {
     });
     if (yaPedida) return { ok: false, error: 'Ya registraste tu llegada de hoy. Ahora puedes marcar tu salida.' };
   }
+  var constancia = tipo === 'ENTRADA_FALLIDA' ? constanciaCelular(emp, p) : '';
   if (tipo === 'JORNADA') {
     if (fecha > hoy) return { ok: false, error: 'Solo se puede registrar una jornada ya trabajada.' };
     var tope = new Date(new Date(hoy + 'T12:00:00').getTime() - 7 * 86400000);
@@ -1413,15 +1423,18 @@ function pedirPermiso(p) {
       fecha: "'" + fecha, hora: "'" + horaTexto(p.hora || ''),
       hora_fin: "'" + horaTexto(p.horaFin || ''), motivo: motivo,
       estado: 'PENDIENTE', resuelto_por: '', resuelto_el: '', comentario: '',
-      adjunto: adjuntoUrl, visto_jefe: '', visto_jefe_por: '', visto_jefe_el: ''
+      adjunto: adjuntoUrl, visto_jefe: '', visto_jefe_por: '', visto_jefe_el: '',
+      constancia_celular: constancia || ''
     });
 
     // Un pedido de varios días llega como una solicitud por día: se avisa solo con la primera.
     if (String(p.sinCorreo) !== 'true') correos.push(avisarPorCorreo.bind(null, leerConfig(), 'Nueva solicitud de permiso',
+      (constancia && constancia.indexOf('ALERTA') === 0 ? constancia + '\n\n' : '') +
       emp.nombre + ' solicitó un permiso.\n\n' +
       'Tipo: ' + tipo + '\nFecha: ' + fecha + (p.hora ? '\nHora: ' + p.hora : '') + '\n' +
       'Motivo: ' + motivo + '\n' +
-      (falloAdjunto ? 'Certificado: no se pudo guardar la foto (' + falloAdjunto + '). Pídesela a la persona.\n' : '') + '\n' +
+      (falloAdjunto ? 'Certificado: no se pudo guardar la foto (' + falloAdjunto + '). Pídesela a la persona.\n' : '') +
+      (constancia ? 'Celular: ' + constancia + '\n' : '') + '\n' +
       'Apruébalo o recházalo en el panel, pestaña Permisos.'));
 
     // Y a su jefe de área, que es quien da el primer visto bueno.
@@ -1448,6 +1461,41 @@ function pedirPermiso(p) {
     lock.releaseLock();
     correos.forEach(function (enviar) { try { enviar(); } catch (e) { } });
   }
+}
+
+/* «No pude marcar mi entrada» se pide solo con el DNI y NO se bloquea: es la salida
+   de emergencia de quien cambió de celular o tiene mal el GPS. Queda constancia de
+   desde qué celular, equipo y ubicación (la que el celular ya tenía leída) se pidió
+   y, si el celular no es el vinculado de esa persona o no vino ninguno, empieza con
+   ALERTA para Administración (en la solicitud y en el correo). Solo lee. */
+function constanciaCelular(emp, p) {
+  var cel = String(p.deviceId || '').slice(0, 60);
+  var devs = {};
+  try { devs = leerDispositivos(); } catch (e) { devs = {}; }
+  var suyo = devs[emp.id] || '';
+  var alerta = '';
+  if (!cel) alerta = 'ALERTA: pedido sin identificador de celular (app antigua o datos del navegador borrados)';
+  else if (cel !== suyo) {
+    var dueno = '';
+    for (var id in devs) if (devs.hasOwnProperty(id) && id !== emp.id && devs[id] === cel) dueno = id;
+    if (dueno) {
+      var nom = dueno;
+      leerPersonal().forEach(function (e) { if (e.id === dueno) nom = e.nombre; });
+      alerta = 'ALERTA: el celular está vinculado a ' + nom;
+    } else if (!suyo) alerta = 'ALERTA: esta persona no tiene celular vinculado';
+    else alerta = 'ALERTA: no es el celular vinculado de esta persona';
+  }
+  var partes = [alerta || 'Desde su celular vinculado'];
+  if (cel) partes.push('celular ' + cel);
+  if (p.equipo) partes.push('equipo: ' + String(p.equipo).slice(0, 80));
+  var hay = function (v) { return v !== undefined && v !== null && v !== '' && isFinite(Number(v)); };
+  if (hay(p.dist)) {
+    partes.push('ubicación: a ' + Math.round(Number(p.dist)) + ' m de ' + (String(p.sedeNombre || '').slice(0, 40) || 'la sede') +
+                (hay(p.precision) ? ' (±' + Math.round(Number(p.precision)) + ' m)' : ''));
+  } else {
+    partes.push('ubicación: sin lectura' + (p.gpsEstado ? ' (' + String(p.gpsEstado).slice(0, 20) + ')' : ''));
+  }
+  return partes.join(' · ');
 }
 
 /**
