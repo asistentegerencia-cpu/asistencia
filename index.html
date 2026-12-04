@@ -6863,7 +6863,7 @@ async function marcar(){
   if(tipo==='ENTRADA' && j.entrada && !(j.salida && siguienteTramo(emp, fecha, j.salida.hora))){
     llaveSoltar(huella); toast('Ya registraste tu entrada'); return renderMark();
   }
-  const firmado = await llaveEsperarFirma(huella, emp);
+  const firmado = huella ? await llaveEsperarFirma(huella, emp) : null;
 
   // Una "entrada" a media tarde casi siempre es alguien que olvidó marcar en la
   // mañana y marca al irse. Registrada así, su día queda como 8 horas de tardanza
