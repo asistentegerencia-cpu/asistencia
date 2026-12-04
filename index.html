@@ -3660,7 +3660,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-10-30.1';
+const APP_VERSION = '2026-12-04.9';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -6064,7 +6064,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
       const texto = (t.marca ? t.marca+' ' : '') + motivo +
                     (dias.length > 1 ? ' (del '+fechaCorta(dias[0])+' al '+fechaCorta(dias[dias.length-1])+')' : '');
       b.disabled = true;
-      let ok = 0, err = '';
+      let ok = 0, err = '', avisoFoto = '';
       for(const f of dias){
         b.textContent = 'Enviando '+(ok+1)+' de '+dias.length+'…';
         try{
@@ -6081,11 +6081,14 @@ function solicitarPermiso(emp, tipoInicial, pre){
               PERMISOS = PERMISOS.filter(p=>p.id!==r.permiso.id).concat([r.permiso]);
               if(r.permiso.adjunto) adjuntoUrl = r.permiso.adjunto;
             }
+            // Drive no guardó la foto: la solicitud quedó registrada igual, pero sin certificado
+            if(r.avisoAdjunto) avisoFoto = r.avisoAdjunto;
           }
           else err = (r && r.error) || 'No se pudo enviar';
         }catch(e){ err = 'Sin conexión'; break; }
       }
-      if(ok === dias.length){ m.remove(); toast('Solicitud enviada: '+ok+' día'+(ok===1?'':'s')); renderMark(); }
+      if(ok === dias.length){ m.remove(); toast('Solicitud enviada: '+ok+' día'+(ok===1?'':'s')); renderMark();
+                              if(avisoFoto) alert(avisoFoto); }
       else{ b.disabled = false; b.textContent = 'Enviar';
             toast('Se enviaron '+ok+' de '+dias.length+' días. '+err+'. Vuelve a intentar.'); }
       return;

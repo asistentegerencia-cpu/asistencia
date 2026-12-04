@@ -206,7 +206,10 @@ function enrutar(p) {
     // pasó su hora de salida y no la marcó. Basta la clave de solo vista.
     case 'salidaspendientes': rol = rolDe(p);
                         return (rol === 'admin' || rol === 'vista') ? salidasPendientes(p) : NO_AUTORIZADO;
-    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 26, ultimoCalentar: ultimoCalentar(),
+    // 27: arreglos urgentes (la foto del certificado fuera del candado y la constancia
+    // del celular en «No pude marcar mi entrada»). Sube para que publicar-servidor.yml
+    // distinga el servidor nuevo del anterior.
+    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 27, ultimoCalentar: ultimoCalentar(),
                                  hora: ahoraISO().hora, fecha: ahoraISO().fecha };
     case 'arranque':    return arranque(rolDe(p), p);
     case 'identificar': return identificar(p);
@@ -1374,6 +1377,18 @@ function pedirPermiso(p) {
     return { ok: false, motivo: 'sin_certificado', error: 'Adjunta la foto del certificado médico.' };
   }
 
+  // La foto se guarda en Drive ANTES de tomar el candado: subirla tarda varios
+  // segundos y, mientras el candado está tomado, nadie puede marcar. Una foto mal
+  // hecha se rechaza como siempre; si lo que falla es Drive, la solicitud se
+  // registra igual, sin foto, y se avisa a la persona y a Administración.
+  var falloAdjunto = '';
+  if (p.adjunto && !adjuntoUrl) {
+    var fotoMala = fotoInvalida(String(p.adjunto));
+    if (fotoMala) return { ok: false, error: 'No se pudo guardar la foto: ' + fotoMala };
+    try { adjuntoUrl = guardarAdjunto(emp, fecha, String(p.adjunto)); }
+    catch (e) { falloAdjunto = (e && e.message ? e.message : String(e)) || 'sin detalle'; }
+  }
+
   // Los correos se mandan DESPUÉS de soltar el candado: cada uno tarda alrededor de
   // un segundo, y mientras el candado está tomado nadie puede marcar.
   var correos = [];
@@ -1391,11 +1406,6 @@ function pedirPermiso(p) {
                aviso: 'Ya tienes una solicitud pendiente para ese día.' };
     }
 
-    if (p.adjunto && !adjuntoUrl) {
-      try { adjuntoUrl = guardarAdjunto(emp, fecha, String(p.adjunto)); }
-      catch (e) { return { ok: false, error: 'No se pudo guardar la foto: ' + (e && e.message ? e.message : e) }; }
-    }
-
     var h = asegurarColumnas(HOJA.per, COLS.per);
     var id = 'P' + new Date().getTime() + Math.floor(Math.random() * 900 + 100);
     anexar(h, HOJA.per, COLS.per, {
@@ -1410,7 +1420,8 @@ function pedirPermiso(p) {
     if (String(p.sinCorreo) !== 'true') correos.push(avisarPorCorreo.bind(null, leerConfig(), 'Nueva solicitud de permiso',
       emp.nombre + ' solicitó un permiso.\n\n' +
       'Tipo: ' + tipo + '\nFecha: ' + fecha + (p.hora ? '\nHora: ' + p.hora : '') + '\n' +
-      'Motivo: ' + motivo + '\n\n' +
+      'Motivo: ' + motivo + '\n' +
+      (falloAdjunto ? 'Certificado: no se pudo guardar la foto (' + falloAdjunto + '). Pídesela a la persona.\n' : '') + '\n' +
       'Apruébalo o recházalo en el panel, pestaña Permisos.'));
 
     // Y a su jefe de área, que es quien da el primer visto bueno.
@@ -1426,10 +1437,13 @@ function pedirPermiso(p) {
       if (olvidos >= 3) correos.push(avisarOlvidos.bind(null, emp, olvidos, mes, tipo === 'ENTRADA_OLVIDO' ? 'entrada' : 'salida'));
     }
 
-    return { ok: true, permiso: { id: id, empId: emp.id, nombre: emp.nombre, tipo: tipo,
+    var resp = { ok: true, permiso: { id: id, empId: emp.id, nombre: emp.nombre, tipo: tipo,
                                   fecha: fecha, motivo: motivo, estado: 'PENDIENTE',
                                   hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
                                   adjunto: adjuntoUrl } };
+    if (falloAdjunto) resp.avisoAdjunto = 'Tu solicitud quedó registrada, pero la foto del certificado no se pudo guardar. ' +
+                                          'Envíasela a Administración.';
+    return resp;
   } finally {
     lock.releaseLock();
     correos.forEach(function (enviar) { try { enviar(); } catch (e) { } });
@@ -1728,6 +1742,14 @@ function avisarAlColaborador(empId, decision, tipo, fecha, motivo, comentario, q
    Drive del dueño del script. En la hoja queda solo el enlace.
    ══════════════════════════════════════════════════════════════ */
 var CARPETA_CERT = 'Asistencia – Certificados médicos';
+
+/** Lo que se le puede decir a la persona si la foto no sirve, o '' si sirve. Sin tocar Drive. */
+function fotoInvalida(dataUrl) {
+  var m = String(dataUrl).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
+  if (!m) return 'El archivo debe ser una foto (JPG o PNG).';
+  if (Math.floor(m[2].length * 3 / 4) > 6 * 1024 * 1024) return 'La foto pesa demasiado.';
+  return '';
+}
 
 function guardarAdjunto(emp, fecha, dataUrl) {
   var m = String(dataUrl).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
