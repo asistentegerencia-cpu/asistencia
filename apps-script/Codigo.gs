@@ -2523,6 +2523,15 @@ function marcar(p) {
     // la gente abrió la app recién el 9 y las entradas del lunes 5 quedaron
     // registradas con la fecha y la hora del viernes.
     var diferido = (String(p.diferido) === 'true' || p.diferido === true) && !!p.fecha && !!p.hora;
+    // DECLARADO es solo lo que fue: la SALIDA de un día ya pasado que la persona
+    // declara después (la app actual ya no lo manda). Con cualquier otra cosa fijaba
+    // su propia hora y se saltaba el GPS, también en una entrada de hoy. Fuera de ese
+    // caso se registra como una marca normal: la regla de v27 (controlDiferidos),
+    // aquí sin interruptor.
+    if (p.origen === 'DECLARADO' &&
+        !(String(p.tipo || '').toUpperCase() === 'SALIDA' && !!p.fecha && String(p.fecha) < t.fecha)) {
+      p.origen = 'APP';
+    }
     var conFechaPropia = (p.origen === 'MANUAL' || p.origen === 'DECLARADO' || diferido);
     if (!conFechaPropia) { fecha = t.fecha; hora = t.hora; }
     if (conFechaPropia && fecha > t.fecha) { fecha = t.fecha; hora = t.hora; }   // nunca al futuro
