@@ -3146,6 +3146,9 @@ function llegadaRegistrada(empId, fechaISO){
   return PERMISOS.find(x=>x.empId===empId && (x.tipo==='ENTRADA_FALLIDA' || x.tipo==='ENTRADA_OLVIDO') &&
                           x.fecha===fechaISO && x.estado!=='RECHAZADO') || null;
 }
+/* Incidencias: una llegada con aprobación previa (requierePrevia) todavía sin aprobar
+   existe, y con ella se marca la salida, pero no cuenta como llegada (igual que el resumen). */
+function llegadaEsperaPrevia(l){ return !!l && !!l.requierePrevia && l.estado!=='APROBADO'; }
 /* La corrección de entrada pedida y todavía sin resolver. */
 function entradaPorCorregir(empId, fechaISO){
   return PERMISOS.find(x=>x.empId===empId && x.tipo==='ENTRADA_OLVIDO' && x.fecha===fechaISO && x.estado==='PENDIENTE') || null;
@@ -4104,7 +4107,8 @@ function datosResumen(){
   const presentes = filas.filter(r=>r.clase==='ASISTIO' || r.clase==='COMISION');
   const faltan = filas.filter(r=>r.clase==='SIN_MARCAR' || r.clase==='FALTA');
   const tardes = filas.filter(r=>r.tard>0).sort((a,b)=>b.tard-a.tard);
-  const llegadas = filas.filter(r=>r.permiso && r.permiso.tipo==='ENTRADA_FALLIDA' && r.permiso.estado==='PENDIENTE');
+  const llegadas = filas.filter(r=>!r.previa && r.permiso && r.permiso.tipo==='ENTRADA_FALLIDA' && r.permiso.estado==='PENDIENTE');
+  const previas = filas.filter(r=>r.previa);
   const conPermiso = filas.filter(r=>r.clase==='JUSTIFICADA' || r.clase==='COMISION');
   const sinSalidaAyer = gente.map(e=>({e, s:salidaDe(e, ayer, ahora)})).filter(x=>x.s.estado==='NO REGISTRADA');
   const pendientes = PERMISOS.filter(p=>p.estado==='PENDIENTE' && p.fecha>=diaISO(hoy,-7)).length;
@@ -4119,6 +4123,8 @@ function datosResumen(){
          d:r.tard+' min', rojo: r.tard>(CFG.umbralGrave||30)}))},
       {titulo:'Llegada registrada sin poder marcar (por aprobar)', color:'#b25e09',
          items: llegadas.map(r=>({n:nombreCortoRes(r.e.nombre), d:r.permiso.hora||''}))},
+      {titulo:'Llegada registrada, espera aprobación previa (no cuenta)', color:'#b25e09',
+         items: previas.map(r=>({n:nombreCortoRes(r.e.nombre), d:(r.permiso.hora||'')+(r.permiso.topeN?' · '+r.permiso.topeN:'')}))},
       {titulo:'Con permiso, comisión o ausencia', color:'#224370', items: conPermiso.map(r=>({n:nombreCortoRes(r.e.nombre), d:String(r.etiqueta||'').toLowerCase()}))},
       {titulo:'Ayer no marcaron salida', color:'#b42318', items: sinSalidaAyer.map(x=>({n:nombreCortoRes(x.e.nombre), d:''}))}
     ].filter(x=>x.items.length),
@@ -4644,9 +4650,9 @@ function haversine(la1,lo1,la2,lo2){
   return Math.round(2*R*Math.asin(Math.sqrt(a)));
 }
 
-function toast(msg){
+function toast(msg, ms){
   const t=document.createElement('div'); t.className='toast'; t.textContent=msg;
-  document.body.appendChild(t); setTimeout(()=>t.remove(), 2600);
+  document.body.appendChild(t); setTimeout(()=>t.remove(), ms || 2600);
 }
 
 function getTurno(id){ return CFG.turnos.find(t=>t.id===id) || CFG.turnos[0]; }
@@ -5002,7 +5008,12 @@ function estadoDia(emp, fechaISO, ahora){
 
   // Llegó y no pudo marcar: está en el trabajo, a la espera de que lo aprueben
   const llegada = !j.entrada ? llegadaRegistrada(emp.id, fechaISO) : null;
-  if(llegada)
+  if(llegadaEsperaPrevia(llegada)){
+    // Con aprobación previa no cuenta presente: hoy queda aparte; otro día, como si no hubiera llegada
+    if(fechaISO === hoy)
+      return Object.assign(base, {clase:'PENDIENTE', etiqueta:'LLEGADA '+(llegada.hora||'')+' ESPERA APROBACIÓN PREVIA',
+                                  cls:'tag-warn', permiso:llegada, previa:true});
+  }else if(llegada)
     return Object.assign(base, {clase:'ASISTIO', etiqueta:'LLEGADA '+(llegada.hora||'')+' POR APROBAR',
                                 cls:'tag-warn', permiso:llegada});
 
@@ -6081,7 +6092,8 @@ function ayudaMarcar(emp){
                                       fecha: hoyISO(), motivo: motivo.slice(0, 400)}, {timeout:30000});
       if(!r || !r.ok) throw new Error((r && r.error) || 'No se pudo registrar');
       if(r.permiso) PERMISOS.push(r.permiso);
-      m.remove(); toast('Llegada registrada. Al irte, marca tu salida.'); renderMark();
+      // Con el control de incidencias, el servidor dice si la llegada cuenta ya o espera aprobación previa
+      m.remove(); toast(r.aviso || 'Llegada registrada. Al irte, marca tu salida.', r.aviso ? 7000 : 0); renderMark();
     }catch(e){
       bl.disabled = false; bl.textContent = 'Registrar mi llegada ahora';
       alert(/fetch|network|timeout|abort/i.test(e.message) ? 'Sin conexión. Inténtalo de nuevo cuando tengas señal.' : e.message);
@@ -6612,7 +6624,9 @@ function pintarBoton(emp){
   }
   if(llegada) al.insertAdjacentHTML('afterbegin',
     '<div class="alert alert-info" style="text-align:left">Registraste tu llegada a las <b>'+esc(llegada.hora||'')+'</b>'+
-    (llegada.estado==='APROBADO' ? ' y ya fue aprobada.' : '; está esperando la aprobación de tu jefe o Administración.')+
+    (llegada.estado==='APROBADO' ? ' y ya fue aprobada.' :
+     llegadaEsperaPrevia(llegada) ? '. RR.HH. tiene que aprobarla para que cuente.' :
+     '; está esperando la aprobación de tu jefe o Administración.')+
     ' Al irte, marca tu salida aquí.</div>');
 }
 
@@ -8174,7 +8188,8 @@ function tabHoy(b){
       // Estado en una sola etiqueta
       let est;
       if(r.clase==='SIN_MARCAR' || r.clase==='FALTA') est = '<span class="tag tag-bad">'+(r.clase==='FALTA'?'FALTA':'SIN MARCAR')+'</span>';
-      else if(r.clase==='PENDIENTE') est = '<span class="tag tag-neutral">POR LLEGAR</span>';
+      else if(r.clase==='PENDIENTE') est = r.previa ? '<span class="tag tag-warn" title="'+esc(r.etiqueta)+'">ESPERA APROBACIÓN</span>'
+                                                    : '<span class="tag tag-neutral">POR LLEGAR</span>';
       else if(r.clase==='ASISTIO' && r.tard>0) est = '<span class="tag '+(r.tard>(CFG.umbralGrave||30)?'tag-bad':'tag-warn')+'">TARDE '+r.tard+'′</span>';
       else est = '<span class="tag '+r.cls+'">'+esc(r.etiqueta)+'</span>';
       // Lo demás solo aparece cuando dice algo
