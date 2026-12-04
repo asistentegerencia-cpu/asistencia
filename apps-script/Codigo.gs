@@ -1487,6 +1487,12 @@ function pedirPermiso(p) {
     if (casa.sinAviso) motivo = '[Sin aviso] ' + motivo;
   }
 
+  // Incidencias (interruptor controlIncidencias): la copia de B2 reemplaza a los
+  // correos de siempre de esta solicitud. Apagado, plan es null y nada cambia.
+  var cfgInc = leerConfig();
+  var plan = planCopia(cfgInc, emp, tipo);
+  var llegada = ahoraISO();
+
   // Los correos se mandan DESPUÉS de soltar el candado: cada uno tarda alrededor de
   // un segundo, y mientras el candado está tomado nadie puede marcar.
   var correos = [];
@@ -1514,7 +1520,8 @@ function pedirPermiso(p) {
       catch (e) { return { ok: false, error: 'No se pudo guardar la foto: ' + (e && e.message ? e.message : e) }; }
     }
 
-    var h = asegurarColumnas(HOJA.per, casa ? colsV27('per') : COLS.per);
+    var conCopia = !!plan && String(p.sinCorreo) !== 'true';
+    var h = asegurarColumnas(HOJA.per, plan ? colsInc('per') : casa ? colsV27('per') : COLS.per);
     var id = 'P' + new Date().getTime() + Math.floor(Math.random() * 900 + 100);
     anexar(h, HOJA.per, COLS.per, {
       ts_servidor: new Date(), id: id, emp_id: emp.id, nombre: emp.nombre, tipo: tipo,
@@ -1522,9 +1529,26 @@ function pedirPermiso(p) {
       hora_fin: "'" + horaTexto(p.horaFin || ''), motivo: motivo,
       estado: 'PENDIENTE', resuelto_por: '', resuelto_el: '', comentario: '',
       adjunto: adjuntoUrl, visto_jefe: '', visto_jefe_por: '', visto_jefe_el: '',
-      sin_aviso: casa ? (casa.sinAviso ? 'SI' : 'NO') : '', dias_aviso: casa ? casa.dias : ''
+      sin_aviso: casa ? (casa.sinAviso ? 'SI' : 'NO') : '', dias_aviso: casa ? casa.dias : '',
+      copias: conCopia ? 'pendiente' : ''
     });
 
+    if (plan) {
+      // B2: una sola copia en lugar de los tres correos de siempre. Un pedido de
+      // varios días llega como una solicitud por día: copia solo con la primera.
+      if (conCopia) correos.push(function () {
+        var res = avisarSolicitud(cfgInc, emp, plan, {
+          tipo: tipo, fecha: fecha, hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
+          llegada: llegada.fecha + ' ' + llegada.hora, motivo: motivo,
+          senales: [casa && casa.sinAviso ? 'SIN AVISO' : ''] });
+        anotarPermiso(id, { copias: res });
+        // La alerta de casa sin aviso queda igual que con avisarCasa
+        if (casa && casa.sinAviso) {
+          registrarAlerta('CASA SIN AVISO', emp, 'Pidió trabajar desde casa el ' + fecha + ' con ' + casa.dias +
+                          ' día(s) hábiles de anticipación (emergencia).', {}, res);
+        }
+      });
+    } else {
     // Trabajo desde casa: aviso a quien aprueba y a Gerencia (además de lo de siempre)
     if (casa && String(p.sinCorreo) !== 'true') correos.push(avisarCasa.bind(null, cfgPer, emp, fecha, motivo, casa));
 
@@ -1537,6 +1561,7 @@ function pedirPermiso(p) {
 
     // Y a su jefe de área, que es quien da el primer visto bueno.
     if (String(p.sinCorreo) !== 'true') correos.push(avisarJefes.bind(null, emp, tipo, fecha, motivo));
+    }
 
     // Olvidos de salida: desde el tercero del mes se avisa al jefe y a Administración
     // y lo mismo con los de entrada, contados aparte.
@@ -3787,6 +3812,151 @@ function asegurarIncidenciasDesde(cfg) {
   } catch (e) { d = ahoraISO().fecha; }
   cfg.incidenciasDesde = d;
   return d;
+}
+
+/* ── B2: copia de las solicitudes ──────────────────────────────────────────
+   Con el interruptor encendido y alguien en copiaSolicitudes, las solicitudes de
+   los tipos de copiaTipos mandan UN correo (a la primera persona de la lista, el
+   resto en copia) en lugar de los tres de siempre («Nueva solicitud» a
+   correoAlertas, el del jefe de área y, para casa, el de avisarCasa). Los demás
+   tipos siguen como hoy. Nunca lleva la foto, coordenadas ni enlaces. */
+
+var INC_COPIA_TIPOS = 'ENTRADA_FALLIDA,SALIDA_OLVIDO,ENTRADA_OLVIDO,JORNADA,CASA';
+var NOMBRE_SOLICITUD = { TARDANZA: 'Llegar tarde', SALIDA_ANTES: 'Salir antes', DIA: 'Día de permiso',
+  CASA: 'Trabajar desde casa', JORNADA: 'Trabajé y no marqué', SALIDA_OLVIDO: 'Olvidé marcar mi salida',
+  ENTRADA_FALLIDA: 'No pude marcar mi entrada', ENTRADA_OLVIDO: 'Olvidé marcar mi entrada' };
+var CUOTA_RESERVA = 10;   // correos que se guardan para las alertas de seguridad del día
+
+function correoValido(x) {
+  return !!x && x.indexOf('@') > 0 && x.lastIndexOf('.') > x.indexOf('@') && !/[\s,;]/.test(x);
+}
+
+/* El correo de Personal del colaborador vinculado a un usuario del panel. */
+function correoDeUsuario(u) {
+  var x = usuarioPorNombre(normUsuario(u));
+  if (!x || !x.empId) return '';
+  var e = leerPersonal().filter(function (q) { return q.id === String(x.empId); })[0];
+  return e && correoValido(e.email) ? e.email : '';
+}
+
+/* Correos o usuarios del panel, en el orden escrito. Lo mal escrito se descarta
+   (no impide que lleguen los demás). */
+function correosDeLista(txt) {
+  var out = [];
+  String(txt || '').split(/[,;|\s]+/).forEach(function (x) {
+    x = x.trim();
+    if (!x) return;
+    var c = x.indexOf('@') >= 0 ? (correoValido(x) ? x : '') : correoDeUsuario(x);
+    if (c) out.push(c);
+  });
+  return out;
+}
+
+function sinRepetidos(lista) {
+  var vistos = {};
+  return lista.filter(function (c) {
+    var k = String(c).toLowerCase();
+    if (vistos[k]) return false;
+    vistos[k] = true;
+    return true;
+  });
+}
+
+/* A quién va la copia de esta solicitud, o null si no lleva copia (y salen los
+   correos de siempre). {principales, jefes, casa, todos} */
+function planCopia(cfg, emp, tipo) {
+  if (!incidenciasActivas(cfg)) return null;
+  if (listaCodigosCfg(cfg, 'copiaTipos', INC_COPIA_TIPOS).indexOf(tipo) < 0) return null;
+  var principales = correosDeLista(cfg.copiaSolicitudes);
+  if (!principales.length) return null;                       // vacío = B2 apagado
+  var jefes = [];
+  if (siNoCfg(cfg, 'copiaJefe', true)) {
+    var emps = leerPersonal();
+    leerJefes().forEach(function (j) {
+      if (j.empId === emp.id || j.areas.indexOf(emp.area) < 0) return;   // nadie es jefe de sí mismo
+      emps.forEach(function (e) { if (e.id === j.empId && correoValido(e.email)) jefes.push(e.email); });
+    });
+  }
+  var casa = [];
+  if (tipo === 'CASA' && controlActivo(cfg, 'controlCasa')) {
+    casa = correosDeLista(cfg.casaAprobadores).concat(correosLista(cfg.correoGerencia).filter(correoValido));
+  }
+  return { principales: principales, jefes: jefes, casa: casa,
+           todos: sinRepetidos(principales.concat(jefes, casa)) };
+}
+
+/* El motivo tal como lo escribió la persona, sin enlaces ni nada que parezca
+   una coordenada: la ubicación y los archivos se ven solo en el panel. */
+function textoSeguro(t) {
+  return String(t || '').replace(/https?:\/\/\S+/gi, '[enlace]')
+    .replace(/-?\d{1,3}[.,]\d{4,}/g, '[número]').slice(0, 600);
+}
+
+/**
+ * Manda la copia. d = {tipo, fecha, hora, horaFin, llegada, motivo, senales[],
+ * tope (texto «2 de 3»), estadoTexto}. Devuelve lo que queda en la columna copias.
+ * Cuota: si no alcanza para todos más la reserva, va solo a la primera persona.
+ */
+function avisarSolicitud(cfg, emp, plan, d) {
+  if (!plan || !plan.todos.length) return 'sin destinatario';
+  var cuota = 1000;
+  try { cuota = MailApp.getRemainingDailyQuota(); } catch (e) { }
+  var para = plan.todos[0], copia = plan.todos.slice(1), resultado = 'enviado a ' + plan.todos.length;
+  if (cuota < plan.todos.length + CUOTA_RESERVA) {
+    if (cuota < 1) return 'sin cuota';
+    copia = [];
+    resultado = 'cuota baja: solo a ' + para;
+  }
+  var que = NOMBRE_SOLICITUD[d.tipo] || d.tipo;
+  var senales = (d.senales || []).filter(function (x) { return x; });
+  var hora = d.hora ? (d.horaFin ? d.hora + ' a ' + d.horaFin : d.hora) : '';
+  var asunto = '[Asistencia Grupo Robles] ' + (senales.length ? senales.join(' · ') + ' · ' : '') +
+               emp.nombre + ': ' + que + ' (' + d.fecha + ')' + (d.tope ? ' · incidencia ' + d.tope : '');
+  var cuerpo = emp.nombre + ' (' + (emp.area || 'sin área') + ') pidió: ' + que + '.\n\n' +
+    'Fecha: ' + d.fecha + '\n' +
+    (hora ? (d.tipo === 'ENTRADA_FALLIDA' ? 'Hora que vale (la del servidor): ' : 'Hora que declara: ') + hora + '\n' : '') +
+    'Llegó al servidor: ' + d.llegada + '\n' +
+    'Motivo: ' + textoSeguro(d.motivo) + '\n' +
+    (d.tope ? 'Incidencia: ' + d.tope + ' en el periodo\n' : '') +
+    (senales.length ? 'Señales: ' + senales.join(', ') + '\n' : '') +
+    (d.estadoTexto ? '\n' + d.estadoTexto + '\n' : '') +
+    '\nApruébalo o recházalo en el panel, pestaña Permisos. La ubicación y la evidencia se ven solo en el panel.' +
+    '\n\n—\nCopia automática del control de asistencia (va a ' + plan.todos.length + ' persona' +
+    (plan.todos.length === 1 ? '' : 's') + ').';
+  try {
+    var m = { to: para, subject: asunto, body: cuerpo };
+    if (copia.length) m.cc = copia.join(',');
+    MailApp.sendEmail(m);
+    return resultado;
+  } catch (e) {
+    return 'falló: ' + String(e && e.message ? e.message : e).slice(0, 120);
+  }
+}
+
+/* Escribe unas columnas de una solicitud ya guardada (buscada por id). Toma el
+   candado un instante; si no lo consigue, no pasa nada: es solo una anotación. */
+function anotarPermiso(id, campos) {
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(10000); } catch (e) { return false; }
+  try {
+    var h = hoja(HOJA.per, COLS.per);
+    var ultima = h.getLastRow();
+    if (ultima < 2) return false;
+    var cab = h.getRange(1, 1, 1, anchoSeguro(h, 1)).getValues()[0].map(function (x) { return String(x == null ? '' : x).trim(); });
+    var cId = cab.indexOf('id');
+    if (cId < 0) return false;
+    var ids = h.getRange(2, cId + 1, ultima - 1, 1).getValues();
+    for (var i = ids.length - 1; i >= 0; i--) {
+      if (String(ids[i][0]) !== String(id)) continue;
+      for (var k in campos) {
+        var c = cab.indexOf(k);
+        if (campos.hasOwnProperty(k) && c >= 0) h.getRange(i + 2, c + 1).setValue(campos[k]);
+      }
+      return true;
+    }
+    return false;
+  } catch (e) { return false; }
+  finally { lock.releaseLock(); }
 }
 
 /* ── Marcas por revisar (controlDiferidos y controlCelulares) ── */

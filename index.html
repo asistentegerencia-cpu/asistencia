@@ -3597,7 +3597,15 @@ function limpiarFueraDeArea(){
    que no llega) y solo los cambia la sección «Controles de marcas». */
 const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlDiferidos','servicioN8n',
   'manualUsuarios','aprobadoresSuplentes','casaAprobadores','casaDiasAnticipacion','casaJefe','casaTopeMes',
-  'correoGerencia','diferidoHorasMax','diferidoMinRevisar'];
+  'correoGerencia','diferidoHorasMax','diferidoMinRevisar',
+  // Incidencias con evidencia (interruptor controlIncidencias): solo las que ya actúan.
+  // Las de etapas posteriores las conserva el servidor aunque el panel no las mande.
+  'controlIncidencias','copiaSolicitudes','copiaTipos','copiaJefe'];
+/* Incidencias: qué solicitudes pueden llevar copia (tipo del servidor) y las que la llevan si no se elige nada */
+const TIPOS_COPIA = [['ENTRADA_FALLIDA','No pude marcar mi entrada'],['SALIDA_OLVIDO','Olvidé marcar mi salida'],
+  ['ENTRADA_OLVIDO','Olvidé marcar mi entrada'],['JORNADA','Trabajé y no marqué'],['CASA','Trabajar desde casa'],
+  ['TARDANZA','Llegar tarde'],['SALIDA_ANTES','Salir antes'],['DIA','Día de permiso, vacaciones y descanso médico']];
+const COPIA_TIPOS_DEF = 'ENTRADA_FALLIDA,SALIDA_OLVIDO,ENTRADA_OLVIDO,JORNADA,CASA';
 let CTL = {};          // lo que mandó el servidor (las listas de usuarios y correos, solo a administración)
 let CEL_PEND = {};     // {empId: {pend, desde, tenia}}: celulares nuevos esperando aprobación
 function leerControles(cfg){
@@ -10766,6 +10774,29 @@ async function tabControles(b){
       sw('controlCelulares')+
     '</div>'+
 
+    '<div class="cfg" style="grid-column:1/-1"><h3>Incidencias y copias de solicitudes'+estado('controlIncidencias')+'</h3>'+
+      '<p class="hint">Cada solicitud de los tipos marcados manda <b>un solo correo</b>: a la primera persona de la lista, con copia a las demás '+
+        'y a la jefa o jefe del área. Reemplaza a los correos de siempre de esas solicitudes («Nueva solicitud», el del jefe y el de trabajo desde casa). '+
+        'El correo nunca lleva fotos ni ubicaciones: eso se ve solo en el panel. Si quedan pocos correos en el día, va solo a la primera persona.</p>'+
+      (ctlOn('controlIncidencias') && ['controlManuales','controlCasa','controlCelulares'].some(k=>!ctlOn(k))
+        ? '<div class="alert alert-warn" style="margin-bottom:12px;text-align:left">Conviene encender antes <b>Marcas manuales</b>, <b>Trabajo desde casa</b> '+
+          'y <b>Celular por persona</b>: sin ellos, «solo RR.HH. aprueba», la emergencia en casa y el control del celular de las incidencias no se aplican '+
+          '(esa parte funciona como hasta hoy). Falta: '+['controlManuales','controlCasa','controlCelulares'].filter(k=>!ctlOn(k))
+            .map(k=>({controlManuales:'Marcas manuales',controlCasa:'Trabajo desde casa',controlCelulares:'Celular por persona'})[k]).join(', ')+'.</div>' : '')+
+      sw('controlIncidencias')+
+      txt('copiaSolicitudes', 'Quiénes reciben la copia', 'barbara, maricielo, diego@empresa.com',
+          'Usuarios del panel (se usa el correo de su colaborador vinculado) o correos, separados por coma. La primera persona es la destinataria. '+
+          'Vacía: no hay copias y salen los correos de siempre.')+
+      (()=>{ const sel = (v('copiaTipos')||COPIA_TIPOS_DEF).split(/[,;|\s]+/).map(x=>x.trim().toUpperCase());
+        return '<div class="frow"><div><label>Qué solicitudes llevan copia</label><div style="display:flex;flex-wrap:wrap;gap:6px 16px">'+
+          TIPOS_COPIA.map(([k,t])=>'<label style="display:flex;gap:6px;align-items:center;font-weight:500;margin:0">'+
+            '<input type="checkbox" class="ctlCopiaTipo" value="'+k+'"'+(sel.indexOf(k)>=0?' checked':'')+'> '+esc(t)+'</label>').join('')+
+          '</div>'+ayuda('Las demás siguen con sus correos de siempre.')+'</div></div>'; })()+
+      '<div class="frow"><div><label>Jefa o jefe del área</label><select id="ctl_copiaJefe" data-opt="copiaJefe">'+
+        [['','Recibe la copia'],['NO','No recibe la copia']]
+          .map(([k,t])=>'<option value="'+k+'"'+(v('copiaJefe').toUpperCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select></div></div>'+
+    '</div>'+
+
     '<div class="cfg" style="grid-column:1/-1"><h3>Quién resuelve lo de RR.HH.</h3>'+
       '<p class="hint">Lo de una persona que está en las listas de arriba (por ejemplo, la marca o el permiso de la propia RR.HH.) no lo resuelve ella.</p>'+
       txt('aprobadoresSuplentes', 'Usuarios suplentes', 'diego', 'Separados por coma. Vacío: otro de la misma lista o un administrador.')+
@@ -10799,6 +10830,18 @@ async function tabControles(b){
     b.querySelectorAll('[data-ctl]').forEach(s=>{ val[s.dataset.ctl] = s.value==='1' ? 'true' : ''; });
     b.querySelectorAll('[data-opt]').forEach(i=>{ val[i.dataset.opt] = String(i.value||'').trim(); });
     ['manualUsuarios','casaAprobadores','aprobadoresSuplentes'].forEach(k=>{ val[k] = listaUsuariosCtl(val[k]).join(','); });
+    // Incidencias: la lista de copias admite usuarios y correos, en el orden escrito (la primera persona es la destinataria)
+    const copiaLista = String(val.copiaSolicitudes||'').split(/[,;|\s]+/).map(x=>x.trim().toLowerCase()).filter(Boolean)
+      .filter((x,i,a)=>a.indexOf(x)===i);
+    val.copiaSolicitudes = copiaLista.join(', ');
+    const tiposCopia = Array.from(b.querySelectorAll('.ctlCopiaTipo'));
+    if(tiposCopia.length){
+      const marc = tiposCopia.filter(c=>c.checked).map(c=>c.value);
+      if(!marc.length && copiaLista.length) return err('Marca al menos una solicitud que lleve copia, o vacía la lista de quiénes la reciben.');
+      val.copiaTipos = marc.join(',') === COPIA_TIPOS_DEF ? '' : marc.join(',');
+    }
+    const copiaMalos = copiaLista.filter(x=>x.indexOf('@')>=0 && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
+    if(copiaMalos.length) return err('Quiénes reciben la copia: correo no válido: '+esc(copiaMalos.join(', '))+'.');
     val.correoGerencia = val.correoGerencia.split(/[,;\s]+/).filter(Boolean).join(', ');
 
     for(const [k, nombre, max] of [['casaDiasAnticipacion','Días hábiles de anticipación',30],['casaTopeMes','Tope de días desde casa',31],
@@ -10813,7 +10856,8 @@ async function tabControles(b){
     if(malos.length) return err('Correo no válido: '+esc(malos.join(', '))+'.');
     if(us){
       const existen = new Set(us.map(u=>u.usuario));
-      const nombrados = listaUsuariosCtl([val.manualUsuarios, val.casaAprobadores, val.aprobadoresSuplentes].join(','));
+      const nombrados = listaUsuariosCtl([val.manualUsuarios, val.casaAprobadores, val.aprobadoresSuplentes].join(','))
+        .concat(copiaLista.filter(x=>x.indexOf('@')<0));
       const noExisten = nombrados.filter(u=>!existen.has(u));
       if(noExisten.length) return err('Estos usuarios no existen: <b>'+esc(noExisten.join(', '))+'</b>. Escribe el usuario con el que entran al panel (Configuración → Usuarios).');
       const enciende = ['controlCelulares','controlManuales','controlCasa','controlDiferidos'].some(k=>val[k]==='true');
