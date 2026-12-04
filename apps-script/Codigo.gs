@@ -325,12 +325,7 @@ function mios(p) {
   });
   var misPermisos = leerPermisos().filter(function (x) {
     return String(x.empId) === String(emp.id);
-  }).map(function (x) {
-    if (!x.constancia) return x;
-    var c = {};
-    for (var k in x) if (x.hasOwnProperty(k) && k !== 'constancia') c[k] = x[k];
-    return c;
-  });
+  }).map(sinConstancia);
   // Y sus ausencias registradas: sin ellas, «Mis marcas» mostraría como falta
   // un día de vacaciones o de comisión.
   var misAusencias = leerAusencias().filter(function (x) {
@@ -1429,7 +1424,7 @@ function pedirPermiso(p) {
              x.tipo === tipo && x.estado === 'PENDIENTE';
     });
     if (yaHay.length) {
-      return { ok: true, duplicado: true, permiso: yaHay[0],
+      return { ok: true, duplicado: true, permiso: sinConstancia(yaHay[0]),
                aviso: 'Ya tienes una solicitud pendiente para ese día.' };
     }
 
@@ -1480,6 +1475,14 @@ function pedirPermiso(p) {
   }
 }
 
+/** Copia del permiso sin la constancia del celular: es para Administración, no para el celular. */
+function sinConstancia(x) {
+  if (!x || !x.constancia) return x;
+  var c = {};
+  for (var k in x) if (x.hasOwnProperty(k) && k !== 'constancia') c[k] = x[k];
+  return c;
+}
+
 /* «No pude marcar mi entrada» se pide solo con el DNI y NO se bloquea: es la salida
    de emergencia de quien cambió de celular o tiene mal el GPS. Queda constancia de
    desde qué celular, equipo y ubicación (la que el celular ya tenía leída) se pidió.
@@ -1506,8 +1509,8 @@ function constanciaCelular(emp, p) {
   else if (suyo) desde = exigir ? 'ALERTA: no es el celular vinculado de esta persona'
                                 : 'Desde un celular que no es el suyo (control de celular apagado)';
   else desde = 'Desde un celular sin vincular';
+  // Nunca el identificador del celular: basta con de quién es (o que no es de nadie).
   var partes = [desde];
-  if (cel) partes.push('celular ' + cel);
   if (p.equipo) partes.push('equipo: ' + String(p.equipo).slice(0, 80));
   var hay = function (v) { return v !== undefined && v !== null && v !== '' && isFinite(Number(v)); };
   // La distancia la declara el celular (el servidor no la recalcula): se dice así.
