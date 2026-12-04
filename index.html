@@ -3419,10 +3419,29 @@ function pedidoCompartido(clave, reciente, fn){
 }
 function quienPanel(){ return (ROL||'') + '|' + (USUARIO && USUARIO.usuario ? USUARIO.usuario : '') + '|' + (CLAVE ? 'clave' : ''); }
 
+/* Token de sesión: cambia al salir y con cada persona o rol. Una LECTURA que
+   vuelve con otro token ya no es de quien está mirando el panel y se descarta
+   (las escrituras sí se devuelven: ya ocurrieron). */
+let SESION_N = 0;
+function tokenSesion(){ return SESION_N + '|' + quienPanel() + '|' + (CLAVE || ''); }
+
+/* Una escritura cuenta al salir y al terminar: una lectura que salió mientras se
+   escribía tampoco se reutiliza. */
 async function api(accion, datos, opts){
+  const escribe = LECTURAS_API.indexOf(accion) < 0;
+  const ses = tokenSesion();
+  if(escribe) ESCRITURAS++;
+  try{
+    const r = await apiPedido(accion, datos, opts);
+    if(!escribe && ses !== tokenSesion()) return {ok:false, sesionCambiada:true, error:'La sesión cambió mientras llegaba la respuesta'};
+    return r;
+  }finally{
+    if(escribe) ESCRITURAS++;
+  }
+}
+async function apiPedido(accion, datos, opts){
   opts = opts || {};
   if(!hayServidor()) throw new Error('No hay servidor configurado');
-  if(LECTURAS_API.indexOf(accion) < 0) ESCRITURAS++;
   const cuerpo = Object.assign({accion}, datos||{});
   if(CLAVE) cuerpo.clave = CLAVE;
   if(USUARIO && CLAVE) cuerpo.usuario = USUARIO.usuario;
@@ -3621,10 +3640,14 @@ function sincronizarArranque(op){
   if(!hayServidor()) return Promise.resolve(false);
   return pedidoCompartido('arranque|' + quienPanel(), op && op.reciente, sincronizarArranqueAhora);
 }
+let ARR_N = 0, ARR_APLICADO = 0;
 async function sincronizarArranqueAhora(){
   if(!hayServidor()) return false;
+  const mio = ++ARR_N;
   const r = await api('arranque', {}, {timeout:20000});
   if(!r || !r.ok) return false;
+  if(mio < ARR_APLICADO) return true;     // ya se aplicó uno que salió después: este viene viejo
+  ARR_APLICADO = mio;
 
   // El padrón solo viene si hay clave. El celular que marca no lo recibe:
   // identifica preguntándole al servidor de a una persona.
@@ -3913,11 +3936,13 @@ async function refrescarPanel(forzar){
   PANEL_SYNC.corriendo = true;
   pintarEstadoSync();
   let error = '';
+  const ses = tokenSesion();
   try{
     await enviarCola();
     const sem = rangoReciente();
     // Con que uno de los dos responda, el servidor está: no es «sin conexión»
     const res = await Promise.allSettled([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)]);
+    if(ses !== tokenSesion()) return false;        // ya es otra sesión: nada de esto le corresponde
     const alguno = res.some(x=>x.status==='fulfilled' && x.value);
     if(alguno) PANEL_SYNC.ult = Date.now();
     else error = res.map(x=>x.status==='rejected' && x.reason ? x.reason.message : '').filter(Boolean)[0] || 'el servidor no devolvió datos';
@@ -7465,15 +7490,22 @@ const K_SESION = 'ca_sesion';
    vacío hasta que respondía el servidor. Se guarda en este equipo y se muestra al
    instante la próxima vez, con un aviso visible de que es lo guardado y de que se
    está actualizando; el aviso se va solo cuando llegó lo nuevo. Es de una persona
-   y un rol: si entra otra, se borra sin mostrarse. «Salir» también la borra. */
+   y un rol: si entra otra, se borra sin mostrarse. «Salir» también la borra.
+   Solo se guarda si se marcó «recordar sesión» en este equipo, dura 24 horas y no
+   lleva identificadores de celular (ni los vinculados ni los que esperan). */
 const K_FOTO = 'ca_panel_foto';
 const FOTO_MAX = 400000;          // caracteres: si no entra, no se guarda (el espacio es para la cola de marcas)
 let FOTO_T = 0;                   // hora de lo guardado que se está viendo; 0 = lo que se ve está al día
+const FOTO_VIDA = 24*3600000;
 function guardarFotoPanel(){
   if(!CLAVE) return;              // solo el panel; el celular que marca no la usa
   try{
+    let ses = null;
+    try{ ses = JSON.parse(localStorage.getItem(K_SESION) || 'null'); }catch(e){}
+    if(!ses || ses.clave !== CLAVE){ localStorage.removeItem(K_FOTO); return; }   // sin «recordar sesión», nada
     const desde = diaISO(hoyISO(), -42);
-    const txt = JSON.stringify({quien: quienPanel(), t: Date.now(), PERMISOS, ALERTAS, JEFES, NOTAS_PROG, DISP, CEL_PEND,
+    const alertas = ALERTAS.map(a=>{ const x = Object.assign({}, a); delete x.dispositivo; return x; });
+    const txt = JSON.stringify({quien: quienPanel(), t: Date.now(), PERMISOS, ALERTAS: alertas, JEFES, NOTAS_PROG,
       DISP_FILAS, BLOQ_FILAS, PROGRAMACION: PROGRAMACION.filter(p=>p.fecha >= desde)});
     if(txt.length > FOTO_MAX){ localStorage.removeItem(K_FOTO); return; }
     localStorage.setItem(K_FOTO, txt);
@@ -7482,13 +7514,13 @@ function guardarFotoPanel(){
 function restaurarFotoPanel(){
   let f = null;
   try{ f = JSON.parse(localStorage.getItem(K_FOTO) || 'null'); }catch(e){}
-  if(!f || f.quien !== quienPanel() || !(Date.now() - f.t < 7*86400000)){
+  if(!f || f.quien !== quienPanel() || !(Date.now() - f.t < FOTO_VIDA)){
     if(f){ try{ localStorage.removeItem(K_FOTO); }catch(e){} }
     if(FOTO_T){ PERMISOS = []; ALERTAS = []; JEFES = []; NOTAS_PROG = []; PROGRAMACION = []; DISP = {}; CEL_PEND = {}; FOTO_T = 0; }
     return false;
   }
   PERMISOS = f.PERMISOS || []; ALERTAS = f.ALERTAS || []; JEFES = f.JEFES || []; NOTAS_PROG = f.NOTAS_PROG || [];
-  PROGRAMACION = f.PROGRAMACION || []; DISP = f.DISP || {}; CEL_PEND = f.CEL_PEND || {};
+  PROGRAMACION = f.PROGRAMACION || [];
   DISP_FILAS = typeof f.DISP_FILAS === 'number' ? f.DISP_FILAS : null;
   if(typeof f.BLOQ_FILAS === 'number') BLOQ_FILAS = f.BLOQ_FILAS;
   FOTO_T = f.t;
@@ -7643,14 +7675,17 @@ function abrirAdmin(){
     const sem = rangoReciente();
     revisarServidor();
     PANEL_SYNC.corriendo = true;
+    const ses = tokenSesion();      // si se sale o entra otra persona, esta apertura ya no aplica nada
     Promise.all([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)])
-      .then(res=>{ if(res[0]||res[1]){ PANEL_SYNC.ult = Date.now(); PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; }
+      .then(res=>{ if(ses !== tokenSesion()) return;
+                   if(res[0]||res[1]){ PANEL_SYNC.ult = Date.now(); PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; }
                    else falloAlAbrir('el servidor no devolvió datos');
                    if(res[0] && res[1]) FOTO_T = 0; },
-            e=>{ falloAlAbrir((e && e.message) || 'sin respuesta'); })
-      .then(()=>{ PANEL_SYNC.corriendo = false; renderTab(); pintarFoto(); })
+            e=>{ if(ses !== tokenSesion()) return; falloAlAbrir((e && e.message) || 'sin respuesta'); })
+      .then(()=>{ if(ses !== tokenSesion()) return; PANEL_SYNC.corriendo = false; renderTab(); pintarFoto(); })
       // El inicio de operación llega con el arranque: recién ahí se sabe desde cuándo traer
-      .then(()=>{ const r = rangoSync();
+      .then(()=>{ if(ses !== tokenSesion()) return false;
+                  const r = rangoSync();
                   return r.desde < sem.desde ? sincronizarMarcajes(r.desde, diaISO(sem.desde, -1)) : false; })
       .then(ok=>{ if(ok) renderTab(); })
       .catch(()=>{ /* el panel sigue con lo local */ });
@@ -7659,6 +7694,8 @@ function abrirAdmin(){
 $('#btnExit').addEventListener('click', ()=>{
   ROL='admin'; CLAVE=''; USUARIO=null;   // al salir se olvidan rol y clave: la próxima vez se vuelve a pedir
   olvidarSesion();
+  SESION_N++;                                   // lo que vuelva de antes ya no se aplica
+  PANEL_SYNC.ult = 0; PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; PANEL_SYNC.corriendo = false;
   FOTO_T = 0; pintarFoto();
   for(const k in EN_CURSO) delete EN_CURSO[k];
   $$('#adTabs .tab').forEach(t=>t.classList.remove('hidden'));
