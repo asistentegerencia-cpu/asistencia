@@ -9518,7 +9518,8 @@ function tabPermisos(b){
       '<td class="tc-wide" data-l="Motivo" style="white-space:normal;min-width:180px">'+esc(motivoSinMarca(p))+
         (p.adjunto ? '<div><a href="'+esc(p.adjunto)+'" target="_blank" rel="noopener" style="font-size:13px;font-weight:700;color:var(--navy)">'+ico('clip')+' Ver certificado</a></div>' : '')+
         (p.constancia ? '<div style="font-size:11.5px;line-height:1.4;margin-top:3px;'+
-          (/^ALERTA/.test(p.constancia) ? 'color:var(--danger);font-weight:700' : 'color:var(--muted)')+'">'+esc(p.constancia)+'</div>' : '')+
+          (/^ALERTA/.test(p.constancia) ? 'color:var(--danger);font-weight:700' :
+           /^AVISO/.test(p.constancia) ? 'color:var(--warn-text);font-weight:700' : 'color:var(--muted)')+'">'+esc(p.constancia)+'</div>' : '')+
         (t.id==='VACACIONES' && saldoVac(EMP.find(e=>e.id===p.empId)||{}) ?
           '<div style="font-size:11.5px;color:var(--muted)">Saldo: '+saldoVac(EMP.find(e=>e.id===p.empId)).saldo+' días</div>' : '')+'</td>'+
       '<td class="tc-wide" data-l="Estado">'+(p.estado==='PENDIENTE' && p.vistoJefe ? '<span class="tag tag-ok" style="margin-bottom:4px">VISTO JEFE</span><br>' :

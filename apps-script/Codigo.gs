@@ -1482,27 +1482,31 @@ function pedirPermiso(p) {
 
 /* «No pude marcar mi entrada» se pide solo con el DNI y NO se bloquea: es la salida
    de emergencia de quien cambió de celular o tiene mal el GPS. Queda constancia de
-   desde qué celular, equipo y ubicación (la que el celular ya tenía leída) se pidió
-   y, si el celular no es el vinculado de esa persona o no vino ninguno, empieza con
-   ALERTA para Administración (en la solicitud y en el correo). Solo lee. */
+   desde qué celular, equipo y ubicación (la que el celular ya tenía leída) se pidió.
+   ALERTA (arriba en el correo, en rojo en el panel) solo cuando de verdad lo es: el
+   celular está vinculado a OTRA persona, o no es el suyo con el control de celular
+   encendido. Una app sin actualizar (no manda el celular) va como AVISO. Solo lee. */
 function constanciaCelular(emp, p) {
   var cel = String(p.deviceId || '').slice(0, 60);
   var devs = {};
   try { devs = leerDispositivos(); } catch (e) { devs = {}; }
+  var exigir = false;
+  try { exigir = String(leerConfig().exigirDispositivo) === 'true'; } catch (e) { exigir = false; }
   var suyo = devs[emp.id] || '';
-  var alerta = '';
-  if (!cel) alerta = 'ALERTA: pedido sin identificador de celular (app antigua o datos del navegador borrados)';
-  else if (cel !== suyo) {
-    var dueno = '';
-    for (var id in devs) if (devs.hasOwnProperty(id) && id !== emp.id && devs[id] === cel) dueno = id;
-    if (dueno) {
-      var nom = dueno;
-      leerPersonal().forEach(function (e) { if (e.id === dueno) nom = e.nombre; });
-      alerta = 'ALERTA: el celular está vinculado a ' + nom;
-    } else if (!suyo) alerta = 'ALERTA: esta persona no tiene celular vinculado';
-    else alerta = 'ALERTA: no es el celular vinculado de esta persona';
+  var dueno = '';
+  if (cel) for (var id in devs) if (devs.hasOwnProperty(id) && id !== emp.id && devs[id] === cel) dueno = id;
+  var desde;
+  if (!cel) desde = 'AVISO: app sin actualizar (no mandó el celular)';
+  else if (dueno) {
+    var nom = dueno;
+    try { leerPersonal().forEach(function (e) { if (e.id === dueno) nom = e.nombre; }); } catch (e) { }
+    desde = 'ALERTA: el celular está vinculado a ' + nom;
   }
-  var partes = [alerta || 'Desde su celular vinculado'];
+  else if (cel === suyo) desde = 'Desde su celular vinculado';
+  else if (suyo) desde = exigir ? 'ALERTA: no es el celular vinculado de esta persona'
+                                : 'Desde un celular que no es el suyo (control de celular apagado)';
+  else desde = 'Desde un celular sin vincular';
+  var partes = [desde];
   if (cel) partes.push('celular ' + cel);
   if (p.equipo) partes.push('equipo: ' + String(p.equipo).slice(0, 80));
   var hay = function (v) { return v !== undefined && v !== null && v !== '' && isFinite(Number(v)); };
