@@ -3768,8 +3768,30 @@ function cfgAMedias(){
   if(TAB !== 'cfg') return false;
   if(document.querySelector('#cSaveBar.sucio')) return true;
   const ae = document.activeElement;
-  return !!(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.closest('#adBody'));
+  // El buscador de Personal no es algo a medio editar: lo buscado queda en PER_BUS
+  return !!(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.closest('#adBody') && ae.id !== 'pBus');
 }
+/* Repinta lo que llegó al abrir el panel sin quitarle el foco a quien escribe en el
+   buscador de Personal. */
+function repintarAlCargar(){
+  const enBuscador = !!(document.activeElement && document.activeElement.id === 'pBus');
+  renderTab();
+  const n = enBuscador && $('#pBus');
+  if(n){ n.focus(); const L = n.value.length; try{ n.setSelectionRange(L,L); }catch(e){} }
+}
+/* Huella de lo que el formulario de Configuración vuelve a escribir y que manda el
+   servidor. Si cambia entre que se pintó el formulario y se pulsa Guardar, es que
+   llegó otra configuración y el formulario tiene la vieja. */
+const CLAVES_FORM_CFG = ['turnos','lat','lng','radio','sedesExtra','nombreSedePrincipal','gpsModo','tolerancia',
+  'refrigerioMin','refrigerioDesdeMin','umbralGrave','empresa','sigla','inicioOperacion','exigirDispositivo',
+  'correoAlertas','whatsappSoporte','resumenPara'];
+function firmaValor(v){
+  if(v === null || v === undefined) return '';
+  if(Array.isArray(v)) return '['+v.map(firmaValor).join(',')+']';
+  if(typeof v === 'object') return '{'+Object.keys(v).sort().map(k=>k+':'+firmaValor(v[k])).join(',')+'}';
+  return String(v);
+}
+function firmaCfg(){ return CLAVES_FORM_CFG.map(k=>k+'='+firmaValor(CFG[k])).join('|'); }
 async function refrescarPanel(forzar){
   if(!hayServidor() || PANEL_SYNC.corriendo) return false;
   PANEL_SYNC.corriendo = true;
@@ -7267,11 +7289,11 @@ function abrirAdmin(){
       .then(res=>{ if(res[0]||res[1]){ PANEL_SYNC.ult = Date.now(); PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; }
                    else falloAlAbrir('el servidor no devolvió datos'); },
             e=>{ falloAlAbrir((e && e.message) || 'sin respuesta'); })
-      .then(()=>{ PANEL_SYNC.corriendo = false; if(cfgAMedias()) pintarEstadoSync(); else renderTab(); })
+      .then(()=>{ PANEL_SYNC.corriendo = false; if(cfgAMedias()) pintarEstadoSync(); else repintarAlCargar(); })
       // El inicio de operación llega con el arranque: recién ahí se sabe desde cuándo traer
       .then(()=>{ const r = rangoSync();
                   return r.desde < sem.desde ? sincronizarMarcajes(r.desde, diaISO(sem.desde, -1)) : false; })
-      .then(ok=>{ if(ok && !cfgAMedias()) renderTab(); })
+      .then(ok=>{ if(ok && !cfgAMedias()) repintarAlCargar(); })
       .catch(()=>{ /* el panel sigue con lo local */ });
   }
 }
@@ -10785,6 +10807,7 @@ function tabPersonal(b){
 }
 
 function tabCfg(b){
+  let firmaPintada = firmaCfg();      // la configuración con la que se pinta este formulario
   b.innerHTML = avisoUbicacion() +
   (CFG.modoRecepcion
     ? '<div class="alert alert-ok" style="margin-bottom:16px">🏢 <b>Modo recepción activo.</b> '+
@@ -11066,8 +11089,27 @@ function tabCfg(b){
       x[f] = (f==='nombre') ? inp.value.trim() : (inp.value.trim()==='' ? null : +inp.value);
     });
   };
+  /* Si mientras el formulario estaba abierto llegó otra configuración del servidor
+     (no se repintó para no borrar lo que se escribía), guardar ahora subiría encima
+     la vieja sin que nadie lo note. Se avisa y se ofrece recargar. true = detenerse. */
+  const cfgCambioDesdeQueSePinto = ()=>{
+    const ahora = firmaCfg();
+    if(ahora === firmaPintada) return false;
+    if(confirm('La configuración cambió en el servidor después de abrir este formulario '+
+               '(alguien la guardó desde otro equipo).\n\n'+
+               'Aceptar: recargar el formulario con lo del servidor. Se pierde lo que escribiste aquí.\n'+
+               'Cancelar: seguir aquí sin guardar. Si vuelves a pulsar, lo de este formulario reemplaza lo del servidor.')){
+      renderTab();
+      toast('Formulario recargado con la configuración del servidor');
+    } else {
+      firmaPintada = ahora;
+      toast('No se guardó. Revisa el formulario antes de volver a guardar');
+    }
+    return true;
+  };
   const addS = $('#cSedAdd');
   if(addS) addS.onclick = ()=>{
+    if(cfgCambioDesdeQueSePinto()) return;
     CFG.sedesExtra = sedesExtra();
     leerSedes();
     CFG.sedesExtra.push({id:'S'+Date.now().toString(36).toUpperCase(), nombre:'Nueva sede', lat:null, lng:null, radio:300});
@@ -11077,6 +11119,7 @@ function tabCfg(b){
     const x = CFG.sedesExtra[+bt.dataset.i];
     const usan = EMP.filter(e=>e.sede===x.id).length;
     if(!confirm('Quitar la sede «'+(x.nombre||'')+'».'+(usan?'\n\n'+usan+' colaborador(es) la tienen asignada y pasarán a la sede principal.':'')+'\n\n¿Continuar?')) return;
+    if(cfgCambioDesdeQueSePinto()) return;
     leerSedes();
     CFG.sedesExtra.splice(+bt.dataset.i, 1);
     saveCfg(); renderTab();
@@ -11107,6 +11150,7 @@ function tabCfg(b){
   };
 
   $('#cSave').onclick = ()=>{
+    if(cfgCambioDesdeQueSePinto()) return;
     $$('.tI').forEach(inp=>{
       const t=CFG.turnos[+inp.dataset.i], f=inp.dataset.f;
       // Los dos son sí/no. Guardar el texto '0' lo dejaba en "sí", porque '0' cuenta como verdadero
