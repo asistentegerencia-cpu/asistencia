@@ -171,6 +171,10 @@ function manejar(e, p) {
   } catch (err) {
     r = { ok: false, error: String((err && err.message) || err) };
   }
+  // Quien escribe borra la memoria ANTES de escribir; un pedido que leyó la hoja
+  // mientras tanto pudo dejar en ella lo de antes por 15 minutos. Se borra otra vez
+  // al terminar (solo los pedidos que escribieron: marcar no pasa por aquí).
+  if (MEMO_ESCRIBE_) olvidar();
   return responder(r, callback);
 }
 
@@ -751,7 +755,7 @@ var MEMO_SEG = 900;   // quince minutos: lo escrito desde la app la borra al ins
                       // «calentar» (cada 10 min, desde GitHub) la renueva antes de que venza
 var MEMO_ = {};                  // dentro de una misma ejecución, para no repetir
 var MEMO_ESCRIBE_ = false;       // esta ejecución escribe: no deja nada en la memoria compartida
-var MEMO_CLAVES = ['memo_cfg', 'memo_emp', 'memo_pro', 'memo_per', 'memo_jef', 'memo_usu'];
+var MEMO_CLAVES = ['memo_cfg', 'memo_emp', 'memo_pro', 'memo_per', 'memo_jef', 'memo_usu', 'memo_aus', 'memo_not'];
 
 function memo(clave, calcular) {
   if (MEMO_.hasOwnProperty(clave)) return MEMO_[clave];
@@ -760,7 +764,7 @@ function memo(clave, calcular) {
   try { cache = CacheService.getScriptCache(); } catch (e) { cache = null; }
   if (cache) {
     var guardado = null;
-    try { guardado = cache.get(clave); } catch (e) { guardado = null; }
+    try { guardado = leerMemoria(cache, clave); } catch (e) { guardado = null; }
     if (guardado) {
       try { return (MEMO_[clave] = JSON.parse(guardado)); } catch (e) { /* mal guardado: se recalcula */ }
     }
@@ -772,8 +776,42 @@ function memo(clave, calcular) {
   // velocidad, no puede ser el motivo de que algo falle.
   // Quien escribe lee ANTES de escribir: si dejara eso en la memoria compartida,
   // los demás verían durante cinco minutos la hoja sin lo que acaba de escribir.
-  if (cache && !MEMO_ESCRIBE_) { try { cache.put(clave, JSON.stringify(valor), MEMO_SEG); } catch (e) { } }
+  if (cache && !MEMO_ESCRIBE_) { try { guardarMemoria(cache, clave, JSON.stringify(valor)); } catch (e) { } }
   return valor;
+}
+
+/* Una clave de la memoria admite 100 KB. La programación de horarios ocupa unos
+   200 bytes por turno y pasa de eso en pocas semanas: desde ahí no entraba, y cada
+   marca, cada «mis marcas» y cada arranque del panel volvían a leer la hoja.
+   Lo que no entra se guarda en trozos con una misma marca; si al leer falta uno o
+   alguno es de otra tanda (dos pedidos guardando a la vez), se lee la hoja.
+   Borrar la clave principal (olvidar) basta: los trozos sin ella no se leen. */
+var MEMO_TROZO = 30000;          // caracteres: aun con tildes y símbolos queda bajo 100 KB
+var MEMO_MAX_TROZOS = 12;
+
+function guardarMemoria(cache, clave, texto) {
+  if (texto.length <= MEMO_TROZO) { cache.put(clave, texto, MEMO_SEG); return; }
+  var n = Math.ceil(texto.length / MEMO_TROZO);
+  if (n > MEMO_MAX_TROZOS) return;                       // demasiado grande: sin memoria, como antes
+  var marca = String(new Date().getTime()) + String(Math.random()).slice(2, 8), partes = {};
+  for (var i = 0; i < n; i++) partes[clave + '_t' + i] = marca + '|' + texto.slice(i * MEMO_TROZO, (i + 1) * MEMO_TROZO);
+  cache.putAll(partes, MEMO_SEG);
+  cache.put(clave, 'TROZOS|' + n + '|' + marca, MEMO_SEG);   // la principal al final
+}
+
+function leerMemoria(cache, clave) {
+  var v = cache.get(clave);
+  if (!v || v.indexOf('TROZOS|') !== 0) return v;
+  var d = v.split('|'), n = Number(d[1]), marca = d[2], ks = [];
+  if (!(n > 0) || n > MEMO_MAX_TROZOS || !marca) return null;
+  for (var i = 0; i < n; i++) ks.push(clave + '_t' + i);
+  var hay = cache.getAll(ks) || {}, out = '';
+  for (var j = 0; j < n; j++) {
+    var t = hay[ks[j]];
+    if (!t || t.indexOf(marca + '|') !== 0) return null;
+    out += t.slice(marca.length + 1);
+  }
+  return out;
 }
 
 /** Se llama al escribir cualquier cosa: la próxima lectura vuelve a la hoja. */
@@ -846,13 +884,14 @@ function calentar(p) {
   cache.put('calentado', '1', 60);
   var ver = cache.get('memo_ver');
   var fuentes = { memo_cfg: leerConfigDeHoja, memo_emp: leerPersonalDeHoja, memo_pro: leerProgramacionDeHoja,
-                  memo_per: leerPermisosDeHoja, memo_jef: leerJefesDeHoja, memo_usu: leerUsuariosDeHoja };
+                  memo_per: leerPermisosDeHoja, memo_jef: leerJefesDeHoja, memo_usu: leerUsuariosDeHoja,
+                  memo_aus: leerAusenciasDeHoja, memo_not: leerNotasProgDeHoja };
   var t0 = new Date().getTime(), hechos = 0;
   for (var k in fuentes) {
     try {
       var v = fuentes[k]();
       if (cache.get('memo_ver') !== ver) return { ok: true, interrumpido: true, calentados: hechos };
-      cache.put(k, JSON.stringify(v), MEMO_SEG);
+      guardarMemoria(cache, k, JSON.stringify(v));
       hechos++;
     } catch (e) { /* una que no entre en memoria no impide las demás */ }
   }
@@ -910,7 +949,11 @@ function leerPersonalDeHoja() {
     });
 }
 
-function leerAusencias() {
+/* Por la memoria: solo se escriben desde instalar() y guardarAusencia(), y las
+   dos llaman a olvidar(). Una edición a mano en la hoja tarda hasta 15 minutos. */
+function leerAusencias() { return memo('memo_aus', leerAusenciasDeHoja); }
+
+function leerAusenciasDeHoja() {
   return filas(HOJA.aus, COLS.aus)
     .filter(function (f) { return f.id; })
     .map(function (f) {
@@ -957,13 +1000,15 @@ function arranque(rol, p) {
   if (rol === 'admin' || rol === 'vista') {
     r.emp = leerPersonal();
     r.aus = leerAusencias();
-    r.dispositivos = leerDispositivos();
+    // Una sola lectura de Dispositivos para el mapa y el total de filas (antes eran dos)
+    var filasDev = filas(HOJA.dev, COLS.dev);
+    r.dispositivos = leerDispositivos(filasDev);
     // v27: los celulares nuevos que esperan aprobación, {empId: {pend, desde}}
     if (controlActivo(cfg, 'controlCelulares')) r.celularesPendientes = celularesPendientes();
     // leerDispositivos devuelve un mapa por persona, así que una fila repetida se
     // perdería sin que nadie la viera. Se manda también el total de filas: si no
     // cuadra con el número de personas, el panel lo avisa.
-    try { r.dispositivosFilas = filas(HOJA.dev, COLS.dev).length; } catch (e) { r.dispositivosFilas = null; }
+    r.dispositivosFilas = filasDev.length;
     r.alertas = leerAlertas(60);
     r.bloqueosFilas = contarBloqueos();
     r.permisos = leerPermisos();
@@ -1051,8 +1096,11 @@ function leerProgramacionDeHoja() {
   });
 }
 
-/** Las notas al pie del horario, todas. Son pocas: una semana tiene tres o cuatro. */
-function leerNotasProg() {
+/** Las notas al pie del horario, todas. Son pocas: una semana tiene tres o cuatro.
+    Por la memoria: solo las escribe guardarNotasProg(), que llama a olvidar(). */
+function leerNotasProg() { return memo('memo_not', leerNotasProgDeHoja); }
+
+function leerNotasProgDeHoja() {
   var out;
   try { out = filas(HOJA.not, COLS.not); } catch (e) { return []; }
   return out.filter(function (f) { return f.semana && String(f.texto || '').trim(); })
@@ -2391,9 +2439,9 @@ function avisarJefes(emp, tipo, fecha, motivo) {
   });
 }
 
-function leerDispositivos() {
+function leerDispositivos(yaLeidas) {
   var m = {};
-  filas(HOJA.dev, COLS.dev).forEach(function (f) {
+  (yaLeidas || filas(HOJA.dev, COLS.dev)).forEach(function (f) {
     if (f.emp_id) m[String(f.emp_id)] = String(f.dispositivo || '');
   });
   return m;

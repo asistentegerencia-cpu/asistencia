@@ -623,6 +623,7 @@ function ico(n, extra){
   </div>
   </div>
   <div id="srvAviso" class="hidden" style="max-width:1200px;margin:14px auto 0;padding:0 16px"></div>
+  <div id="panelGuardado" class="hidden" style="max-width:1200px;margin:14px auto 0;padding:0 16px"></div>
   <div class="apanel"><h1 class="ptitle" id="adPageTitle">Hoy</h1><div id="adBody"></div></div>
 </div>
 
@@ -3394,9 +3395,34 @@ function jsonp(url, ms){
 let CLAVE = '';
 let USUARIO = null;                    // {usuario, nombre} si entró con su usuario propio
 
+/* Pedidos de lectura compartidos. Dos pedidos iguales al mismo tiempo (por
+   ejemplo, abrir el panel en Configuración, que pide el arranque por su cuenta)
+   esperan la misma respuesta en vez de salir dos veces. Y quien lo pida con
+   «reciente» reutiliza uno que terminó hace menos de ese tiempo. Nunca se
+   reutiliza un pedido que salió antes de la última escritura de este equipo:
+   cualquier acción que no esté en LECTURAS_API cuenta como escritura. */
+const LECTURAS_API = ['arranque','reporte','ping','entrar','identificar','mios','manuales','usuarios','celulares','bloqueos'];
+let ESCRITURAS = 0;               // cuántas escrituras salieron de este equipo (no la hora: dos pueden empatar)
+const EN_CURSO = {};
+function pedidoCompartido(clave, reciente, fn){
+  const v = EN_CURSO[clave], ahora = Date.now();
+  if(v && v.escr === ESCRITURAS){
+    if(!v.fin) return v.p;
+    if(reciente && v.ok && ahora - v.fin < reciente) return Promise.resolve(true);
+  }
+  const x = {escr: ESCRITURAS, fin: 0, ok: false, p: null};
+  x.p = Promise.resolve().then(fn).then(
+    r=>{ x.fin = Date.now(); x.ok = !!r; return r; },
+    e=>{ x.fin = Date.now(); if(EN_CURSO[clave] === x) delete EN_CURSO[clave]; throw e; });
+  EN_CURSO[clave] = x;
+  return x.p;
+}
+function quienPanel(){ return (ROL||'') + '|' + (USUARIO && USUARIO.usuario ? USUARIO.usuario : '') + '|' + (CLAVE ? 'clave' : ''); }
+
 async function api(accion, datos, opts){
   opts = opts || {};
   if(!hayServidor()) throw new Error('No hay servidor configurado');
+  if(LECTURAS_API.indexOf(accion) < 0) ESCRITURAS++;
   const cuerpo = Object.assign({accion}, datos||{});
   if(CLAVE) cuerpo.clave = CLAVE;
   if(USUARIO && CLAVE) cuerpo.usuario = USUARIO.usuario;
@@ -3563,7 +3589,9 @@ function enviarBloqueo(datos){
     const corte = setTimeout(()=>ctrl.abort(), 15000);
     fetch(CFG.apiUrl, {method:'POST', body:JSON.stringify(Object.assign({accion:'bloqueo'}, datos)),
                        redirect:'follow', signal:ctrl.signal})
-      .then(()=>clearTimeout(corte), ()=>clearTimeout(corte));
+      .then(r=>r.json())                    // se lee y se descarta: solo informa
+      .catch(()=>{})
+      .then(()=>clearTimeout(corte));
   }catch(e){ /* solo informa */ }
 }
 /* El botón de entrada quedó bloqueado por la ubicación (ya sin afinar): un aviso
@@ -3624,7 +3652,11 @@ async function enviarCola(){
 }
 
 /* Trae del servidor el padrón, la configuración y las ausencias. */
-async function sincronizarArranque(){
+function sincronizarArranque(op){
+  if(!hayServidor()) return Promise.resolve(false);
+  return pedidoCompartido('arranque|' + quienPanel(), op && op.reciente, sincronizarArranqueAhora);
+}
+async function sincronizarArranqueAhora(){
   if(!hayServidor()) return false;
   const r = await api('arranque', {}, {timeout:20000});
   if(!r || !r.ok) return false;
@@ -3662,6 +3694,7 @@ async function sincronizarArranque(){
     if(CFG.lat!==DEF_CFG.lat || CFG.lng!==DEF_CFG.lng) CFG.ubicacionOk = true;
     saveCfg();
   }
+  guardarFotoPanel();
   return true;
 }
 
@@ -3923,6 +3956,7 @@ async function refrescarPanel(forzar){
     const res = await Promise.allSettled([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)]);
     const alguno = res.some(x=>x.status==='fulfilled' && x.value);
     if(alguno) PANEL_SYNC.ult = Date.now();
+    if(res.every(x=>x.status==='fulfilled' && x.value)) FOTO_T = 0;
     else error = res.map(x=>x.status==='rejected' && x.reason ? x.reason.message : '').filter(Boolean)[0] || 'el servidor no devolvió datos';
   }catch(e){
     error = (e && e.message) || 'sin respuesta';
@@ -3955,6 +3989,7 @@ function falloAlAbrir(msg){
   setTimeout(()=>{ PANEL_SYNC.reintentando = false; if(panelVisible()) refrescarPanel(false); else PANEL_SYNC.error = msg; }, 15000);
 }
 function pintarEstadoSync(){
+  pintarFoto();
   const t = $('#rHoyT'); if(t) t.textContent = textoEstadoSync();
   const b = $('#rHoy');  if(b) b.title = PANEL_SYNC.error ? 'No se pudo actualizar: '+PANEL_SYNC.error : 'Traer lo último del servidor';
 }
@@ -3973,7 +4008,10 @@ function rangoReciente(){
 }
 
 /* Trae los marcajes del rango y los deja como única verdad para ese periodo. */
-async function sincronizarMarcajes(desde, hasta){
+function sincronizarMarcajes(desde, hasta){
+  return pedidoCompartido('reporte|' + desde + '|' + hasta + '|' + quienPanel(), 0, ()=>sincronizarMarcajesAhora(desde, hasta));
+}
+async function sincronizarMarcajesAhora(desde, hasta){
   if(desde > hasta){ const r = rangoSync(); desde = r.desde; hasta = r.hasta; }
   if(!hayServidor()) return false;
   const r = await api('reporte', {desde, hasta}, {timeout:30000});
@@ -7460,10 +7498,56 @@ const puedeResolverPermisos = ()=> !soloVista() || !!(USUARIO && USUARIO.aprueba
    Es opcional, dura 30 días y "Salir" la borra. Se guarda la clave en este
    navegador: por eso conviene usarla con la clave de solo vista. */
 const K_SESION = 'ca_sesion';
+
+/* Instantánea del panel. Lo que trae el arranque (permisos, horarios, alertas,
+   jefes, notas, celulares) vivía solo en memoria: al abrir, el panel quedaba
+   vacío hasta que respondía el servidor. Se guarda en este equipo y se muestra al
+   instante la próxima vez, con un aviso visible de que es lo guardado y de que se
+   está actualizando; el aviso se va solo cuando llegó lo nuevo. Es de una persona
+   y un rol: si entra otra, se borra sin mostrarse. «Salir» también la borra. */
+const K_FOTO = 'ca_panel_foto';
+const FOTO_MAX = 400000;          // caracteres: si no entra, no se guarda (el espacio es para la cola de marcas)
+let FOTO_T = 0;                   // hora de lo guardado que se está viendo; 0 = lo que se ve está al día
+function guardarFotoPanel(){
+  if(!CLAVE) return;              // solo el panel; el celular que marca no la usa
+  try{
+    const desde = diaISO(hoyISO(), -42);
+    const txt = JSON.stringify({quien: quienPanel(), t: Date.now(), PERMISOS, ALERTAS, JEFES, NOTAS_PROG, DISP, CEL_PEND,
+      DISP_FILAS, BLOQ_FILAS, PROGRAMACION: PROGRAMACION.filter(p=>p.fecha >= desde)});
+    if(txt.length > FOTO_MAX){ localStorage.removeItem(K_FOTO); return; }
+    localStorage.setItem(K_FOTO, txt);
+  }catch(e){ try{ localStorage.removeItem(K_FOTO); }catch(e2){} }
+}
+function restaurarFotoPanel(){
+  let f = null;
+  try{ f = JSON.parse(localStorage.getItem(K_FOTO) || 'null'); }catch(e){}
+  if(!f || f.quien !== quienPanel() || !(Date.now() - f.t < 7*86400000)){
+    if(f){ try{ localStorage.removeItem(K_FOTO); }catch(e){} }
+    if(FOTO_T){ PERMISOS = []; ALERTAS = []; JEFES = []; NOTAS_PROG = []; PROGRAMACION = []; DISP = {}; CEL_PEND = {}; FOTO_T = 0; }
+    return false;
+  }
+  PERMISOS = f.PERMISOS || []; ALERTAS = f.ALERTAS || []; JEFES = f.JEFES || []; NOTAS_PROG = f.NOTAS_PROG || [];
+  PROGRAMACION = f.PROGRAMACION || []; DISP = f.DISP || {}; CEL_PEND = f.CEL_PEND || {};
+  DISP_FILAS = typeof f.DISP_FILAS === 'number' ? f.DISP_FILAS : null;
+  if(typeof f.BLOQ_FILAS === 'number') BLOQ_FILAS = f.BLOQ_FILAS;
+  FOTO_T = f.t;
+  return true;
+}
+function pintarFoto(){
+  const box = $('#panelGuardado'); if(!box) return;
+  if(!FOTO_T){ box.classList.add('hidden'); box.innerHTML = ''; return; }
+  const d = new Date(FOTO_T);
+  const cuando = (hoyISO(d) === hoyISO() ? 'hoy' : 'el ' + fechaCorta(hoyISO(d))) + ' a las ' + hhmm(d);
+  const estado = PANEL_SYNC.error ? 'no se pudo actualizar (' + PANEL_SYNC.error + ')'
+               : PANEL_SYNC.reintentando ? 'el servidor no respondió, reintentando…' : 'actualizando…';
+  box.classList.remove('hidden');
+  box.innerHTML = '<div class="alert alert-warn" style="margin:0;text-align:left">Estás viendo lo guardado en este equipo ' +
+    esc(cuando) + '. <b>' + esc(estado) + '</b></div>';
+}
 function recordarSesion(clave, rol){
   try{ localStorage.setItem(K_SESION, JSON.stringify({clave, rol, usuario: USUARIO, hasta: Date.now() + 30*86400000})); }catch(e){}
 }
-function olvidarSesion(){ try{ localStorage.removeItem(K_SESION); }catch(e){} }
+function olvidarSesion(){ try{ localStorage.removeItem(K_SESION); localStorage.removeItem(K_FOTO); }catch(e){} }
 function restaurarSesion(){
   let ses = null;
   try{ ses = JSON.parse(localStorage.getItem(K_SESION) || 'null'); }catch(e){}
@@ -7583,6 +7667,9 @@ function abrirAdmin(){
     TAB='hoy';
     $$('#adTabs .tab').forEach(x=>x.classList.toggle('on', x.dataset.tab==='hoy'));
   }
+  // Lo guardado la última vez, al instante y avisado, mientras llega lo nuevo
+  if(hayServidor() && !PANEL_SYNC.ult) restaurarFotoPanel();
+  pintarFoto();
   renderTab();
 
   // Al abrir el panel se trae lo del servidor: administración siempre ve lo último.
@@ -7597,9 +7684,10 @@ function abrirAdmin(){
     PANEL_SYNC.corriendo = true;
     Promise.all([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)])
       .then(res=>{ if(res[0]||res[1]){ PANEL_SYNC.ult = Date.now(); PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; }
+                   if(res[0] && res[1]) FOTO_T = 0;
                    else falloAlAbrir('el servidor no devolvió datos'); },
             e=>{ falloAlAbrir((e && e.message) || 'sin respuesta'); })
-      .then(()=>{ PANEL_SYNC.corriendo = false; renderTab(); })
+      .then(()=>{ PANEL_SYNC.corriendo = false; renderTab(); pintarFoto(); })
       // El inicio de operación llega con el arranque: recién ahí se sabe desde cuándo traer
       .then(()=>{ const r = rangoSync();
                   return r.desde < sem.desde ? sincronizarMarcajes(r.desde, diaISO(sem.desde, -1)) : false; })
@@ -7610,6 +7698,8 @@ function abrirAdmin(){
 $('#btnExit').addEventListener('click', ()=>{
   ROL='admin'; CLAVE=''; USUARIO=null;   // al salir se olvidan rol y clave: la próxima vez se vuelve a pedir
   olvidarSesion();
+  FOTO_T = 0; pintarFoto();
+  for(const k in EN_CURSO) delete EN_CURSO[k];
   $$('#adTabs .tab').forEach(t=>t.classList.remove('hidden'));
   $('#appAdmin').classList.add('hidden');
   $('#appMarcaje').classList.remove('hidden');
@@ -10877,7 +10967,7 @@ async function tabControles(b){
   b.innerHTML = '<div class="cfg"><h3>Controles de marcas</h3><p style="color:var(--muted)">Cargando…</p></div>';
   let us = null;
   // Lo último del servidor (los interruptores) y los usuarios, para avisar a quién falta vincular
-  try{ await sincronizarArranque(); }catch(e){}
+  try{ await sincronizarArranque({reciente: 5000}); }catch(e){}
   try{ const r = await api('usuarios', {}, {timeout:20000}); if(r && r.ok) us = r.usuarios || []; }catch(e){}
   if(TAB !== 'cfg' || CFG_SEC !== 'controles' || !b.isConnected) return;
   const viejo = VERSIONES.servidor !== null && VERSIONES.servidor < 27;
