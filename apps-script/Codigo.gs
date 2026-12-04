@@ -1823,12 +1823,33 @@ function guardarAdjunto(emp, fecha, dataUrl) {
   if (!m) throw new Error('El archivo debe ser una foto (JPG o PNG).');
   var bytes = Utilities.base64Decode(m[2]);
   if (bytes.length > 6 * 1024 * 1024) throw new Error('La foto pesa demasiado.');
-  var carpetas = DriveApp.getFoldersByName(CARPETA_CERT);
-  var carpeta = carpetas.hasNext() ? carpetas.next() : DriveApp.createFolder(CARPETA_CERT);
+  var carpeta = carpetaCertificados();
   var ext = m[1] === 'image/png' ? 'png' : (m[1] === 'image/webp' ? 'webp' : 'jpg');
   var nombre = fecha + ' ' + emp.nombre + ' (' + emp.id + ').' + ext;
   var archivo = carpeta.createFile(Utilities.newBlob(bytes, m[1], nombre));
   return archivo.getUrl();
+}
+
+/* La carpeta de certificados. Su id queda guardado en las propiedades del script,
+   así que buscarla o crearla pasa una sola vez en la vida del sistema. Esa vez se
+   hace bajo un candado corto (solo buscar o crear la carpeta, nunca la subida):
+   sin él, dos certificados a la vez podían crear dos carpetas con el mismo nombre. */
+function carpetaCertificados() {
+  var props = PropertiesService.getScriptProperties();
+  var id = props.getProperty('carpetaCertificados');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) { /* la borraron: se busca otra vez */ } }
+  var lock = null;
+  try { lock = LockService.getDocumentLock(); } catch (e) { lock = null; }
+  if (!lock) lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var otra = props.getProperty('carpetaCertificados');
+    if (otra && otra !== id) { try { return DriveApp.getFolderById(otra); } catch (e) { } }
+    var carpetas = DriveApp.getFoldersByName(CARPETA_CERT);
+    var carpeta = carpetas.hasNext() ? carpetas.next() : DriveApp.createFolder(CARPETA_CERT);
+    try { props.setProperty('carpetaCertificados', carpeta.getId()); } catch (e) { }
+    return carpeta;
+  } finally { lock.releaseLock(); }
 }
 
 /** Ejecútala una vez desde el editor para conceder el permiso de Drive. */
