@@ -1813,6 +1813,8 @@ function fotoInvalida(dataUrl) {
   var m = String(dataUrl).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
   if (!m) return 'El archivo debe ser una foto (JPG o PNG).';
   if (Math.floor(m[2].length * 3 / 4) > 6 * 1024 * 1024) return 'La foto pesa demasiado.';
+  // Un base64 roto no es una falla de Drive: se rechaza como antes, sin registrar nada.
+  try { Utilities.base64Decode(m[2]); } catch (e) { return (e && e.message ? e.message : 'La foto no se pudo leer.'); }
   return '';
 }
 
