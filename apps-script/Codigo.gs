@@ -312,6 +312,8 @@ function enrutar(p) {
     case 'celular':     return rolDe(p) === 'admin' ? resolverCelular(p)     : NO_AUTORIZADO;
     case 'revisarmarcas': return rolDe(p) === 'admin' ? revisarMarcas(p)     : NO_AUTORIZADO;
     case 'resolver':    return (puedeResolver(p) || puedeResolverPorLista(p)) ? resolverPermiso(p) : NO_AUTORIZADO;
+    // Incidencias (B6): quién puede lo decide entregarMemorandum (manualUsuarios, nunca lo propio)
+    case 'memorandum':  return rolDe(p) ? entregarMemorandum(p) : NO_AUTORIZADO;
     case 'programar':   return puedeProgramar(p) ? guardarProgramacion(p)    : NO_AUTORIZADO;
     case 'notasprog':   return rolDe(p) === 'admin' ? guardarNotasProg(p)     : NO_AUTORIZADO;
     case 'reparar':     return rolDe(p) === 'admin' ? repararTodo()           : NO_AUTORIZADO;
@@ -1552,9 +1554,13 @@ function pedirPermiso(p) {
           tipo: tipo, fecha: fecha, hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
           llegada: llegada.fecha + ' ' + llegada.hora, motivo: motivo,
           senales: senalesIncidencia(inc, casa), tope: inc ? inc.topeTexto : '',
+          topeQue: inc ? inc.topeQue : '',
           estadoTexto: inc && inc.previa
             ? 'Requiere aprobación previa (' + inc.motivos.join(', ') + '): ' +
               (tipo === 'ENTRADA_FALLIDA' ? 'la llegada no cuenta hasta que se apruebe.' : 'no tiene efecto hasta que se apruebe.')
+            : inc && inc.memorandum === 'CORRESPONDE' ? 'Corresponde memorándum: ' + inc.n + ' olvidos de salida ' + inc.periodo +
+              ' (días ' + listaDias(inc.dias) + ').'
+            : inc && inc.memorandum === 'NO_APLICA' ? 'Pasó el tope de olvidos de salida, pero no está en planilla: el memorándum no aplica.'
             : '' });
         anotarPermiso(id, { copias: res });
         // La alerta de casa sin aviso queda igual que con avisarCasa
@@ -1578,9 +1584,23 @@ function pedirPermiso(p) {
     if (String(p.sinCorreo) !== 'true') correos.push(avisarJefes.bind(null, emp, tipo, fecha, motivo));
     }
 
+    // Incidencias (B6): pasado el tope de olvidos de salida, correo aparte de
+    // «corresponde memorándum». Reemplaza al aviso viejo «desde el tercero».
+    if (inc && inc.memorandum === 'CORRESPONDE') correos.push(avisarMemorandum.bind(null, cfgInc, emp, inc, fecha));
+
     // Olvidos de salida: desde el tercero del mes se avisa al jefe y a Administración
     // y lo mismo con los de entrada, contados aparte.
-    if (tipo === 'SALIDA_OLVIDO' || tipo === 'ENTRADA_OLVIDO') {
+    // (Con el interruptor encendido se cuentan DÍAS distintos, no solicitudes: el día
+    // en que se pidió la misma corrección tres veces contaba tres. El de salida lo
+    // reemplaza el memorándum, salvo con memorandumModo = apagado.)
+    if (inc && (tipo === 'ENTRADA_OLVIDO' || (tipo === 'SALIDA_OLVIDO' && inc.memoModo === 'apagado'))) {
+      var cOlv = contarIncidencias(emp, fecha, [inc.codigo], cfgInc, perLock, true);
+      var nuevoDia = !cOlv.claves[fecha + '|' + inc.codigo];
+      var nOlv = cOlv.n + (nuevoDia ? 1 : 0);
+      if (nuevoDia && nOlv >= 3) {
+        correos.push(avisarOlvidos.bind(null, emp, nOlv, fecha.slice(0, 7), tipo === 'ENTRADA_OLVIDO' ? 'entrada' : 'salida'));
+      }
+    } else if (!inc && (tipo === 'SALIDA_OLVIDO' || tipo === 'ENTRADA_OLVIDO')) {
       var mes = fecha.slice(0, 7);
       var olvidos = leerPermisos().filter(function (x) {
         return String(x.empId) === emp.id && x.tipo === tipo && x.fecha.slice(0, 7) === mes;
@@ -1593,6 +1613,7 @@ function pedirPermiso(p) {
                     hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
                     adjunto: adjuntoUrl };
     if (inc) {
+      if (inc.memorandum) permiso.memorandum = inc.memorandum;
       // Los mismos campos compactos que leerPermisos (nunca ubicación ni celular)
       permiso.incidencia = inc.codigo;
       if (inc.motivoInc) permiso.incidenciaMotivo = inc.motivoInc;
@@ -1602,6 +1623,7 @@ function pedirPermiso(p) {
     }
     return { ok: true, permiso: permiso,
              aviso: inc && inc.previa ? avisoPrevia(inc, tipo, horaTexto(p.hora || ''))
+                  : inc && inc.codigo === 'OLVIDO_SALIDA' ? avisoOlvidoSalida(inc)
                   : casa && casa.sinAviso ? casa.aviso : undefined };
   } finally {
     lock.releaseLock();
@@ -3982,15 +4004,31 @@ function cerrarIncidencia(cfg, emp, fecha, inc, permisos) {
   asegurarIncidenciasDesde(cfg);
   var codTope = listaCodigosCfg(cfg, 'incidenciaTopeCodigos', INC_TOPE_CODIGOS);
   inc.cuenta = codTope.indexOf(inc.codigo) >= 0;
-  inc.topeN = ''; inc.topeTexto = '';
-  if (inc.cuenta) {
+  inc.topeN = ''; inc.topeTexto = ''; inc.memorandum = '';
+  inc.periodo = String(cfg.incidenciaVentana || '').trim().toLowerCase() === '30dias' ? 'en los últimos 30 días' : 'este mes';
+  if (inc.codigo === 'OLVIDO_SALIDA') {
+    // B6: tope propio (olvidoSalidaTope), por días distintos y con las rechazadas
+    // (el olvido existió igual). La misma corrección pedida varias veces el mismo
+    // día cuenta una, y solo un día nuevo pasado el tope marca memorándum.
+    var co = contarIncidencias(emp, fecha, ['OLVIDO_SALIDA'], cfg, permisos, true);
+    inc.diaNuevo = !co.claves[fecha + '|OLVIDO_SALIDA'];
+    inc.n = co.n + (inc.diaNuevo ? 1 : 0);
+    inc.dias = inc.diaNuevo ? co.dias.concat([fecha]).sort() : co.dias;
+    inc.tope = numeroCfg(cfg, 'olvidoSalidaTope', 3, false);            // 0 = sin tope
+    inc.topeN = inc.tope > 0 ? inc.n + '/' + inc.tope : String(inc.n);
+    inc.topeTexto = inc.tope > 0 ? inc.n + ' de ' + inc.tope : String(inc.n);
+    inc.topeQue = 'olvido de salida';
+    inc.memoModo = String(cfg.memorandumModo || '').trim().toLowerCase() === 'apagado' ? 'apagado' : 'avisar';
+    if (inc.tope > 0 && inc.n > inc.tope && inc.diaNuevo && inc.memoModo !== 'apagado') {
+      inc.memorandum = emp.planilla === false ? 'NO_APLICA' : 'CORRESPONDE';
+    }
+  } else if (inc.cuenta) {
     var cnt = contarIncidencias(emp, fecha, codTope, cfg, permisos);
     inc.n = cnt.n + (cnt.claves[fecha + '|' + inc.codigo] ? 0 : 1);   // el mismo día y código no gasta otro
     var tope = numeroCfg(cfg, 'incidenciaTopeMes', 3, false);          // 0 = sin tope
     inc.topeN = tope > 0 ? inc.n + '/' + tope : String(inc.n);
     inc.topeTexto = tope > 0 ? inc.n + ' de ' + tope : String(inc.n);
     inc.tope = tope;
-    inc.periodo = String(cfg.incidenciaVentana || '').trim().toLowerCase() === '30dias' ? 'en los últimos 30 días' : 'este mes';
     if (tope > 0 && inc.n > tope) inc.motivos.unshift('TOPE');
   }
   inc.previa = inc.motivos.length > 0;
@@ -4001,7 +4039,7 @@ function cerrarIncidencia(cfg, emp, fecha, inc, permisos) {
     requiere_previa: inc.previa ? 'SI' : '',
     requiere_motivo: inc.motivos.concat(inc.notas).join(','),
     lat: inc.ubic.lat, lng: inc.ubic.lng, precision: inc.ubic.precision, dist: inc.ubic.dist,
-    dispositivo: inc.dispositivo
+    dispositivo: inc.dispositivo, memorandum: inc.memorandum
   };
 }
 
@@ -4016,7 +4054,91 @@ function senalesIncidencia(inc, casa) {
     else if (m === 'SIN_UBICACION') s.push('SIN UBICACIÓN');
     else if (m === 'CELULAR') s.push('CELULAR NO APROBADO');
   });
+  if (inc.memorandum === 'CORRESPONDE') s.push('CORRESPONDE MEMORÁNDUM');
   return s;
+}
+
+/* «3, 9, 15 y 22» (o «28/11 y 2/12» si cruza de mes) */
+function listaDias(dias) {
+  var mes = {};
+  dias.forEach(function (d) { mes[d.slice(0, 7)] = true; });
+  var uno = Object.keys(mes).length === 1;
+  var t = dias.map(function (d) { return uno ? String(Number(d.slice(8, 10))) : Number(d.slice(8, 10)) + '/' + Number(d.slice(5, 7)); });
+  return t.length > 1 ? t.slice(0, -1).join(', ') + ' y ' + t[t.length - 1] : t.join('');
+}
+
+var ORDINALES = ['', 'primero', 'segundo', 'tercero', 'cuarto', 'quinto', 'sexto', 'séptimo', 'octavo', 'noveno', 'décimo'];
+
+/* Qué le dice la app a la persona al pedir una salida olvidada (B6). */
+function avisoOlvidoSalida(inc) {
+  var lleva = (inc.periodo === 'este mes' ? 'Este mes llevas ' : 'En los últimos 30 días llevas ') +
+              inc.n + ' olvido' + (inc.n === 1 ? '' : 's') + ' de salida';
+  if (!(inc.tope > 0) || inc.memoModo === 'apagado') return lleva + '.';
+  if (inc.n > inc.tope) return lleva + (inc.memorandum === 'NO_APLICA' ? '.' : ': RR.HH. evalúa un memorándum.');
+  return lleva + '. Desde el ' + (ORDINALES[inc.tope + 1] || (inc.tope + 1) + '.º') + ', RR.HH. evalúa un memorándum.';
+}
+
+/* «Corresponde memorándum»: correo aparte a quienes cargan las marcas manuales
+   (manualUsuarios, Bárbara) o, si la lista está vacía, a correoAlertas. */
+function avisarMemorandum(cfg, emp, inc, fecha) {
+  var dest = correosDeLista(cfg.manualUsuarios);
+  var cfgCorreo = dest.length ? mezclar(cfg, { correoAlertas: dest.join(',') }) : cfg;
+  var cuando = inc.periodo === 'este mes' ? 'en ' + MESES[Number(fecha.slice(5, 7)) - 1] : inc.periodo;
+  var resumen = inc.n + ' olvidos de salida ' + cuando + ' (días ' + listaDias(inc.dias) + ')';
+  var envio = avisarPorCorreo(cfgCorreo, 'Corresponde memorándum: ' + emp.nombre + ', ' + resumen,
+    'Corresponde memorándum: ' + emp.nombre + ' (' + (emp.area || 'sin área') + ') lleva ' + resumen + '.\n\n' +
+    'El tope sin consecuencia es ' + inc.tope + ' al mes. El pedido de la salida sigue su curso normal: apruébalo o ' +
+    'recházalo en el panel. Cuando entregues el memorándum, regístralo en la pestaña Permisos con «Memorándum entregado».');
+  registrarAlerta('CORRESPONDE MEMORÁNDUM', emp, resumen + '.', {}, envio);
+  return envio;
+}
+
+/**
+ * «Memorándum entregado» (acción memorandum): lo registra quien carga las marcas
+ * manuales (manualUsuarios; sin lista, administración), con su usuario vinculado,
+ * nunca sobre lo propio, y solo si la fila dice CORRESPONDE.
+ */
+function entregarMemorandum(p) {
+  olvidar();
+  var cfg = leerConfig();
+  if (!incidenciasActivas(cfg)) return { ok: false, error: 'El control de incidencias está apagado.' };
+  var x = quienPide(p);
+  if (!x) return { ok: false, motivo: 'no_autorizado', error: 'Entra al panel con tu usuario.' };
+  if (!x.empId) return { ok: false, motivo: 'no_autorizado', error: MSG_SIN_VINCULO };
+  if (x.rol !== 'admin' && x.rol !== 'permisos') {
+    return { ok: false, motivo: 'no_autorizado', error: 'El memorándum lo registra RR.HH. o administración.' };
+  }
+  var id = String(p.id || '');
+  if (!id) return { ok: false, error: 'Indica qué solicitud.' };
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var h = hoja(HOJA.per, COLS.per);
+    var datos = h.getRange(1, 1, Math.max(h.getLastRow(), 1), anchoSeguro(h, 1)).getValues();
+    var cab = datos[0].map(function (c) { return String(c == null ? '' : c).trim(); });
+    var cId = cab.indexOf('id'), cMemo = cab.indexOf('memorandum');
+    for (var i = 1; i < datos.length; i++) {
+      if (String(datos[i][cId]) !== id) continue;
+      var f = {};
+      cab.forEach(function (c, j) { if (c) f[c] = datos[i][j]; });
+      var emp = leerPersonal().filter(function (e) { return e.id === String(f.emp_id); })[0] ||
+                { id: String(f.emp_id || ''), nombre: String(f.nombre || '') };
+      if (mismaPersona(x, emp)) return { ok: false, motivo: 'no_autorizado', error: 'No puedes registrar tu propio memorándum.' };
+      if (!autorizadoPorLista(cfg, 'manualUsuarios', x, emp, esAdministrador)) {
+        return { ok: false, motivo: 'no_autorizado', error: 'El memorándum lo registra quien carga las marcas manuales (Configuración).' };
+      }
+      var estado = cMemo >= 0 ? String(f.memorandum || '').split(' ')[0] : '';
+      if (estado === 'ENTREGADO') return { ok: false, error: 'Ese memorándum ya se registró como entregado.' };
+      if (estado !== 'CORRESPONDE') return { ok: false, error: 'Esa solicitud no tiene un memorándum por entregar.' };
+      var ah = ahoraISO();
+      var texto = 'ENTREGADO · ' + ah.fecha + ' ' + ah.hora + ' · ' + firmaDe(x);
+      h.getRange(i + 1, cMemo + 1).setValue(texto);
+      registrarAlerta('MEMORÁNDUM ENTREGADO', emp, 'Por el olvido de salida del ' + fechaTexto(f.fecha) +
+        (f.tope_n ? ' (' + String(f.tope_n).replace(/^'/, '') + ')' : '') + '. Lo registró ' + firmaDe(x) + '.', {}, '');
+      return { ok: true, id: id, memorandum: 'ENTREGADO', detalle: texto };
+    }
+    return { ok: false, error: 'No encontré esa solicitud.' };
+  } finally { lock.releaseLock(); }
 }
 
 /* Qué le dice la app a la persona cuando su incidencia quedó con aprobación previa. */
@@ -4130,13 +4252,13 @@ function avisarSolicitud(cfg, emp, plan, d) {
   var senales = (d.senales || []).filter(function (x) { return x; });
   var hora = d.hora ? (d.horaFin ? d.hora + ' a ' + d.horaFin : d.hora) : '';
   var asunto = '[Asistencia Grupo Robles] ' + (senales.length ? senales.join(' · ') + ' · ' : '') +
-               emp.nombre + ': ' + que + ' (' + d.fecha + ')' + (d.tope ? ' · incidencia ' + d.tope : '');
+               emp.nombre + ': ' + que + ' (' + d.fecha + ')' + (d.tope ? ' · ' + (d.topeQue || 'incidencia') + ' ' + d.tope : '');
   var cuerpo = emp.nombre + ' (' + (emp.area || 'sin área') + ') pidió: ' + que + '.\n\n' +
     'Fecha: ' + d.fecha + '\n' +
     (hora ? (d.tipo === 'ENTRADA_FALLIDA' ? 'Hora que vale (la del servidor): ' : 'Hora que declara: ') + hora + '\n' : '') +
     'Llegó al servidor: ' + d.llegada + '\n' +
     'Motivo: ' + textoSeguro(d.motivo) + '\n' +
-    (d.tope ? 'Incidencia: ' + d.tope + ' en el periodo\n' : '') +
+    (d.tope ? (d.topeQue ? 'Olvidos de salida: ' : 'Incidencia: ') + d.tope + ' en el periodo\n' : '') +
     (senales.length ? 'Señales: ' + senales.join(', ') + '\n' : '') +
     (d.estadoTexto ? '\n' + d.estadoTexto + '\n' : '') +
     '\nApruébalo o recházalo en el panel, pestaña Permisos. La ubicación y la evidencia se ven solo en el panel.' +

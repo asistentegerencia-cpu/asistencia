@@ -3601,7 +3601,10 @@ const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlD
   // Incidencias con evidencia (interruptor controlIncidencias): solo las que ya actúan.
   // Las de etapas posteriores las conserva el servidor aunque el panel no las mande.
   'controlIncidencias','copiaSolicitudes','copiaTipos','copiaJefe',
-  'incidenciasDesde','incidenciaTopeMes','incidenciaTopeCodigos','incidenciaVentana','incidenciaCuentaRechazadas','incidenciaDistMax'];
+  'incidenciasDesde','incidenciaTopeMes','incidenciaTopeCodigos','incidenciaVentana','incidenciaCuentaRechazadas','incidenciaDistMax',
+  'olvidoSalidaTope','memorandumModo'];
+/* «Desde el cuarto…» */
+const ORDINAL_INC = ['', 'primero', 'segundo', 'tercero', 'cuarto', 'quinto', 'sexto', 'séptimo', 'octavo', 'noveno', 'décimo'];
 /* Incidencias: qué solicitudes pueden llevar copia (tipo del servidor) y las que la llevan si no se elige nada */
 const TIPOS_COPIA = [['ENTRADA_FALLIDA','No pude marcar mi entrada'],['SALIDA_OLVIDO','Olvidé marcar mi salida'],
   ['ENTRADA_OLVIDO','Olvidé marcar mi entrada'],['JORNADA','Trabajé y no marqué'],['CASA','Trabajar desde casa'],
@@ -6168,6 +6171,8 @@ function solicitarPermiso(emp, tipoInicial, pre){
     '<div class="frow" id="pkFotoBox" style="display:none"><div><label>Foto del certificado médico (obligatoria)</label>'+
       '<input type="file" id="pkFoto" accept="image/*" capture="environment"></div></div>'+
     '<p id="pkSaldo" style="font-size:12.5px;margin:0 0 6px;display:none"></p>'+
+    // Incidencias (B6): cuántos olvidos de salida lleva en el periodo
+    '<p id="pkOlv" style="font-size:12.5px;margin:0 0 6px;line-height:1.5;display:none"></p>'+
     // v27 (controlCasa): la regla de anticipación y, si no llega, la opción de emergencia
     '<p id="pkCasa" style="font-size:12.5px;margin:0 0 6px;line-height:1.5;display:none"></p>'+
     '<label id="pkEmerBox" style="display:none;gap:8px;align-items:flex-start;margin:4px 0 6px;font-size:13.5px;line-height:1.45;cursor:pointer">'+
@@ -6204,7 +6209,20 @@ function solicitarPermiso(emp, tipoInicial, pre){
       m.querySelector('#pkHora').querySelector('label').textContent = '¿A qué hora?';
     }
     pintarCasa();
+    pintarOlvidos();
   };
+  // Incidencias (B6): los olvidos de salida del periodo, por día (como los cuenta el servidor)
+  function pintarOlvidos(){
+    const box = m.querySelector('#pkOlv');
+    if(m.querySelector('#pkT').value!=='SALIDA_OLVIDO' || !ctlOn('controlIncidencias')){ box.style.display = 'none'; return; }
+    const f = m.querySelector('#pkF').value || hoy, n = olvidosSalidaDe(emp.id, f);
+    const tope = CTL.olvidoSalidaTope == null || String(CTL.olvidoSalidaTope) === '' ? 3 : (Number(CTL.olvidoSalidaTope) || 0);
+    const treinta = String(CTL.incidenciaVentana||'').toLowerCase()==='30dias';
+    box.style.display = '';
+    box.innerHTML = (treinta ? 'En los últimos 30 días llevas ' : 'Este mes llevas ')+'<b>'+n+' olvido'+(n===1?'':'s')+' de salida</b>.'+
+      (tope > 0 && String(CTL.memorandumModo||'').toLowerCase()!=='apagado'
+        ? ' Desde el '+(ORDINAL_INC[tope+1] || (tope+1)+'.º')+', RR.HH. evalúa un memorándum.' : '');
+  }
   // Trabajar desde casa con controlCasa: cuántos días hábiles hay hasta la fecha y qué pasa si no alcanzan
   function pintarCasa(){
     const box = m.querySelector('#pkCasa'), eb = m.querySelector('#pkEmerBox');
@@ -6217,8 +6235,8 @@ function solicitarPermiso(emp, tipoInicial, pre){
     else{ box.innerHTML = regla+'Para el '+esc(fechaCorta(f))+' hay '+(n===0?'ninguno':'solo '+n)+'. Si es una emergencia, márcalo abajo y se envía igual.';
           eb.style.display = 'flex'; }
   }
-  m.querySelector('#pkF').addEventListener('change', ()=>pintarCasa());
-  m.querySelector('#pkF').addEventListener('input', ()=>pintarCasa());
+  m.querySelector('#pkF').addEventListener('change', ()=>{ pintarCasa(); pintarOlvidos(); });
+  m.querySelector('#pkF').addEventListener('input', ()=>{ pintarCasa(); pintarOlvidos(); });
   m.querySelector('#pkT').onchange = pintarEfecto;
   m.querySelectorAll('.pchip').forEach(c=>c.onclick = ()=>{ m.querySelector('#pkT').value = c.dataset.t; pintarEfecto(); });
   if(tipoInicial && tipoPermiso(tipoInicial)){
@@ -6234,6 +6252,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
   pintarEfecto();
   if(pre && pre.fecha) m.querySelector('#pkF').value = pre.fecha;
   pintarCasa();
+  pintarOlvidos();
   if(tipoInicial==='SALIDA_OLVIDO' && !m.querySelector('#pkM').value) m.querySelector('#pkM').value = 'Olvidé marcar mi salida';
   if(tipoInicial==='ENTRADA_OLVIDO' && !m.querySelector('#pkM').value){
     m.querySelector('#pkM').value = 'Olvidé marcar mi entrada';
@@ -6346,7 +6365,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
       if(r && r.ok){
         if(r.permiso) PERMISOS = PERMISOS.filter(p=>p.id!==r.permiso.id).concat([r.permiso]);
         m.remove();
-        toast(r.duplicado ? (r.aviso||'Ya tenías una solicitud pendiente') : 'Solicitud enviada');
+        toast(r.duplicado ? (r.aviso||'Ya tenías una solicitud pendiente') : 'Solicitud enviada'+(r.aviso ? '. '+r.aviso : ''));
         renderMark();
       }else{
         b.disabled = false; b.textContent = 'Enviar';
@@ -6357,6 +6376,17 @@ function solicitarPermiso(emp, tipoInicial, pre){
       toast('Sin conexión. Inténtalo de nuevo.');
     }
   };
+}
+
+/* Incidencias (B6): días distintos con «Olvidé marcar mi salida» en el periodo de la fecha f
+   (mes calendario o 30 días corridos), desde incidenciasDesde. Rechazados incluidos, como el servidor. */
+function olvidosSalidaDe(empId, f){
+  const desde = String(CTL.incidenciasDesde||'');
+  const treinta = String(CTL.incidenciaVentana||'').toLowerCase()==='30dias';
+  const ini = treinta ? hoyISO(new Date(new Date(f+'T12:00:00').getTime()-29*86400000)) : f.slice(0,7)+'-01';
+  const dias = new Set(PERMISOS.filter(x=>x.empId===empId && x.tipo==='SALIDA_OLVIDO' && x.fecha>=ini &&
+    (treinta ? x.fecha<=f : x.fecha.slice(0,7)===f.slice(0,7)) && (!desde || x.fecha>=desde)).map(x=>x.fecha));
+  return dias.size;
 }
 
 /* --- Salida sin registrar de un día anterior ---
@@ -9781,7 +9811,8 @@ function tabPermisos(b){
       (conBotones && puedeResolverPermisos() ? '<td class="tc-wide"><input type="checkbox" class="pSel" value="'+ids+'"></td>' : '')+
       '<td class="name">'+esc(p.nombre)+'</td>'+
       '<td data-l="Tipo"><span class="tag tag-info">'+esc(t.nombre)+'</span>'+
-        (p.sinAviso ? '<div style="margin-top:4px"><span class="tag tag-bad" title="Pedido con '+esc(p.diasAviso==null?'':p.diasAviso)+' día(s) hábiles de anticipación">SIN AVISO</span></div>' : '')+'</td>'+
+        (p.sinAviso ? '<div style="margin-top:4px"><span class="tag tag-bad" title="Pedido con '+esc(p.diasAviso==null?'':p.diasAviso)+' día(s) hábiles de anticipación">SIN AVISO</span></div>' : '')+
+        etiquetasIncidencia(p)+'</td>'+
       '<td class="num" data-l="Días">'+rango(g)+
         (vencido && p.estado==='PENDIENTE' ? '<div style="font-size:11px;color:var(--danger)">ya empezó</div>' : '')+'</td>'+
       '<td class="num" data-l="Hora">'+esc(p.hora ? (p.horaFin ? p.hora+'–'+p.horaFin : p.hora) : '—')+'</td>'+
@@ -9797,8 +9828,9 @@ function tabPermisos(b){
         (p.resueltoPor ? '<div style="font-size:11px;color:var(--muted)">'+esc(p.resueltoPor)+'</div>' : '')+
         (p.vistoJefePor && p.estado==='PENDIENTE' ? '<div style="font-size:11px;color:var(--muted)">Visto: '+esc(p.vistoJefePor)+'</div>' : '')+'</td>'+
       '<td class="'+(p.comentario?'tc-wide':'tc-hide')+'" data-l="Comentario" style="white-space:normal">'+esc(p.comentario||'')+'</td>'+
-      (!puedeResolverPermisos() || (soloVista() && !conBotones) ? '<td class="tc-hide"></td>'
+      (!puedeResolverPermisos() || (soloVista() && !conBotones && !botonMemo(p)) ? '<td class="tc-hide"></td>'
         : '<td class="tc-wide"><div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">'+
+            botonMemo(p)+
             (conBotones
               ? '<button class="btn btn-sm" data-ok="'+ids+'">Aprobar</button>'+
                 '<button class="btn btn-sm btn-line" data-no="'+ids+'" style="color:var(--danger);border-color:var(--danger)">Rechazar</button>'
@@ -9872,6 +9904,7 @@ function tabPermisos(b){
   Array.from(b.querySelectorAll('[data-ok]')).forEach(x=>x.onclick=()=>resolverPermiso(ids(x.dataset.ok),'APROBADO'));
   Array.from(b.querySelectorAll('[data-no]')).forEach(x=>x.onclick=()=>resolverPermiso(ids(x.dataset.no),'RECHAZADO'));
   Array.from(b.querySelectorAll('[data-delp]')).forEach(x=>x.onclick=()=>borrarSolicitud(ids(x.dataset.delp)));
+  Array.from(b.querySelectorAll('[data-memo]')).forEach(x=>x.onclick=()=>memorandumEntregado(x.dataset.memo));
 
   // Selección múltiple
   const marcados = ()=>Array.from(b.querySelectorAll('.pSel:checked')).reduce((a,c)=>a.concat(ids(c.value)), []);
@@ -9919,6 +9952,33 @@ function resumenPermisosMes(){
    Si al aprobarla se registró una jornada, esos marcajes se quedan: son la
    asistencia de una persona, y borrarlos de rebote al limpiar una lista sería el
    error más caro de los dos. El aviso lo dice antes de borrar. */
+/* Incidencias: etiquetas de una fila de Permisos (los campos solo existen en filas escritas con el control encendido) */
+function etiquetasIncidencia(p){
+  const t = [];
+  if(p.topeN) t.push('<span class="tag tag-neutral" title="'+(p.incidencia==='OLVIDO_SALIDA' ? 'Olvidos de salida en el periodo' : 'Incidencias en el periodo')+'">'+
+                     (p.incidencia==='OLVIDO_SALIDA' ? 'OLVIDO ' : 'INCIDENCIA ')+esc(p.topeN)+'</span>');
+  if(p.requierePrevia && p.estado==='PENDIENTE') t.push('<span class="tag tag-warn" title="No cuenta hasta que se apruebe">APROBACIÓN PREVIA</span>');
+  if(p.memorandum==='CORRESPONDE') t.push('<span class="tag tag-bad">CORRESPONDE MEMORÁNDUM</span>');
+  else if(p.memorandum==='ENTREGADO') t.push('<span class="tag tag-ok">MEMORÁNDUM ENTREGADO</span>');
+  else if(p.memorandum==='NO_APLICA') t.push('<span class="tag tag-neutral" title="No está en planilla">MEMORÁNDUM NO APLICA</span>');
+  return t.length ? '<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px">'+t.join('')+'</div>' : '';
+}
+function botonMemo(p){
+  return p.memorandum==='CORRESPONDE' && ctlOn('controlIncidencias') && !(USUARIO && USUARIO.empId && USUARIO.empId===p.empId)
+    ? '<button class="btn btn-sm btn-line" data-memo="'+esc(p.id)+'">Memorándum entregado</button>' : '';
+}
+async function memorandumEntregado(id){
+  const p = PERMISOS.find(x=>x.id===id);
+  if(!p) return;
+  if(!confirm('Registrar que se entregó el memorándum a '+p.nombre+' por el olvido de salida del '+fechaCorta(p.fecha)+'.\n\n'+
+              'Queda con tu usuario y la hora de ahora. ¿Continuar?')) return;
+  try{
+    const r = await api('memorandum', {id}, {timeout:30000});
+    if(r && r.ok){ p.memorandum = 'ENTREGADO'; toast('Memorándum registrado como entregado'); renderTab(); }
+    else toast((r && r.error) || 'No se pudo registrar');
+  }catch(e){ toast('Sin conexión: no se registró nada.'); }
+}
+
 async function borrarSolicitud(ids){
   if(sinAdmin()){ toast('Esa opción no está disponible'); return; }
   ids = [].concat(ids);
@@ -9928,6 +9988,7 @@ async function borrarSolicitud(ids){
   const aviso = 'Borrar la solicitud de «'+t.nombre+'» de '+p.nombre+
     (ps.length>1 ? ' ('+ps.length+' días)' : ' para el '+fechaCorta(p.fecha))+'.\n\n'+
     'Desaparece de la lista y del historial.'+
+    (p.incidencia ? '\n\nEs una incidencia: borrarla queda registrado en Alertas.' : '')+
     (p.estado==='APROBADO' ? '\n\nOJO: si al aprobarla se registró su jornada, esos marcajes NO se borran. '+
                              'Eso se hace desde Hoy o el historial, con el botón Corregir.' : '')+
     '\n\n¿Continuar?';
@@ -10820,6 +10881,15 @@ async function tabControles(b){
           'Más lejos que eso, y sin que la sede quepa en el margen de error de la lectura, va a aprobación previa.')+
       '<div class="frow"><div><label>Cuenta desde</label><input id="ctl_incidenciasDesde" data-opt="incidenciasDesde" type="date" value="'+esc(v('incidenciasDesde'))+'">'+
         ayuda('Se llena sola al encender. Lo anterior a esta fecha no gasta del tope.')+'</div></div>'+
+      '<p class="hint" style="margin-top:18px">Olvidos de salida. Cada «Olvidé marcar mi salida» se cuenta por día: pedirlo varias veces '+
+        'el mismo día cuenta uno, y uno rechazado también cuenta. Pasado este tope la solicitud se registra igual y queda marcada '+
+        '<b>corresponde memorándum</b> (o <b>no aplica</b> si la persona no está en planilla), con un correo aparte a quien carga las '+
+        'marcas manuales. Es un tope aparte del de arriba.</p>'+
+      num('olvidoSalidaTope', 'Olvidos de salida al mes sin consecuencia', '3', '0: sin tope.')+
+      '<div class="frow"><div><label>Memorándum</label><select id="ctl_memorandumModo" data-opt="memorandumModo">'+
+        [['','Avisar: marca la solicitud y manda el correo'],['apagado','Apagado: solo el aviso de siempre desde el tercer olvido']]
+          .map(([k,t])=>'<option value="'+k+'"'+(v('memorandumModo').toLowerCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select>'+
+        ayuda('El documento del memorándum se prepara aparte; aquí solo se registra que corresponde y cuándo se entregó.')+'</div></div>'+
     '</div>'+
 
     '<div class="cfg" style="grid-column:1/-1"><h3>Quién resuelve lo de RR.HH.</h3>'+
@@ -10878,7 +10948,8 @@ async function tabControles(b){
 
     for(const [k, nombre, max] of [['casaDiasAnticipacion','Días hábiles de anticipación',30],['casaTopeMes','Tope de días desde casa',31],
                                    ['diferidoHorasMax','Horas de retraso',720],['diferidoMinRevisar','Minutos de retraso',240],
-                                   ['incidenciaTopeMes','Incidencias sin aprobación previa',31],['incidenciaDistMax','Metros de la sede',50000]]){
+                                   ['incidenciaTopeMes','Incidencias sin aprobación previa',31],['incidenciaDistMax','Metros de la sede',50000],
+                                   ['olvidoSalidaTope','Olvidos de salida sin consecuencia',31]]){
       if(val[k]==='') continue;
       if(!/^\d+$/.test(val[k]) || +val[k] > max) return err(esc(nombre)+': escribe un número entero entre 0 y '+max+'.');
     }
