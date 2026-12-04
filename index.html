@@ -3556,6 +3556,7 @@ async function sincronizarArranque(){
   if(r.dispositivos && typeof r.dispositivos === 'object') DISP = r.dispositivos;
   // v27: celulares nuevos que esperan aprobación (solo llega con el control encendido)
   CEL_PEND = (r.celularesPendientes && typeof r.celularesPendientes === 'object') ? r.celularesPendientes : {};
+  LLAVES = Array.isArray(r.llaves) ? r.llaves : [];
   if(Array.isArray(r.alertas)) ALERTAS = r.alertas;
   if(Array.isArray(r.permisos)) PERMISOS = r.permisos;
   if(Array.isArray(r.jefes)) JEFES = r.jefes;
@@ -3605,6 +3606,7 @@ const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlD
   'correoGerencia','diferidoHorasMax','diferidoMinRevisar','llaveModo','llaveAprobadores'];
 let CTL = {};          // lo que mandó el servidor (las listas de usuarios y correos, solo a administración)
 let CEL_PEND = {};     // {empId: {pend, desde, tenia}}: celulares nuevos esperando aprobación
+let LLAVES = [];       // huellas (llaveModo encendido): {empId, credId, estado, equipo, ...} sin la parte pública
 function leerControles(cfg){
   CTL = {}; CTL_LEIDO = true;
   CLAVES_CTL.forEach(k=>{ const v = cfg[k]; if(v !== undefined && v !== null && String(v) !== '') CTL[k] = v; });
@@ -3653,14 +3655,21 @@ const RAZON_REVISION = {
   DECLARADO_TARDE:'Salida declarada con muchas horas de retraso',
   MOTIVO_FUERA_DE_LISTA:'Marca manual con un motivo fuera de la lista',
   MOTIVO_SIN_DETALLE:'Marca manual «Otro» sin detalle suficiente',
-  MOTIVO_CASA:'Marca manual que habla de trabajo desde casa'
+  MOTIVO_CASA:'Marca manual que habla de trabajo desde casa',
+  LLAVE_SIN_ACTIVAR:'Todavía no tiene su huella activada y aprobada',
+  LLAVE_SIN_FIRMA:'Marcó sin desbloquear con su huella',
+  LLAVE_VENCIDA:'La huella llegó fuera de tiempo (reloj del celular o ficha vencida)',
+  LLAVE_PENDIENTE:'Su huella espera aprobación',
+  LLAVE_SIN_COMPROBAR:'No se pudo comprobar la huella (se reintenta sola cada 15 min)',
+  LLAVE_INVALIDA:'La huella no corresponde a esa persona o a esa marca'
 };
 function razonesRevision(m){
   return String(m.revisionMotivo||'').split(',').filter(Boolean).map(c=>RAZON_REVISION[c] || c);
 }
 /* Alertas que no son señales de suplantación: avisos de los controles */
 const ALERTAS_INFORMATIVAS = ['CELULAR NUEVO POR APROBAR','CELULAR APROBADO','CELULAR RECHAZADO','CELULAR LIBERADO',
-                              'MARCAS BORRADAS','CASA SIN AVISO'];
+                              'MARCAS BORRADAS','CASA SIN AVISO','HUELLA NUEVA POR APROBAR','HUELLA APROBADA',
+                              'HUELLA RECHAZADA','HUELLA REVOCADA','HUELLA EXENTA','HUELLA SIN EXENCIÓN'];
 
 /* ---- Empujar al servidor lo que se edita en el panel ----
    Sin esto, el padrón y la configuración se guardan solo en este navegador y la
@@ -7419,13 +7428,16 @@ function llaveRefrescar(emp, forzar){
   LLAVE_TRAYENDO = (async ()=>{
     try{
       const r = await api('llaveficha', {id: emp.id, deviceId: idDispositivo()}, {timeout:15000});
-      if(!r || !r.ok) return;
-      if(r.modo==='apagado'){ llaveGuardar(emp.id, {modo:'apagado', ficha:'', llaves:[], t:Date.now()}); CTL.llaveModo = 'apagado'; return; }
-      llaveGuardar(emp.id, {modo:r.modo, ficha:r.ficha, llaves:r.llaves||[], exenta:!!r.exenta, t:Date.now()});
-      const st2 = llaveEstado(emp.id);
-      if(llaveNecesitaAlta(emp, st2) && llaveSoporte().ok){
-        const o = await api('llaveopciones', {id: emp.id, deviceId: idDispositivo()}, {timeout:15000});
-        LLAVE_OPC = (o && o.ok) ? {empId: emp.id, o, t: Date.now()} : null;
+      if(r && r.ok){
+        CTL.llaveModo = llaveNorm(r.modo);          // el servidor manda: vale más que el último arranque
+        if(r.modo==='apagado') llaveGuardar(emp.id, {modo:'apagado', ficha:'', llaves:[], t:Date.now()});
+        else{
+          llaveGuardar(emp.id, {modo:r.modo, ficha:r.ficha, llaves:r.llaves||[], exenta:!!r.exenta, t:Date.now()});
+          if(llaveNecesitaAlta(emp, llaveEstado(emp.id)) && llaveSoporte().ok){
+            const o = await api('llaveopciones', {id: emp.id, deviceId: idDispositivo()}, {timeout:15000});
+            LLAVE_OPC = (o && o.ok) ? {empId: emp.id, o, t: Date.now()} : null;
+          }
+        }
       }
     }catch(e){ /* sin señal: se usa lo guardado (la ficha vale 72 h) */ }
     finally{ LLAVE_TRAYENDO = null; }
@@ -7473,15 +7485,13 @@ function pintarLlave(emp){
     return;
   }
   if(llaveNecesitaAlta(emp, st)){
-    const listo = LLAVE_OPC && LLAVE_OPC.empId===emp.id;
     const texto = st.fallo
       ? '<b>Tu huella no funcionó en la última marca.</b><br>Si cambiaste de celular o borraste la llave, actívala de nuevo aquí. Si solo cancelaste, ignora este aviso.'
       : '<b>Marca con tu huella o tu rostro.</b><br>Actívala una vez en este celular: Administración la aprueba y desde entonces tus marcas quedan confirmadas. '+
         'Tu huella no sale del teléfono.'+(oblig ? '<br>Sin huella activada tus marcas quedan <b>por revisar</b>.' : '');
     box.innerHTML = tarjeta(oblig && !st.fallo ? 'alert-warn' : 'alert-info', texto,
-      '<button class="btn btn-sm" id="llaveActivar" style="flex:1"'+(listo?'':' disabled')+'>'+(listo ? 'Activar huella' : 'Preparando…')+'</button>');
+      '<button class="btn btn-sm" id="llaveActivar" style="flex:1">Activar huella</button>');
     const b = $('#llaveActivar'); if(b) b.onclick = ()=>llaveActivar(emp);
-    if(!listo) llaveRefrescar(emp);
   }
 }
 
@@ -8221,7 +8231,7 @@ function pendientesPanel(){
 
 function bandejaPendientes(){
   const d = pendientesPanel(), vista = soloVista(), dc = pendientesControles();
-  const total = d.permisos.length + d.salidas.length + d.sinProg.length + (d.borradores ? 1 : 0) + dc.celulares.length + dc.revisar;
+  const total = d.permisos.length + d.salidas.length + d.sinProg.length + (d.borradores ? 1 : 0) + dc.celulares.length + dc.revisar + dc.llaves.length;
   if(!total) return '';
   const hoy = hoyISO();
   const linea = (izq, der)=>'<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 0;border-top:1px solid rgba(0,0,0,.07)">'+
@@ -8262,9 +8272,15 @@ function bandejaPendientes(){
   // v27: celulares nuevos y marcas por revisar (solo administración, con su control encendido)
   if(dc.celulares.length) h += seccion('📱 Celulares nuevos por aprobar', dc.celulares.length, dc.celulares.map(x=>
     linea('<b>'+esc(nombrePropio(x.nombre))+'</b> · '+esc(x.equipo)+' · desde el '+esc(x.cuando)+
-        (x.tenia ? ' <span class="tag tag-warn" style="font-size:10px">cambio de celular</span>' : ''),
+        (x.tenia ? ' <span class="tag tag-warn" style="font-size:10px">cambio de celular</span>' : '')+
+        (x.huella ? ' <span class="tag tag-ok" style="font-size:10px">huella verificada</span>' : ''),
       '<div style="display:flex;gap:7px"><button class="btn btn-sm" data-celok="'+esc(x.empId)+'">Aprobar</button>'+
       '<button class="btn btn-sm btn-line" data-celno="'+esc(x.empId)+'">Rechazar</button></div>')).join(''));
+  if(dc.llaves.length) h += seccion('🔐 Huellas por aprobar', dc.llaves.length, dc.llaves.map(k=>
+    linea('<b>'+esc(nombrePropio(k.nombre))+'</b> · '+llaveEquipo(k)+' · '+esc(llaveCuando(k.creada))+
+        (k.desdeAprobado ? '' : ' <span class="tag tag-warn" style="font-size:10px">no es su celular aprobado</span>'),
+      esMio(k.empId) ? '' : '<div style="display:flex;gap:7px"><button class="btn btn-sm" data-llave="APROBAR" data-emp="'+esc(k.empId)+'" data-cred="'+esc(k.credId)+'">Aprobar</button>'+
+      '<button class="btn btn-sm btn-line" data-llave="RECHAZAR" data-emp="'+esc(k.empId)+'" data-cred="'+esc(k.credId)+'">Rechazar</button></div>')).join(''));
   if(dc.revisar) h += seccion('🔎 Marcas por revisar', dc.revisar,
     linea('Llegaron con retraso, desde un celular sin aprobar o se cargaron a mano con un motivo fuera de la lista. Quedaron guardadas: falta tu visto.',
       '<button class="btn btn-sm" data-brev="1">Revisar</button>'));
@@ -8277,6 +8293,7 @@ function bandejaPendientes(){
         d.sinProg.length ? d.sinProg.length+' sin programar' : '',
         d.borradores ? d.borradores+' en borrador' : '',
         dc.celulares.length ? dc.celulares.length+' celular'+(dc.celulares.length===1?'':'es')+' por aprobar' : '',
+        dc.llaves.length ? dc.llaves.length+' huella'+(dc.llaves.length===1?'':'s')+' por aprobar' : '',
         dc.revisar ? dc.revisar+' marca'+(dc.revisar===1?'':'s')+' por revisar' : ''].filter(Boolean).join(' · ')+'</span>'+
       '<span class="hbtnx">Ver ▾</span></summary>'+h+
   '</details>';
@@ -10663,10 +10680,11 @@ function registroManual(fechaDef, empDef, tipoDef){
 
 /* Lo pendiente de los controles para la bandeja del día (solo administración) */
 function pendientesControles(){
-  const out = {celulares:[], revisar:0};
+  const out = {celulares:[], revisar:0, llaves:[]};
   if(ROL !== 'admin') return out;
   if(ctlOn('controlCelulares')) out.celulares = celularesPorAprobar();
-  if(ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales'))
+  out.llaves = llavesPorAprobar();
+  if(ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales') || llaveOblig())
     out.revisar = MAR.filter(m=>m.revision==='POR_REVISAR').length;
   return out;
 }
@@ -10674,7 +10692,7 @@ function pendientesControles(){
 /* Las sub pestañas de Reportes según los interruptores y el rol */
 function subsReportes(){
   const s = [['res','Resumen'],['col','Colaboradores'],['mar','Marcajes'],['aus','Ausencias y permisos'],['sup','Suplantación']];
-  if(ROL === 'admin' && (ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales'))) s.push(['rev','Por revisar']);
+  if(ROL === 'admin' && (ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales') || llaveOblig())) s.push(['rev','Por revisar']);
   if(ctlOn('controlManuales')) s.push(['man','Marcas manuales']);
   return s;
 }
@@ -10682,7 +10700,115 @@ function subsReportes(){
 function wireControles(b){
   b.querySelectorAll('[data-celok]').forEach(x=>x.onclick=()=>decidirCelular(x.dataset.celok, 'APROBAR', x));
   b.querySelectorAll('[data-celno]').forEach(x=>x.onclick=()=>decidirCelular(x.dataset.celno, 'RECHAZAR', x));
+  b.querySelectorAll('[data-llave]').forEach(x=>x.onclick=()=>decidirLlave(x.dataset.emp, x.dataset.cred, x.dataset.llave, x));
   b.querySelectorAll('[data-brev]').forEach(x=>x.onclick=()=>{ TAB = 'rep'; REP_SUB = 'rev'; renderTab(); window.scrollTo(0,0); });
+}
+
+/* ---------- Huellas (llaveModo) ----------
+   Solo con el interruptor en «avisar» u «obligatorio». Las llaves llegan con el
+   arranque de administración (sin la parte pública). Quién aprueba lo decide el
+   servidor con la lista de Config: aquí solo se ocultan los botones de lo propio. */
+const llaveOn = ()=>llaveNorm(CTL.llaveModo) !== 'apagado';
+const llaveOblig = ()=>llaveNorm(CTL.llaveModo) === 'obligatorio';
+const esMio = empId=>!!(USUARIO && USUARIO.empId && USUARIO.empId === empId);
+
+function llavesPorAprobar(){
+  if(ROL !== 'admin' || !llaveOn()) return [];
+  return LLAVES.filter(k=>k.estado==='PENDIENTE').sort((a,b)=>a.creada-b.creada);
+}
+const llaveCuando = t=>{ const d = t ? new Date(Number(t)) : null; return d && !isNaN(d.getTime()) ? fechaCorta(hoyISO(d))+' '+hhmm(d) : 'fecha desconocida'; };
+const llaveEquipo = k=>esc(k.equipo || 'equipo sin identificar')+(k.proveedor ? ' · '+esc(k.proveedor) : '')+
+  (k.sincronizable ? ' <span class="tag tag-info" style="font-size:9px" title="La llave puede copiarse a otros aparatos de la misma cuenta (Google o iCloud)">SINCRONIZADA</span>' : '');
+
+/* Personal → Celulares vinculados: por aprobar y el estado de cada persona */
+function bloqueLlaves(){
+  if(ROL !== 'admin' || !llaveOn()) return '';
+  const pend = llavesPorAprobar();
+  const gente = EMP.filter(e=>e.activo).sort((a,c)=>a.nombre.localeCompare(c.nombre));
+  const de = id=>LLAVES.filter(k=>k.empId===id);
+  const botones = (k, cuales)=>esMio(k.empId) ? '<span style="font-size:11.5px;color:var(--muted)">la resuelve otra persona</span>'
+    : '<div style="display:flex;gap:6px;flex-wrap:wrap">'+cuales.map(([d,t,peligro])=>'<button class="btn btn-sm'+(peligro?' btn-line':'')+'" data-llave="'+d+'" data-emp="'+esc(k.empId)+'" data-cred="'+esc(k.credId||'')+'"'+
+      (peligro?' style="color:var(--danger);border-color:var(--danger)"':'')+'>'+t+'</button>').join('')+'</div>';
+  const filaPend = k=>'<tr><td class="name">'+esc(nombrePropio(k.nombre))+'</td>'+
+    '<td data-l="Equipo">'+llaveEquipo(k)+'<div>'+(k.desdeAprobado ? '<span class="tag tag-ok" style="font-size:9px">DESDE SU CELULAR APROBADO</span>'
+                                                         : '<span class="tag tag-warn" style="font-size:9px">NO ES SU CELULAR APROBADO: APRUEBA CON LA PERSONA DELANTE</span>')+'</div></td>'+
+    '<td class="num" data-l="Pedida">'+esc(llaveCuando(k.creada))+'</td>'+
+    '<td>'+botones(k, [['APROBAR','Aprobar'],['RECHAZAR','Rechazar',1]])+'</td></tr>';
+  const estadoDe = e=>{
+    const ks = de(e.id);
+    const ex = ks.find(k=>k.estado==='EXENTA'), ok = ks.find(k=>k.estado==='APROBADA'), pe = ks.find(k=>k.estado==='PENDIENTE');
+    if(ex) return {txt:'<span class="tag tag-neutral" style="font-size:9px">EXENTA</span> '+esc(ex.detalle||''), b: botones(ex, [['QUITAR_EXENCION','Quitar exención']])};
+    if(ok) return {txt:'<span class="tag tag-ok" style="font-size:9px">ACTIVA</span> '+llaveEquipo(ok)+' · desde el '+esc(llaveCuando(ok.resueltoEl||ok.creada)),
+                   b: botones(ok, [['REVOCAR','Quitar huella',1]])};
+    if(pe) return {txt:'<span class="tag tag-warn" style="font-size:9px">POR APROBAR</span>', b:''};
+    return {txt:'<span style="color:var(--muted)">Sin huella</span>', b: botones({empId:e.id}, [['EXENTAR','Eximir']])};
+  };
+  return '<h3 style="margin:0 0 4px;font-size:15px">Huellas por aprobar'+(pend.length ? ' ('+pend.length+')' : '')+'</h3>'+
+    '<p class="hint" style="margin-bottom:10px">Cada persona activa su huella o rostro en su celular y aquí se aprueba. Nadie aprueba la propia. '+
+      'Aprueba de preferencia con la persona delante, y siempre si no la pidió desde su celular aprobado. '+
+      '<b>Aprobar</b> reemplaza la huella anterior de esa persona y da por buenas las marcas que solo esperaban esta aprobación.</p>'+
+    (pend.length
+      ? '<div class="tblwrap" style="margin-bottom:16px"><div class="tblscroll"><table class="tcards"><thead><tr>'+
+          '<th>Colaborador</th><th>Equipo</th><th>Pedida</th><th></th></tr></thead><tbody>'+pend.map(filaPend).join('')+'</tbody></table></div></div>'
+      : '<div class="alert alert-ok" style="margin-bottom:16px">✓ Ninguna huella espera aprobación.</div>')+
+    '<details style="margin-bottom:22px"><summary style="cursor:pointer;font-weight:700;font-size:13.5px">Huella de cada persona ('+
+      gente.filter(e=>de(e.id).some(k=>k.estado==='APROBADA')).length+' de '+gente.length+' con huella activa)</summary>'+
+      '<div class="rtbl" style="margin-top:8px">'+gente.map(e=>{ const s = estadoDe(e);
+        return '<div class="ptr pcel"><div class="rwho"><b>'+esc(nombrePropio(e.nombre))+'</b><small>'+esc(nombrePropio(e.area))+'</small></div>'+
+          '<div style="font-size:12.5px">'+s.txt+'</div><div style="text-align:right">'+s.b+'</div></div>'; }).join('')+'</div>'+
+    '</details>';
+}
+
+/* Aprobar va de un toque; lo demás pregunta (y quitar o eximir pide el motivo) */
+async function decidirLlave(empId, credId, decision, btn){
+  const e = EMP.find(x=>x.id===empId) || {nombre: empId};
+  const n = nombrePropio(e.nombre);
+  let motivo = '';
+  if(decision==='RECHAZAR' && !confirm('Se rechaza la huella nueva de '+n+'. Podrá volver a activarla desde su celular.\n\n¿Continuar?')) return;
+  if(decision==='REVOCAR' || decision==='EXENTAR'){
+    motivo = prompt(decision==='REVOCAR'
+      ? 'Se quita la huella de '+n+'. Tendrá que activarla de nuevo.\n\nMotivo (por ejemplo: cambió de celular):'
+      : n+' marcará sin huella y sus marcas no quedarán por revisar por eso.\n\nMotivo (por ejemplo: celular sin huella ni PIN):', '');
+    if(motivo === null) return;
+    motivo = motivo.trim();
+    if(decision==='EXENTAR' && motivo.length < 4){ alert('Escribe el motivo de la exención.'); return; }
+  }
+  if(decision==='QUITAR_EXENCION' && !confirm(n+' vuelve a necesitar su huella. ¿Continuar?')) return;
+  if(btn){ btn.disabled = true; btn.textContent = 'Guardando…'; }
+  let r = null;
+  try{ r = await api('llaveresolver', {empId, credId, decision, motivo}, {timeout:30000}); }
+  catch(err){ toast('Sin conexión con el servidor. No se guardó nada.'); renderTab(); return; }
+  if(!r || !r.ok){ alert('No se guardó.\n\n'+((r && r.error) || 'El servidor no respondió.')); renderTab(); return; }
+  const m = Number(r.marcasAprobadas) || 0;
+  toast({APROBAR:'Huella de '+n+' aprobada', RECHAZAR:'Huella de '+n+' rechazada', REVOCAR:'Huella de '+n+' quitada',
+         EXENTAR:n+' queda exenta', QUITAR_EXENCION:n+' vuelve a necesitar huella'}[decision]+
+        (m ? ' · '+m+' marca'+(m===1?'':'s')+' aprobada'+(m===1?'':'s') : ''));
+  REV.lista = null;
+  const sem = rangoReciente();
+  Promise.all([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)]).then(()=>renderTab()).catch(()=>renderTab());
+}
+
+/* Configuración → Controles de marcas */
+function seccionLlaveControles(v, txt, estadoTxt){
+  const m = llaveNorm(v('llaveModo'));
+  const con = LLAVES.filter(k=>k.estado==='APROBADA').length, pen = LLAVES.filter(k=>k.estado==='PENDIENTE').length;
+  const activos = EMP.filter(e=>e.activo).length;
+  return '<div class="cfg" style="grid-column:1/-1"><h3>Huella o rostro del celular'+estadoTxt+'</h3>'+
+    '<p class="hint">Cada persona activa una vez la huella, el rostro o el PIN de su propio celular y Administración la aprueba. '+
+      'Al marcar, el celular pide desbloquear y el servidor comprueba la firma: así se sabe que marcó la dueña o el dueño. '+
+      'La huella nunca sale del teléfono. Necesita Android 9 o más nuevo con Chrome, o iPhone con iOS 16 o más nuevo.</p>'+
+    '<p class="hint"><b>Avisar</b>: cada quien puede activarla y la marca se registra siempre; solo se anota si vino con huella. '+
+      '<b>Obligatorio</b>: la marca sin huella verificada queda <b>por revisar</b> (nunca se pierde) y una firma que no corresponde se rechaza. '+
+      'Es independiente de <b>Celular por persona</b>: si los dos están encendidos, cada uno deja su propio motivo y aprobar uno no aprueba el otro.</p>'+
+    (llaveOn() ? '<p style="font-size:12.5px;margin:0 0 10px">Con huella activa: <b>'+con+'</b> de '+activos+' personas'+(pen ? ' · '+pen+' por aprobar' : '')+'.</p>' : '')+
+    '<div class="frow"><div><label>Estado</label><select id="ctl_llaveModo" data-opt="llaveModo">'+
+      [['','Apagado: como hasta hoy'],['avisar','Avisar: se ofrece y se anota, nada queda por revisar'],['obligatorio','Obligatorio: sin huella verificada, por revisar']]
+        .map(([k,t])=>'<option value="'+k+'"'+((m==='apagado'?'':m)===k?' selected':'')+'>'+t+'</option>').join('')+'</select>'+
+      '<div style="font-size:11.5px;color:var(--muted);margin-top:4px;line-height:1.45">Empieza por <b>Avisar</b> y pasa a Obligatorio cuando casi todos tengan la huella activa '+
+        'y la app actualizada. El equipo de recepción no usa huella: en Obligatorio sus marcas quedarían por revisar.</div></div></div>'+
+    txt('llaveAprobadores', 'Usuarios que aprueban huellas', 'administracion', 'Separados por coma. Vacío: los de «Trabajo desde casa»; si también está vacío, los administradores. '+
+        'Lo de una persona de la lista lo resuelven los suplentes.')+
+  '</div>';
 }
 
 /* ---------- Celulares nuevos por aprobar (controlCelulares) ----------
@@ -10697,7 +10823,8 @@ function celularesPorAprobar(){
     return {empId:id, nombre: e ? e.nombre : (al ? al.nombre : id), area: e ? (e.area||'') : '',
             equipo: (al && al.equipo) || (mk && mk.equipo) || 'equipo sin identificar',
             cuando: d && !isNaN(d.getTime()) ? fechaCorta(hoyISO(d))+' '+hhmm(d) : 'fecha desconocida',
-            tenia: !!x.tenia, desde: Number(x.desde)||0};
+            tenia: !!x.tenia, desde: Number(x.desde)||0,
+            huella: MAR.some(m=>m.empId===id && m.dispositivo===x.pend && m.llave==='VERIFICADA')};
   }).sort((a,b)=>a.desde-b.desde);
 }
 
@@ -10715,7 +10842,8 @@ function bloqueCelularesPendientes(){
           '<td class="name">'+esc(nombrePropio(x.nombre))+
             (x.area ? '<div style="font-size:11.5px;color:var(--muted);font-weight:400">'+esc(nombrePropio(x.area))+'</div>' : '')+'</td>'+
           '<td data-l="Equipo">'+esc(x.equipo)+'<div>'+(x.tenia ? '<span class="tag tag-warn" style="font-size:9px">CAMBIO DE CELULAR</span>'
-                                                                 : '<span class="tag tag-info" style="font-size:9px">PRIMER CELULAR</span>')+'</div></td>'+
+                                                                 : '<span class="tag tag-info" style="font-size:9px">PRIMER CELULAR</span>')+
+            (x.huella ? ' <span class="tag tag-ok" style="font-size:9px">HUELLA VERIFICADA</span>' : '')+'</div></td>'+
           '<td class="num" data-l="Desde">'+esc(x.cuando)+'</td>'+
           '<td><div style="display:flex;gap:6px;flex-wrap:wrap">'+
             '<button class="btn btn-sm" data-celok="'+esc(x.empId)+'">Aprobar</button>'+
@@ -11010,7 +11138,7 @@ async function tabControles(b){
                               : ' <span class="tag tag-neutral" style="font-size:10px;vertical-align:middle">APAGADO</span>';
 
   // Quién quedaría sin poder aprobar o cargar: rol que aprueba o está en una lista, sin colaborador vinculado
-  const enListas = listaUsuariosCtl([v('manualUsuarios'), v('casaAprobadores'), v('aprobadoresSuplentes')].join(','));
+  const enListas = listaUsuariosCtl([v('manualUsuarios'), v('casaAprobadores'), v('aprobadoresSuplentes'), v('llaveAprobadores')].join(','));
   const sinVinculo = (us||[]).filter(u=>u.activo && !u.empId && u.rol!=='servicio' &&
     (u.rol==='admin' || u.rol==='permisos' || u.rol==='area' || enListas.indexOf(u.usuario)>=0));
   const servicio = (us||[]).filter(u=>u.rol==='servicio');
@@ -11070,6 +11198,9 @@ async function tabControles(b){
       sw('controlCelulares')+
     '</div>'+
 
+    seccionLlaveControles(v, txt, llaveOn() ? ' <span class="tag tag-ok" style="font-size:10px;vertical-align:middle">'+llaveNorm(CTL.llaveModo).toUpperCase()+'</span>'
+                                            : ' <span class="tag tag-neutral" style="font-size:10px;vertical-align:middle">APAGADO</span>')+
+
     '<div class="cfg" style="grid-column:1/-1"><h3>Quién resuelve lo de RR.HH.</h3>'+
       '<p class="hint">Lo de una persona que está en las listas de arriba (por ejemplo, la marca o el permiso de la propia RR.HH.) no lo resuelve ella.</p>'+
       txt('aprobadoresSuplentes', 'Usuarios suplentes', 'diego', 'Separados por coma. Vacío: otro de la misma lista o un administrador.')+
@@ -11102,7 +11233,11 @@ async function tabControles(b){
     CLAVES_CTL.forEach(k=>{ val[k] = ''; });
     b.querySelectorAll('[data-ctl]').forEach(s=>{ val[s.dataset.ctl] = s.value==='1' ? 'true' : ''; });
     b.querySelectorAll('[data-opt]').forEach(i=>{ val[i.dataset.opt] = String(i.value||'').trim(); });
-    ['manualUsuarios','casaAprobadores','aprobadoresSuplentes'].forEach(k=>{ val[k] = listaUsuariosCtl(val[k]).join(','); });
+    ['manualUsuarios','casaAprobadores','aprobadoresSuplentes','llaveAprobadores'].forEach(k=>{ val[k] = listaUsuariosCtl(val[k]).join(','); });
+    val.llaveModo = llaveNorm(val.llaveModo) === 'apagado' ? '' : llaveNorm(val.llaveModo);
+    if(val.llaveModo==='obligatorio' && llaveNorm(CTL.llaveModo)!=='obligatorio' && !confirm(
+         'Huella obligatoria: desde ahora toda marca sin huella verificada queda POR REVISAR, y una firma que no corresponde se rechaza.\n\n'+
+         'Hazlo cuando casi todos tengan su huella activa y la app actualizada en su celular. ¿Continuar?')) return;
     val.correoGerencia = val.correoGerencia.split(/[,;\s]+/).filter(Boolean).join(', ');
 
     for(const [k, nombre, max] of [['casaDiasAnticipacion','Días hábiles de anticipación',30],['casaTopeMes','Tope de días desde casa',31],
@@ -11117,10 +11252,10 @@ async function tabControles(b){
     if(malos.length) return err('Correo no válido: '+esc(malos.join(', '))+'.');
     if(us){
       const existen = new Set(us.map(u=>u.usuario));
-      const nombrados = listaUsuariosCtl([val.manualUsuarios, val.casaAprobadores, val.aprobadoresSuplentes].join(','));
+      const nombrados = listaUsuariosCtl([val.manualUsuarios, val.casaAprobadores, val.aprobadoresSuplentes, val.llaveAprobadores].join(','));
       const noExisten = nombrados.filter(u=>!existen.has(u));
       if(noExisten.length) return err('Estos usuarios no existen: <b>'+esc(noExisten.join(', '))+'</b>. Escribe el usuario con el que entran al panel (Configuración → Usuarios).');
-      const enciende = ['controlCelulares','controlManuales','controlCasa','controlDiferidos'].some(k=>val[k]==='true');
+      const enciende = ['controlCelulares','controlManuales','controlCasa','controlDiferidos'].some(k=>val[k]==='true') || val.llaveModo!=='';
       const listas = nombrados;
       const sinV = us.filter(u=>u.activo && !u.empId && u.rol!=='servicio' &&
         (u.rol==='admin' || u.rol==='permisos' || u.rol==='area' || listas.indexOf(u.usuario)>=0));
@@ -11879,7 +12014,7 @@ function tabPersonal(b){
     wireJefes(b);
   }else if(PER_SUB==='cel'){
     const gente = EMP.filter(e=>e.activo).sort((a,c)=>a.nombre.localeCompare(c.nombre));
-    b.innerHTML = cab + bloqueCelularesPendientes() +
+    b.innerHTML = cab + bloqueCelularesPendientes() + bloqueLlaves() +
       '<p class="rd" style="margin:0 0 10px">'+(CFG.exigirDispositivo
         ? 'El control de dispositivo está <b>activado</b>: cada quien marca solo desde su celular. Si alguien cambia de teléfono, libéralo aquí.'
         : 'El control de dispositivo está <b>desactivado</b> (Configuración → Sedes y marcaje). Los vínculos se registran igual.')+'</p>'+
