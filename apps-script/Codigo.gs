@@ -2507,8 +2507,13 @@ function creadoDelId(id) {
   return Utilities.formatDate(new Date(ms), TZ, 'yyyy-MM-dd HH:mm');
 }
 
+/* Marcas y rechazos de los últimos CEL_DIAS días: con un vínculo viejo, leer desde
+   su fecha era leer casi todo Marcajes (y Alertas se leía entera) en cada consulta. */
+var CEL_DIAS = 60;
 function listarCelulares() {
   var porEmp = {}, out = [], minDesde = '';
+  var hoy = ahoraISO().fecha;
+  var corte = Utilities.formatDate(new Date(new Date(hoy + 'T12:00:00').getTime() - CEL_DIAS * 86400000), TZ, 'yyyy-MM-dd');
   filas(HOJA.dev, COLS.dev).forEach(function (f) {
     if (!f.emp_id) return;
     var x = { empId: String(f.emp_id), nombre: String(f.nombre || ''), dispositivo: String(f.dispositivo || ''),
@@ -2519,22 +2524,25 @@ function listarCelulares() {
     var d = x.desde.slice(0, 10);
     if (/^\d{4}-\d{2}-\d{2}$/.test(d) && (!minDesde || d < minDesde)) minDesde = d;
   });
-  if (!out.length) return { ok: true, celulares: [] };
-  // El equipo con que se vinculó: lo que declaró el celular en su primera marca con ese id
-  var mar = filasDesde(HOJA.mar, COLS.mar, minDesde || '0000-01-01');
+  if (!out.length) return { ok: true, celulares: [], dias: CEL_DIAS, desde: corte };
+  // El equipo con que se vinculó: lo que declaró el celular en su primera marca con ese
+  // id dentro de la ventana (si se vinculó antes, la primera de los últimos CEL_DIAS días)
+  var mar = filasDesde(HOJA.mar, COLS.mar, minDesde && minDesde > corte ? minDesde : corte);
   for (var i = 0; i < mar.length; i++) {
     var x = porEmp[String(mar[i].emp_id)];
     if (!x || !x.dispositivo || String(mar[i].dispositivo) !== x.dispositivo) continue;
+    if (fechaTexto(mar[i].fecha) < corte) continue;      // una fila fuera de orden, anterior a la ventana
     x.marcas++;
     if (!x.primeraMarca) { x.primeraMarca = fechaTexto(mar[i].fecha) + ' ' + horaTexto(mar[i].hora); x.equipo = String(mar[i].equipo || ''); }
   }
   // Intentos rechazados desde otro equipo, desde que tiene este vínculo
   var hAle = libro().getSheetByName(HOJA.ale);
   if (hAle && hAle.getLastRow() > 1) {
-    filas(HOJA.ale, COLS.ale).forEach(function (a) {
+    filasDesde(HOJA.ale, COLS.ale, corte).forEach(function (a) {
       var y = porEmp[String(a.emp_id)];
       if (!y || String(a.tipo || '').indexOf('MARCAJE RECHAZADO') !== 0) return;
       var f = fechaTexto(a.fecha);
+      if (f < corte) return;
       if (y.desde && f < y.desde.slice(0, 10)) return;
       y.intentos++;
       var eq = String(a.equipo || '');
@@ -2542,7 +2550,7 @@ function listarCelulares() {
       if (eq && y.equiposRechazados.indexOf(eq) < 0 && y.equiposRechazados.length < 5) y.equiposRechazados.push(eq);
     });
   }
-  return { ok: true, celulares: out };
+  return { ok: true, celulares: out, dias: CEL_DIAS, desde: corte };
 }
 
 /** Libera el vínculo para que la persona pueda registrar otro celular. */

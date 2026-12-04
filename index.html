@@ -11275,7 +11275,7 @@ function fechaHoraCorta(s){
   if(!/^\d{4}-\d{2}-\d{2}/.test(s)) return s || '—';
   return fechaCorta(s.slice(0,10)) + (s.length > 10 ? ' '+s.slice(11,16) : '');
 }
-function pintarCelularesVinculados(cont, lista){
+function pintarCelularesVinculados(cont, lista, dias){
   const por = {}; lista.forEach(c=>{ por[c.empId] = c; });
   const conCel = EMP.filter(e=>e.activo && e.modalidad!=='EXENTO' && por[e.id] && por[e.id].dispositivo)
     .sort((a,b)=>(por[b.id].intentos||0)-(por[a.id].intentos||0) || a.nombre.localeCompare(b.nombre));
@@ -11285,7 +11285,7 @@ function pintarCelularesVinculados(cont, lista){
     (nRech ? '<div class="alert alert-warn" style="text-align:left;margin-bottom:12px"><b>'+nRech+' persona'+(nRech===1?'':'s')+
       ' con intentos rechazados desde otro equipo.</b> Compara el equipo: si es su mismo celular con otro navegador '+
       '(por ejemplo, abrió el enlace dentro de WhatsApp), pídele que abra la app desde el ícono instalado; si cambió de celular, libéralo.</div>' : '')+
-    '<div class="tblscroll"><table class="tcards"><thead><tr><th>Colaborador</th><th>Se vinculó con</th><th>Desde</th><th>Rechazos desde otro equipo</th><th></th></tr></thead><tbody>'+
+    '<div class="tblscroll"><table class="tcards"><thead><tr><th>Colaborador</th><th>Se vinculó con</th><th>Desde</th><th>Rechazos desde otro equipo'+(dias ? ' (últimos '+dias+' días)' : '')+'</th><th></th></tr></thead><tbody>'+
     (conCel.length ? conCel.map(e=>{
       const c = por[e.id];
       return '<tr>'+
@@ -12433,7 +12433,7 @@ function tabCfg(b){
       // servidor anterior no conoce 'celulares' y entonces se muestra lo de siempre.
       let rc = null;
       try{ rc = await api('celulares', {}, {timeout:25000}); }catch(e){ rc = null; }
-      if(rc && rc.ok && Array.isArray(rc.celulares)){ pintarCelularesVinculados(cont, rc.celulares); return; }
+      if(rc && rc.ok && Array.isArray(rc.celulares)){ pintarCelularesVinculados(cont, rc.celulares, rc.dias); return; }
       const r = await api('arranque', {}, {timeout:25000});
       const devs = (r && r.dispositivos) || {};
       const conCel = EMP.filter(e=>e.activo && e.modalidad!=='EXENTO' && devs[e.id]);
