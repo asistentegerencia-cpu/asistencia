@@ -174,7 +174,8 @@ function manejar(e, p) {
   // Quien escribe borra la memoria ANTES de escribir; un pedido que leyó la hoja
   // mientras tanto pudo dejar en ella lo de antes por 15 minutos. Se borra otra vez
   // al terminar (solo los pedidos que escribieron: marcar no pasa por aquí).
-  if (MEMO_ESCRIBE_) olvidar();
+  // flush: que lo escrito ya esté en la hoja cuando el próximo pedido la relea.
+  if (MEMO_ESCRIBE_) { try { SpreadsheetApp.flush(); } catch (e) { } olvidar(); }
   return responder(r, callback);
 }
 
@@ -767,13 +768,19 @@ function memo(clave, calcular) {
     }
   }
 
+  // Si alguien escribe mientras esto lee la hoja, olvidar() cambia memo_ver y lo
+  // leído (ya viejo) no se guarda: lo mismo que hace calentar().
+  var ver = null;
+  if (cache && !MEMO_ESCRIBE_) { try { ver = cache.get('memo_ver'); } catch (e) { ver = null; } }
   var valor = calcular();
   MEMO_[clave] = valor;
   // Si no entra (100 KB por clave) se sigue sin memoria: esto es una mejora de
   // velocidad, no puede ser el motivo de que algo falle.
   // Quien escribe lee ANTES de escribir: si dejara eso en la memoria compartida,
   // los demás verían durante cinco minutos la hoja sin lo que acaba de escribir.
-  if (cache && !MEMO_ESCRIBE_) { try { guardarMemoria(cache, clave, JSON.stringify(valor)); } catch (e) { } }
+  if (cache && !MEMO_ESCRIBE_) {
+    try { if (cache.get('memo_ver') === ver) guardarMemoria(cache, clave, JSON.stringify(valor)); } catch (e) { }
+  }
   return valor;
 }
 
@@ -788,12 +795,29 @@ var MEMO_MAX_TROZOS = 12;
 
 function guardarMemoria(cache, clave, texto) {
   if (texto.length <= MEMO_TROZO) { cache.put(clave, texto, MEMO_SEG); return; }
-  var n = Math.ceil(texto.length / MEMO_TROZO);
-  if (n > MEMO_MAX_TROZOS) return;                       // demasiado grande: sin memoria, como antes
   var marca = String(new Date().getTime()) + String(Math.random()).slice(2, 8), partes = {};
-  for (var i = 0; i < n; i++) partes[clave + '_t' + i] = marca + '|' + texto.slice(i * MEMO_TROZO, (i + 1) * MEMO_TROZO);
+  var i = 0, n = 0;
+  while (i < texto.length) {
+    var j = Math.min(i + MEMO_TROZO, texto.length);
+    // Un emoji son dos unidades (par sustituto): cortarlo al medio lo estropea si
+    // la memoria guarda cada trozo en UTF-8. Se corta uno antes.
+    var u = texto.charCodeAt(j - 1);
+    if (j < texto.length && u >= 0xD800 && u <= 0xDBFF) j--;
+    if (n >= MEMO_MAX_TROZOS) return;                     // demasiado grande: sin memoria, como antes
+    partes[clave + '_t' + n] = marca + '|' + texto.slice(i, j);
+    n++; i = j;
+  }
   cache.putAll(partes, MEMO_SEG);
   cache.put(clave, 'TROZOS|' + n + '|' + marca, MEMO_SEG);   // la principal al final
+}
+
+/* Todas las claves de la memoria: las principales y sus posibles trozos. */
+function clavesDeMemoria() {
+  var ks = MEMO_CLAVES.slice();
+  for (var k = 0; k < MEMO_CLAVES.length; k++) {
+    for (var i = 0; i < MEMO_MAX_TROZOS; i++) ks.push(MEMO_CLAVES[k] + '_t' + i);
+  }
+  return ks;
 }
 
 function leerMemoria(cache, clave) {
@@ -817,7 +841,7 @@ function olvidar() {
   MEMO_ESCRIBE_ = true;
   try {
     var c = CacheService.getScriptCache();
-    c.removeAll(MEMO_CLAVES);
+    c.removeAll(clavesDeMemoria());           // las principales y todos sus trozos
     c.put('memo_ver', String(new Date().getTime()) + Math.random(), 21600);   // ver calentar()
   } catch (e) { }
 }
@@ -3043,9 +3067,23 @@ function marcar(p) {
                         String(cfg.gpsModo) === 'bloquear' &&
                         String(emp.modalidad || 'PRESENCIAL') === 'PRESENCIAL';
     var permisoCasa = vaAValidarGps ? permisoAprobado(emp.id, fecha, 'CASA') : null;
+    // La programación viene de la memoria (hasta 15 min). Antes de rechazar a alguien
+    // por la ubicación se relee la hoja: si la jefatura acaba de ponerle hoy un tramo
+    // desde casa (desde la app o a mano), no se le exige estar en la oficina.
+    var sinCoords = p.lat === undefined || p.lat === '' || p.lat === null ||
+                    p.lng === undefined || p.lng === '' || p.lng === null;
+    if (vaAValidarGps && !permisoCasa && (sinCoords || fueraZona)) {
+      var progHoja = null;
+      try { progHoja = leerProgramacionDeHoja(); } catch (e) { progHoja = null; }
+      var tramoHoja = progHoja ? segmentoEn(progHoja, emp.id, fecha, hora, true) : null;
+      if (tramoHoja && tramoHoja.modalidad === 'REMOTO') {
+        prog = progHoja;
+        ev = evaluarEntrada(emp, fecha, hora, cfg, prog);
+        vaAValidarGps = false;
+      }
+    }
     if (vaAValidarGps && !permisoCasa) {
-      if (p.lat === undefined || p.lat === '' || p.lat === null ||
-          p.lng === undefined || p.lng === '' || p.lng === null) {
+      if (sinCoords) {
         registrarBloqueoServidor(emp, cfg, p, 'sin_ubicacion', tipo, null, diferido);
         return { ok: false, motivo: 'sin_ubicacion',
                  error: 'Sin ubicación activada no se puede registrar tu asistencia. ' +
