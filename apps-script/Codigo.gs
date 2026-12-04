@@ -1383,7 +1383,16 @@ function pedirPermiso(p) {
   if (p.adjuntoUrl && /^https:\/\/(drive|docs)\.google\.com\//.test(String(p.adjuntoUrl))) {
     adjuntoUrl = String(p.adjuntoUrl);
   }
-  if (esMedico && !adjuntoUrl && !p.adjunto) {
+  // Los días siguientes de un descanso médico cuya foto no se pudo guardar en el
+  // primero llegan sin foto (el celular no la vuelve a subir). Se aceptan solo si ya
+  // hay una solicitud pendiente de esa persona, con el mismo motivo y sin certificado.
+  var sinFotoAceptada = false;
+  if (esMedico && !adjuntoUrl && !p.adjunto && String(p.fotoFallida) === 'true') {
+    sinFotoAceptada = leerPermisosDeHoja().some(function (x) {
+      return String(x.empId) === emp.id && x.estado === 'PENDIENTE' && x.motivo === motivo && !x.adjunto;
+    });
+  }
+  if (esMedico && !adjuntoUrl && !p.adjunto && !sinFotoAceptada) {
     return { ok: false, motivo: 'sin_certificado', error: 'Adjunta la foto del certificado médico.' };
   }
 
@@ -1395,8 +1404,16 @@ function pedirPermiso(p) {
   if (p.adjunto && !adjuntoUrl) {
     var fotoMala = fotoInvalida(String(p.adjunto));
     if (fotoMala) return { ok: false, error: 'No se pudo guardar la foto: ' + fotoMala };
-    try { adjuntoUrl = guardarAdjunto(emp, fecha, String(p.adjunto)); }
-    catch (e) { falloAdjunto = (e && e.message ? e.message : String(e)) || 'sin detalle'; }
+    // Si ya hay una solicitud pendiente igual (doble toque, o reintento tras cortarse
+    // la espera) no se sube nada: dentro del candado se devuelve esa. Se lee la hoja
+    // directo, sin memoria, para no dejarle una copia vieja a la comprobación de dentro.
+    var yaPedidoAntes = leerPermisosDeHoja().some(function (x) {
+      return String(x.empId) === emp.id && x.fecha === fecha && x.tipo === tipo && x.estado === 'PENDIENTE';
+    });
+    if (!yaPedidoAntes) {
+      try { adjuntoUrl = guardarAdjunto(emp, fecha, String(p.adjunto)); }
+      catch (e) { falloAdjunto = (e && e.message ? e.message : String(e)) || 'sin detalle'; }
+    }
   }
 
   // Los correos se mandan DESPUÉS de soltar el candado: cada uno tarda alrededor de

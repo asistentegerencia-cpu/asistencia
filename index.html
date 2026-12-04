@@ -6097,12 +6097,13 @@ function solicitarPermiso(emp, tipoInicial, pre){
       for(const f of dias){
         b.textContent = 'Enviando '+(ok+1)+' de '+dias.length+'…';
         try{
-          // La foto viaja solo con el primer día; los demás llevan el enlace ya guardado
-          const conFoto = adjunto && !adjuntoUrl;
-          const r = await api('permiso', {ident: emp.dni || emp.id, tipo: t.viajaComo || tipo, fecha:f,
+          // La foto viaja solo con el primer día; los demás llevan el enlace ya guardado.
+          // Si Drive no la guardó, no se vuelve a subir: los demás días van sin foto.
+          const conFoto = adjunto && !adjuntoUrl && !avisoFoto;
+          const r = await api('permiso', Object.assign({ident: emp.dni || emp.id, tipo: t.viajaComo || tipo, fecha:f,
                                           hora:'', horaFin:'', motivo:texto,
                                           adjunto: conFoto ? adjunto : '', adjuntoUrl,
-                                          sinCorreo: f !== dias[0]},
+                                          sinCorreo: f !== dias[0]}, avisoFoto ? {fotoFallida:true} : {}),
                               conFoto ? {timeout:90000, soloPost:true} : {timeout:20000});
           if(r && r.ok){
             ok++;
@@ -6111,13 +6112,15 @@ function solicitarPermiso(emp, tipoInicial, pre){
               if(r.permiso.adjunto) adjuntoUrl = r.permiso.adjunto;
             }
             // Drive no guardó la foto: la solicitud quedó registrada igual, pero sin certificado
-            if(r.avisoAdjunto) avisoFoto = r.avisoAdjunto;
+            if(r.avisoAdjunto && !avisoFoto) avisoFoto = r.avisoAdjunto;
           }
           else err = (r && r.error) || 'No se pudo enviar';
         }catch(e){ err = 'Sin conexión'; break; }
       }
       if(ok === dias.length){ m.remove(); toast('Solicitud enviada: '+ok+' día'+(ok===1?'':'s')); renderMark();
-                              if(avisoFoto) alert(avisoFoto); }
+                              if(avisoFoto) alert(dias.length === 1 ? avisoFoto
+                                : 'Se registraron los '+ok+' días, pero la foto del certificado no se pudo guardar '+
+                                  '(no quedó en ninguno de ellos). Envíasela a Administración.'); }
       else{ b.disabled = false; b.textContent = 'Enviar';
             toast('Se enviaron '+ok+' de '+dias.length+' días. '+err+'. Vuelve a intentar.'); }
       return;
