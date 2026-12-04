@@ -3551,6 +3551,7 @@ async function sincronizarArranque(){
   if(r.dispositivos && typeof r.dispositivos === 'object') DISP = r.dispositivos;
   // v27: celulares nuevos que esperan aprobación (solo llega con el control encendido)
   CEL_PEND = (r.celularesPendientes && typeof r.celularesPendientes === 'object') ? r.celularesPendientes : {};
+  MEMO = r.memo && typeof r.memo === 'object' ? r.memo : null;
   if(Array.isArray(r.alertas)) ALERTAS = r.alertas;
   if(Array.isArray(r.permisos)) PERMISOS = r.permisos;
   if(Array.isArray(r.jefes)) JEFES = r.jefes;
@@ -3615,6 +3616,7 @@ const TOPE_CODIGOS = [['NO_PUDE_MARCAR','No pude marcar mi entrada'],['CASA_EMER
   ['OLVIDO_ENTRADA','Olvidé marcar mi entrada'],['JORNADA_SIN_MARCAR','Trabajé y no marqué']];
 const TOPE_CODIGOS_DEF = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
 let CTL = {};          // lo que mandó el servidor (las listas de usuarios y correos, solo a administración)
+let MEMO = null;       // incidencias: {registra, empId} de quien entró al panel (lo manda el arranque)
 let CEL_PEND = {};     // {empId: {pend, desde, tenia}}: celulares nuevos esperando aprobación
 function leerControles(cfg){
   CTL = {};
@@ -9970,8 +9972,9 @@ function etiquetasIncidencia(p){
   else if(p.memorandum==='NO_APLICA') t.push('<span class="tag tag-neutral" title="No está en planilla">MEMORÁNDUM NO APLICA</span>');
   return t.length ? '<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px">'+t.join('')+'</div>' : '';
 }
+/* Solo a quien el servidor dejaría (manualUsuarios o, sin lista, administración) y nunca sobre lo propio */
 function botonMemo(p){
-  return p.memorandum==='CORRESPONDE' && ctlOn('controlIncidencias') && !(USUARIO && USUARIO.empId && USUARIO.empId===p.empId)
+  return p.memorandum==='CORRESPONDE' && ctlOn('controlIncidencias') && !!MEMO && MEMO.registra && MEMO.empId!==String(p.empId)
     ? '<button class="btn btn-sm btn-line" data-memo="'+esc(p.id)+'">Memorándum entregado</button>' : '';
 }
 async function memorandumEntregado(id){

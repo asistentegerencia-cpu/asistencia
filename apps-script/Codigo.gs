@@ -985,6 +985,12 @@ function arranque(rol, p) {
     });
     r.rol = rol;
   }
+  // Incidencias: si quien entró puede registrar «Memorándum entregado» (el panel
+  // esconde el botón a quien el servidor rechazaría). Apagado, no viaja.
+  if (rol && incidenciasActivas(cfg)) {
+    var yo = quienPide(p || {});
+    r.memo = { registra: registraMemorandum(cfg, yo), empId: yo && yo.empId ? String(yo.empId) : '' };
+  }
   // El jefe de área recibe lo mismo, pero solo de la gente de sus áreas
   if (rol === 'area') {
     var amb = ambitoDe(p || {});
@@ -1598,7 +1604,8 @@ function pedirPermiso(p) {
       var nuevoDia = !cOlv.claves[fecha + '|' + inc.codigo];
       var nOlv = cOlv.n + (nuevoDia ? 1 : 0);
       if (nuevoDia && nOlv >= 3) {
-        correos.push(avisarOlvidos.bind(null, emp, nOlv, fecha.slice(0, 7), tipo === 'ENTRADA_OLVIDO' ? 'entrada' : 'salida'));
+        correos.push(avisarOlvidos.bind(null, emp, nOlv, fecha.slice(0, 7), tipo === 'ENTRADA_OLVIDO' ? 'entrada' : 'salida',
+                                        inc.periodo === 'este mes' ? '' : inc.periodo));
       }
     } else if (!inc && (tipo === 'SALIDA_OLVIDO' || tipo === 'ENTRADA_OLVIDO')) {
       var mes = fecha.slice(0, 7);
@@ -2460,11 +2467,13 @@ function jefeResolver(p) {
 }
 
 /* Desde el tercer olvido del mes (de salida o de entrada): correo al jefe de área y a Administración. */
-function avisarOlvidos(emp, n, mes, que) {
+function avisarOlvidos(emp, n, mes, que, periodo) {
   que = que || 'salida';
-  var cuerpo = emp.nombre + ' (' + emp.area + ') ya lleva ' + n + ' olvidos de marcar su ' + que + ' en ' + mes + '.\n\n' +
+  // periodo: solo con el control de incidencias y 30 días corridos («en 30 días corridos»)
+  var cuerpo = emp.nombre + ' (' + emp.area + ') ya lleva ' + n + ' olvidos de marcar su ' + que + ' ' +
+               (periodo || 'en ' + mes) + '.\n\n' +
                'Cada olvido queda como solicitud de corrección para aprobar. Conviene conversarlo con esa persona.';
-  avisarPorCorreo(leerConfig(), emp.nombre + ': ' + n + ' olvidos de ' + que + ' este mes', cuerpo);
+  avisarPorCorreo(leerConfig(), emp.nombre + ': ' + n + ' olvidos de ' + que + ' ' + (periodo || 'este mes'), cuerpo);
   var emps = leerPersonal();
   leerJefes().forEach(function (j) {
     if (j.empId === emp.id || j.areas.indexOf(emp.area) < 0) return;
@@ -4045,6 +4054,12 @@ function cerrarIncidencia(cfg, emp, fecha, inc, permisos) {
     inc.memoModo = String(cfg.memorandumModo || '').trim().toLowerCase() === 'apagado' ? 'apagado' : 'avisar';
     if (inc.tope > 0 && inc.n > inc.tope && inc.diaNuevo && inc.memoModo !== 'apagado') {
       inc.memorandum = emp.planilla === false ? 'NO_APLICA' : 'CORRESPONDE';
+      // Si en el periodo ya hay uno por entregar o entregado, este se anota pero
+      // no manda otro correo «corresponde memorándum» (queda la alerta).
+      inc.yaAvisado = (permisos || []).some(function (x) {
+        return String(x.empId) === String(emp.id) && codigoIncidencia(x) === 'OLVIDO_SALIDA' &&
+               (x.memorandum === 'CORRESPONDE' || x.memorandum === 'ENTREGADO') && inc.dias.indexOf(x.fecha) >= 0;
+      });
     }
   } else if (inc.cuenta) {
     var cnt = contarIncidencias(emp, fecha, codTope, cfg, permisos);
@@ -4110,9 +4125,11 @@ function avisarMemorandum(cfg, emp, inc, fecha) {
   var cfgCorreo = dest.length ? mezclar(cfg, { correoAlertas: dest.join(',') }) : cfg;
   var cuando = inc.periodo === 'este mes' ? 'en ' + MESES[Number(fecha.slice(5, 7)) - 1] : inc.periodo;
   var resumen = inc.n + ' olvidos de salida ' + cuando + ' (días ' + listaDias(inc.dias) + ')';
-  var envio = avisarPorCorreo(cfgCorreo, 'Corresponde memorándum: ' + emp.nombre + ', ' + resumen,
+  var envio = inc.yaAvisado ? 'sin correo: el periodo ya tiene uno por entregar o entregado'
+    : avisarPorCorreo(cfgCorreo, 'Corresponde memorándum: ' + emp.nombre + ', ' + resumen,
     'Corresponde memorándum: ' + emp.nombre + ' (' + (emp.area || 'sin área') + ') lleva ' + resumen + '.\n\n' +
-    'El tope sin consecuencia es ' + inc.tope + ' al mes. El pedido de la salida sigue su curso normal: apruébalo o ' +
+    'El tope sin consecuencia es ' + inc.tope + (inc.periodo === 'este mes' ? ' al mes' : ' en 30 días corridos') +
+    '. El pedido de la salida sigue su curso normal: apruébalo o ' +
     'recházalo en el panel. Cuando entregues el memorándum, regístralo en la pestaña Permisos con «Memorándum entregado».');
   registrarAlerta('CORRESPONDE MEMORÁNDUM', emp, resumen + '.', {}, envio);
   return envio;
@@ -4120,9 +4137,16 @@ function avisarMemorandum(cfg, emp, inc, fecha) {
 
 /**
  * «Memorándum entregado» (acción memorandum): lo registra quien carga las marcas
- * manuales (manualUsuarios; sin lista, administración), con su usuario vinculado,
- * nunca sobre lo propio, y solo si la fila dice CORRESPONDE.
+ * manuales (manualUsuarios, sea cual sea su rol; sin lista, administración), con
+ * su usuario vinculado, nunca sobre lo propio, y solo si la fila dice CORRESPONDE.
  */
+function registraMemorandum(cfg, x) {
+  if (!x || !x.empId || x.rol === 'servicio') return false;
+  var lista = listaUsuarios(cfg.manualUsuarios);
+  if (!lista.length) return esAdministrador(x);
+  return lista.indexOf(x.usuario) >= 0 || listaUsuarios(cfg.aprobadoresSuplentes).indexOf(x.usuario) >= 0;
+}
+
 function entregarMemorandum(p) {
   olvidar();
   var cfg = leerConfig();
@@ -4130,9 +4154,9 @@ function entregarMemorandum(p) {
   var x = quienPide(p);
   if (!x) return { ok: false, motivo: 'no_autorizado', error: 'Entra al panel con tu usuario.' };
   if (!x.empId) return { ok: false, motivo: 'no_autorizado', error: MSG_SIN_VINCULO };
-  if (x.rol !== 'admin' && x.rol !== 'permisos') {
-    return { ok: false, motivo: 'no_autorizado', error: 'El memorándum lo registra RR.HH. o administración.' };
-  }
+  // Como resolver un permiso con la lista: manda manualUsuarios (ahí puede estar
+  // RR.HH. con rol de solo vista); sin lista, administración. Lo verifica
+  // autorizadoPorLista con la fila ya leída (nunca lo propio).
   var id = String(p.id || '');
   if (!id) return { ok: false, error: 'Indica qué solicitud.' };
   var lock = LockService.getScriptLock();
