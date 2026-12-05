@@ -5209,7 +5209,8 @@ function llavesParaPanel() {
     return { empId: String(k.emp_id), nombre: String(k.nombre || ''), credId: String(k.cred_id || ''), estado: String(k.estado || ''),
              proveedor: String(k.proveedor || ''), sincronizable: String(k.sincronizable) === 'SI', equipo: String(k.equipo || ''),
              dispositivo: String(k.dispositivo || ''), desdeAprobado: String(k.desde_celular_aprobado) === 'SI',
-             creada: c || 0, resueltoPor: String(k.resuelto_por || ''), resueltoEl: r || 0, detalle: String(k.detalle || '') };
+             creada: c || 0, resueltoPor: String(k.resuelto_por || ''), resueltoEl: r || 0, detalle: String(k.detalle || ''),
+             creadaPor: String(k.creada_por || '') };
   });
 }
 

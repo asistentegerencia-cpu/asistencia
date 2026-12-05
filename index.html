@@ -3661,7 +3661,8 @@ const RAZON_REVISION = {
   LLAVE_VENCIDA:'La huella llegó fuera de tiempo (reloj del celular o ficha vencida)',
   LLAVE_PENDIENTE:'Su huella espera aprobación',
   LLAVE_SIN_COMPROBAR:'No se pudo comprobar la huella (se reintenta sola cada 15 min)',
-  LLAVE_INVALIDA:'La huella no corresponde a esa persona o a esa marca'
+  LLAVE_INVALIDA:'La huella no corresponde a esa persona o a esa marca',
+  LLAVE_REVOCADA:'Marcó con una huella que Administración ya retiró'
 };
 function razonesRevision(m){
   return String(m.revisionMotivo||'').split(',').filter(Boolean).map(c=>RAZON_REVISION[c] || c);
@@ -3669,7 +3670,7 @@ function razonesRevision(m){
 /* Alertas que no son señales de suplantación: avisos de los controles */
 const ALERTAS_INFORMATIVAS = ['CELULAR NUEVO POR APROBAR','CELULAR APROBADO','CELULAR RECHAZADO','CELULAR LIBERADO',
                               'MARCAS BORRADAS','CASA SIN AVISO','HUELLA NUEVA POR APROBAR','HUELLA APROBADA',
-                              'HUELLA RECHAZADA','HUELLA REVOCADA','HUELLA EXENTA','HUELLA SIN EXENCIÓN'];
+                              'HUELLA RECHAZADA','HUELLA REVOCADA','HUELLA EXENTA','HUELLA SIN EXENCIÓN','HUELLA REEMPLAZADA'];
 
 /* ---- Empujar al servidor lo que se edita en el panel ----
    Sin esto, el padrón y la configuración se guardan solo en este navegador y la
@@ -6976,9 +6977,14 @@ async function marcar(){
           return;
         }
         if(r.motivo==='llave_invalida'){
-          // Modo obligatorio: la firma no corresponde. Se explica y se renueva la ficha.
+          // Modo obligatorio: la firma no corresponde. Se explica qué hacer, se renueva
+          // la ficha y la tarjeta de la huella ofrece activarla de nuevo.
           $('#mkAlert').innerHTML = '<div class="alert alert-bad" style="text-align:left">'+
-            '<b>No se registró tu marca.</b><br>'+esc(r.error||'')+'</div>';
+            '<b>No se registró tu marca.</b><br>'+esc(r.error||'')+
+            '<br><br><b>Qué hacer:</b> vuelve a tocar Marcar y desbloquea con <b>tu</b> huella o rostro. '+
+            'Si cambiaste de celular o borraste la llave, toca «Activar huella» aquí abajo. '+
+            'Si aun así no te deja, pide a Administración que registre tu marca.</div>';
+          llaveGuardar(emp.id, {fallo:'llave_invalida'});
           llaveRefrescar(emp, true);
           return;
         }
@@ -7361,6 +7367,8 @@ function llaveSoporte(){
   const ios = ua.match(/(?:iPhone|iPad|iPod).*? OS (\d+)[_.]/);
   if(ios && +ios[1] < 16) return {ok:false, razon:'viejo', que:'iOS '+ios[1]};
   if(!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials) return {ok:false, razon:'navegador'};
+  // Huawei y Honor sin servicios de Google: el navegador existe pero no ofrece la llave
+  if(LLAVE_UVPA === false && /HUAWEI|Huawei|HONOR|Honor|HarmonyOS/.test(ua)) return {ok:false, razon:'huawei'};
   if(LLAVE_UVPA === false) return {ok:false, razon:'sinbloqueo'};
   return {ok:true};
 }
@@ -7472,6 +7480,8 @@ function pintarLlave(emp){
       ? 'Abriste la app <b>dentro de otra aplicación</b> (WhatsApp, Facebook…). Ábrela en <b>'+(esIphone() ? 'Safari' : 'Chrome')+'</b>: toca los tres puntos o el ícono de compartir y elige «Abrir en el navegador».'
       : sop.razon==='viejo'
       ? 'Tu celular tiene <b>'+esc(sop.que)+'</b> y la huella necesita Android 9 o iPhone con iOS 16 o más nuevo.'
+      : sop.razon==='huawei'
+      ? 'Tu celular <b>Huawei u Honor</b> no trae los servicios de Google que la huella necesita en el navegador. No es algo que puedas arreglar tú: pide a Administración que te <b>exima</b> de la huella.'
       : sop.razon==='sinbloqueo'
       ? 'Tu celular no tiene <b>huella, rostro ni PIN</b> configurado para desbloquear. Configúralo en los ajustes del teléfono y vuelve a abrir la app.'
       : 'Este navegador no permite usar la huella. Usa <b>Chrome</b> en Android o <b>Safari</b> en iPhone.';
@@ -7485,7 +7495,11 @@ function pintarLlave(emp){
     return;
   }
   if(llaveNecesitaAlta(emp, st)){
-    const texto = st.fallo
+    const texto = st.fallo==='REVOCADA'
+      ? '<b>Administración retiró la huella con la que marcaste.</b><br>Actívala de nuevo aquí en tu celular y espera a que la aprueben. Mientras tanto tus marcas quedan por revisar.'
+      : st.fallo==='llave_invalida'
+      ? '<b>Tu huella no coincidió en la última marca.</b><br>Si cambiaste de celular, borraste la llave o cambiaste de cuenta de Google, actívala de nuevo aquí. Si no es tu caso, avisa a Administración.'
+      : st.fallo
       ? '<b>Tu huella no funcionó en la última marca.</b><br>Si cambiaste de celular o borraste la llave, actívala de nuevo aquí. Si solo cancelaste, ignora este aviso.'
       : '<b>Marca con tu huella o tu rostro.</b><br>Actívala una vez en este celular: Administración la aprueba y desde entonces tus marcas quedan confirmadas. '+
         'Tu huella no sale del teléfono.'+(oblig ? '<br>Sin huella activada tus marcas quedan <b>por revisar</b>.' : '');
@@ -7575,12 +7589,18 @@ async function llaveEsperarFirma(h, emp){
 const LLAVE_TEXTO = {
   SIN_LLAVE: 'aún no activaste tu huella', SIN_FIRMA: 'no se desbloqueó con tu huella',
   VENCIDA: 'la huella llegó fuera de tiempo', LLAVE_PENDIENTE: 'tu huella espera aprobación',
-  SIN_COMPROBAR: 'no se pudo comprobar la huella ahora (se reintenta sola)', INVALIDA: 'la huella no corresponde'
+  SIN_COMPROBAR: 'no se pudo comprobar la huella ahora (se reintenta sola)', INVALIDA: 'la huella no corresponde',
+  REVOCADA: 'marcaste con una huella que Administración ya retiró; actívala de nuevo'
 };
 /* Después de una marca aceptada: guarda la ficha nueva y, si quedó por revisar, lo dice */
 function llaveTrasMarca(emp, r){
   if(!r || !r.llave || !emp) return;
   if(r.llave.ficha) llaveGuardar(emp.id, {ficha: r.llave.ficha, t: Date.now()});
+  // Huella retirada o que no coincidió: la tarjeta ofrece activarla de nuevo
+  if(r.llave.resultado==='REVOCADA' || r.llave.resultado==='INVALIDA'){
+    llaveGuardar(emp.id, {fallo: r.llave.resultado==='REVOCADA' ? 'REVOCADA' : 'llave_invalida'});
+    llaveRefrescar(emp, true);
+  }
   if(r.llave.revisar && !r.duplicado){
     const t = 'Tu marca quedó guardada y Administración la revisará: '+(LLAVE_TEXTO[r.llave.resultado] || 'revisión de la huella')+'.';
     r.aviso = r.aviso ? r.aviso+' '+t : t;
@@ -8278,8 +8298,8 @@ function bandejaPendientes(){
       '<button class="btn btn-sm btn-line" data-celno="'+esc(x.empId)+'">Rechazar</button></div>')).join(''));
   if(dc.llaves.length) h += seccion('🔐 Huellas por aprobar', dc.llaves.length, dc.llaves.map(k=>
     linea('<b>'+esc(nombrePropio(k.nombre))+'</b> · '+llaveEquipo(k)+' · '+esc(llaveCuando(k.creada))+
-        (k.desdeAprobado ? '' : ' <span class="tag tag-warn" style="font-size:10px">no es su celular aprobado</span>'),
-      esMio(k.empId) ? '' : '<div style="display:flex;gap:7px"><button class="btn btn-sm" data-llave="APROBAR" data-emp="'+esc(k.empId)+'" data-cred="'+esc(k.credId)+'">Aprobar</button>'+
+        (k.desdeAprobado ? '' : ' <span class="tag tag-warn" style="font-size:10px">no es su celular aprobado</span>')+llaveSesionTag(k),
+      (esMio(k.empId) || llaveDeMiSesion(k)) ? '' : '<div style="display:flex;gap:7px"><button class="btn btn-sm" data-llave="APROBAR" data-emp="'+esc(k.empId)+'" data-cred="'+esc(k.credId)+'">Aprobar</button>'+
       '<button class="btn btn-sm btn-line" data-llave="RECHAZAR" data-emp="'+esc(k.empId)+'" data-cred="'+esc(k.credId)+'">Rechazar</button></div>')).join(''));
   if(dc.revisar) h += seccion('🔎 Marcas por revisar', dc.revisar,
     linea('Llegaron con retraso, desde un celular sin aprobar o se cargaron a mano con un motivo fuera de la lista. Quedaron guardadas: falta tu visto.',
@@ -10711,6 +10731,9 @@ function wireControles(b){
 const llaveOn = ()=>llaveNorm(CTL.llaveModo) !== 'apagado';
 const llaveOblig = ()=>llaveNorm(CTL.llaveModo) === 'obligatorio';
 const esMio = empId=>!!(USUARIO && USUARIO.empId && USUARIO.empId === empId);
+/* La activó alguien con MI sesión: tampoco la apruebo yo (el servidor lo impide igual) */
+const llaveDeMiSesion = k=>!!(USUARIO && k && k.creadaPor && USUARIO.usuario === k.creadaPor);
+const llaveSesionTag = k=>k && k.creadaPor ? ' <span class="tag tag-warn" style="font-size:9px" title="Se activó con la sesión de ese usuario del panel">ACTIVADA CON LA SESIÓN DE '+esc(String(k.creadaPor).toUpperCase())+'</span>' : '';
 
 function llavesPorAprobar(){
   if(ROL !== 'admin' || !llaveOn()) return [];
@@ -10726,19 +10749,22 @@ function bloqueLlaves(){
   const pend = llavesPorAprobar();
   const gente = EMP.filter(e=>e.activo).sort((a,c)=>a.nombre.localeCompare(c.nombre));
   const de = id=>LLAVES.filter(k=>k.empId===id);
-  const botones = (k, cuales)=>esMio(k.empId) ? '<span style="font-size:11.5px;color:var(--muted)">la resuelve otra persona</span>'
+  const botones = (k, cuales)=>(esMio(k.empId) || (k.estado==='PENDIENTE' && llaveDeMiSesion(k))) ? '<span style="font-size:11.5px;color:var(--muted)">la resuelve otra persona</span>'
     : '<div style="display:flex;gap:6px;flex-wrap:wrap">'+cuales.map(([d,t,peligro])=>'<button class="btn btn-sm'+(peligro?' btn-line':'')+'" data-llave="'+d+'" data-emp="'+esc(k.empId)+'" data-cred="'+esc(k.credId||'')+'"'+
       (peligro?' style="color:var(--danger);border-color:var(--danger)"':'')+'>'+t+'</button>').join('')+'</div>';
   const filaPend = k=>'<tr><td class="name">'+esc(nombrePropio(k.nombre))+'</td>'+
     '<td data-l="Equipo">'+llaveEquipo(k)+'<div>'+(k.desdeAprobado ? '<span class="tag tag-ok" style="font-size:9px">DESDE SU CELULAR APROBADO</span>'
-                                                         : '<span class="tag tag-warn" style="font-size:9px">NO ES SU CELULAR APROBADO: APRUEBA CON LA PERSONA DELANTE</span>')+'</div></td>'+
+                                                         : '<span class="tag tag-warn" style="font-size:9px">NO ES SU CELULAR APROBADO: APRUEBA CON LA PERSONA DELANTE</span>')+llaveSesionTag(k)+'</div></td>'+
     '<td class="num" data-l="Pedida">'+esc(llaveCuando(k.creada))+'</td>'+
     '<td>'+botones(k, [['APROBAR','Aprobar'],['RECHAZAR','Rechazar',1]])+'</td></tr>';
   const estadoDe = e=>{
     const ks = de(e.id);
-    const ex = ks.find(k=>k.estado==='EXENTA'), ok = ks.find(k=>k.estado==='APROBADA'), pe = ks.find(k=>k.estado==='PENDIENTE');
+    // Con dos aprobadas (cambio de teléfono), manda la más reciente; la anterior se retira sola
+    const oks = ks.filter(k=>k.estado==='APROBADA').sort((a,c)=>(c.resueltoEl||0)-(a.resueltoEl||0));
+    const ex = ks.find(k=>k.estado==='EXENTA'), ok = oks[0], pe = ks.find(k=>k.estado==='PENDIENTE');
     if(ex) return {txt:'<span class="tag tag-neutral" style="font-size:9px">EXENTA</span> '+esc(ex.detalle||''), b: botones(ex, [['QUITAR_EXENCION','Quitar exención']])};
-    if(ok) return {txt:'<span class="tag tag-ok" style="font-size:9px">ACTIVA</span> '+llaveEquipo(ok)+' · desde el '+esc(llaveCuando(ok.resueltoEl||ok.creada)),
+    if(ok) return {txt:'<span class="tag tag-ok" style="font-size:9px">ACTIVA</span> '+llaveEquipo(ok)+' · desde el '+esc(llaveCuando(ok.resueltoEl||ok.creada))+
+                     (oks.length > 1 ? ' · <span style="color:var(--muted)">la anterior se retira cuando marque con esta</span>' : ''),
                    b: botones(ok, [['REVOCAR','Quitar huella',1]])};
     if(pe) return {txt:'<span class="tag tag-warn" style="font-size:9px">POR APROBAR</span>', b:''};
     return {txt:'<span style="color:var(--muted)">Sin huella</span>', b: botones({empId:e.id}, [['EXENTAR','Eximir']])};
@@ -10746,7 +10772,8 @@ function bloqueLlaves(){
   return '<h3 style="margin:0 0 4px;font-size:15px">Huellas por aprobar'+(pend.length ? ' ('+pend.length+')' : '')+'</h3>'+
     '<p class="hint" style="margin-bottom:10px">Cada persona activa su huella o rostro en su celular y aquí se aprueba. Nadie aprueba la propia. '+
       'Aprueba de preferencia con la persona delante, y siempre si no la pidió desde su celular aprobado. '+
-      '<b>Aprobar</b> reemplaza la huella anterior de esa persona y da por buenas las marcas que solo esperaban esta aprobación.</p>'+
+      'Tampoco la aprueba quien la activó con su sesión o desde su celular. '+
+      '<b>Aprobar</b> da por buenas las marcas que solo esperaban esta aprobación; la huella anterior de esa persona se retira sola cuando marque con la nueva.</p>'+
     (pend.length
       ? '<div class="tblwrap" style="margin-bottom:16px"><div class="tblscroll"><table class="tcards"><thead><tr>'+
           '<th>Colaborador</th><th>Equipo</th><th>Pedida</th><th></th></tr></thead><tbody>'+pend.map(filaPend).join('')+'</tbody></table></div></div>'
