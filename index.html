@@ -3244,6 +3244,10 @@ let PERMISOS = [];                    // solicitudes de permiso, las manda el se
 let JEFES = [];                       // jefes de área (sin PIN), solo en el panel
 let PROGRAMACION = [];                // horarios asignados a mano, día por día
 let NOTAS_PROG = [];                  // las notas al pie del horario, por semana y área
+/* «Ver celulares vinculados». El botón #devVer queda reemplazado por la lista, así que
+   «Actualizar lista» y «Liberar» no pueden volver a leerlo de ahí (fallaba con
+   «Cannot read properties of null» y la lista nunca se veía). */
+let verCelularesVinculados = null;
 let PROG_NOTAS_EDIT = false;          // si el bloque de notas está abierto para escribir
 
 const saveCfg = ()=>save(K.cfg,CFG);
@@ -3437,8 +3441,15 @@ async function api(accion, datos, opts){
   }
 }
 
+/* Marcas que el servidor confirmó en esta sesión, con su número de orden. Una
+   respuesta de 'mios' pedida ANTES de la confirmación trae la hoja sin esa marca y
+   no debe sacarla del celular: volvía a ofrecer MARCAR ENTRADA y un segundo toque
+   daba duplicado. Ver sincronizarMios. */
+let CONFIRMADAS = {}, CONFIRMADAS_N = 0;
+
 /* Mete o actualiza en MAR un marcaje que ya confirmó el servidor */
 function integrarMarcaje(m){
+  if(m.cid) CONFIRMADAS[m.cid] = ++CONFIRMADAS_N;
   const reg = Object.assign({}, m, {srv:true, pendiente:false});
   const i = MAR.findIndex(x => (m.cid && x.cid===m.cid) || (m.id && x.id===m.id));
   if(i>=0) MAR[i] = reg; else MAR.push(reg);
@@ -3660,7 +3671,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-10-30.1';
+const APP_VERSION = '2026-12-04.9';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -3750,6 +3761,37 @@ function sePuedeRepintar(){
   if(document.querySelector('details.hdrop[open]')) return false;
   return TAB !== 'cfg';
 }
+/* ¿Hay en Configuración algo escrito y sin guardar? Entonces las cargas que llegan
+   solas al abrir el panel no repintan: el formulario se rehacía y se perdía lo escrito.
+   Sin nada a medio editar se repinta como siempre. */
+function cfgAMedias(){
+  if(TAB !== 'cfg') return false;
+  if(document.querySelector('#cSaveBar.sucio')) return true;
+  const ae = document.activeElement;
+  // El buscador de Personal no es algo a medio editar: lo buscado queda en PER_BUS
+  return !!(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.closest('#adBody') && ae.id !== 'pBus');
+}
+/* Repinta lo que llegó al abrir el panel sin quitarle el foco a quien escribe en el
+   buscador de Personal. */
+function repintarAlCargar(){
+  const enBuscador = !!(document.activeElement && document.activeElement.id === 'pBus');
+  renderTab();
+  const n = enBuscador && $('#pBus');
+  if(n){ n.focus(); const L = n.value.length; try{ n.setSelectionRange(L,L); }catch(e){} }
+}
+/* Huella de lo que el formulario de Configuración vuelve a escribir y que manda el
+   servidor. Si cambia entre que se pintó el formulario y se pulsa Guardar, es que
+   llegó otra configuración y el formulario tiene la vieja. */
+const CLAVES_FORM_CFG = ['turnos','lat','lng','radio','sedesExtra','nombreSedePrincipal','gpsModo','tolerancia',
+  'refrigerioMin','refrigerioDesdeMin','umbralGrave','empresa','sigla','inicioOperacion','exigirDispositivo',
+  'correoAlertas','whatsappSoporte','resumenPara'];
+function firmaValor(v){
+  if(v === null || v === undefined) return '';
+  if(Array.isArray(v)) return '['+v.map(firmaValor).join(',')+']';
+  if(typeof v === 'object') return '{'+Object.keys(v).sort().map(k=>k+':'+firmaValor(v[k])).join(',')+'}';
+  return String(v);
+}
+function firmaCfg(){ return CLAVES_FORM_CFG.map(k=>k+'='+firmaValor(CFG[k])).join('|'); }
 async function refrescarPanel(forzar){
   if(!hayServidor() || PANEL_SYNC.corriendo) return false;
   PANEL_SYNC.corriendo = true;
@@ -3866,6 +3908,7 @@ async function sincronizarMios(emp, desde, hasta, forzar){
   // Se anota antes de pedir para que dos repintados seguidos no salgan los dos a
   // la vez; si el pedido falla se borra la marca y el siguiente puede reintentar.
   MIOS_ULT[emp.id] = ahora;
+  const confirmadasAlPedir = CONFIRMADAS_N;
 
   let r;
   try{
@@ -3905,11 +3948,14 @@ async function sincronizarMios(emp, desde, hasta, forzar){
   }
 
   const enCola = new Set(COLA.map(x=>x.cid).filter(Boolean));
+  const delServidor = new Set(r.marcajes.map(m=>m.cid).filter(Boolean));
   const antes = MAR.length;
   MAR = MAR.filter(m=>{
     if(m.empId !== emp.id) return true;                      // de otra persona: no me meto
     if(m.fecha < desde || m.fecha > hasta) return true;      // fuera del rango consultado
     if(m.cid && enCola.has(m.cid)) return true;              // sin enviar todavía: se queda
+    // Confirmada después de pedir: esta respuesta es de antes y todavía no la trae
+    if(m.cid && (CONFIRMADAS[m.cid]||0) > confirmadasAlPedir && !delServidor.has(m.cid)) return true;
     return false;                                            // en el rango manda el servidor
   }).concat(r.marcajes.map(m=>Object.assign({}, m, {srv:true, pendiente:false})));
   saveMar();
@@ -5861,8 +5907,13 @@ function ayudaMarcar(emp){
     bl.disabled = true; bl.textContent = 'Registrando…';
     const motivo = 'No pude marcar: '+items.filter(x=>!x.ok).map(x=>x.titulo+' ('+x.detalle+')').join('; ');
     try{
+      // No se bloquea: queda constancia de desde qué celular se pidió, y el servidor
+      // marca ALERTA para Administración si no es el vinculado de esta persona.
       const r = await api('permiso', {ident: emp.dni || emp.tel || emp.email || emp.id, tipo:'ENTRADA_FALLIDA',
-                                      fecha: hoyISO(), motivo: motivo.slice(0, 400)}, {timeout:30000});
+                                      fecha: hoyISO(), motivo: motivo.slice(0, 400),
+                                      deviceId: idDispositivo(), equipo: infoEquipo(), gpsEstado: GEO.estado || '',
+                                      dist: GEO.dist==null ? '' : GEO.dist, precision: GEO.precision==null ? '' : GEO.precision,
+                                      sedeNombre: GEO.sedeNombre || ''}, {timeout:30000});
       if(!r || !r.ok) throw new Error((r && r.error) || 'No se pudo registrar');
       if(r.permiso) PERMISOS.push(r.permiso);
       m.remove(); toast('Llegada registrada. Al irte, marca tu salida.'); renderMark();
@@ -6064,16 +6115,17 @@ function solicitarPermiso(emp, tipoInicial, pre){
       const texto = (t.marca ? t.marca+' ' : '') + motivo +
                     (dias.length > 1 ? ' (del '+fechaCorta(dias[0])+' al '+fechaCorta(dias[dias.length-1])+')' : '');
       b.disabled = true;
-      let ok = 0, err = '';
+      let ok = 0, err = '', avisoFoto = '';
       for(const f of dias){
         b.textContent = 'Enviando '+(ok+1)+' de '+dias.length+'…';
         try{
-          // La foto viaja solo con el primer día; los demás llevan el enlace ya guardado
-          const conFoto = adjunto && !adjuntoUrl;
-          const r = await api('permiso', {ident: emp.dni || emp.id, tipo: t.viajaComo || tipo, fecha:f,
+          // La foto viaja solo con el primer día; los demás llevan el enlace ya guardado.
+          // Si Drive no la guardó, no se vuelve a subir: los demás días van sin foto.
+          const conFoto = adjunto && !adjuntoUrl && !avisoFoto;
+          const r = await api('permiso', Object.assign({ident: emp.dni || emp.id, tipo: t.viajaComo || tipo, fecha:f,
                                           hora:'', horaFin:'', motivo:texto,
                                           adjunto: conFoto ? adjunto : '', adjuntoUrl,
-                                          sinCorreo: f !== dias[0]},
+                                          sinCorreo: f !== dias[0]}, avisoFoto ? {fotoFallida:true} : {}),
                               conFoto ? {timeout:90000, soloPost:true} : {timeout:20000});
           if(r && r.ok){
             ok++;
@@ -6081,11 +6133,16 @@ function solicitarPermiso(emp, tipoInicial, pre){
               PERMISOS = PERMISOS.filter(p=>p.id!==r.permiso.id).concat([r.permiso]);
               if(r.permiso.adjunto) adjuntoUrl = r.permiso.adjunto;
             }
+            // Drive no guardó la foto: la solicitud quedó registrada igual, pero sin certificado
+            if(r.avisoAdjunto && !avisoFoto) avisoFoto = r.avisoAdjunto;
           }
           else err = (r && r.error) || 'No se pudo enviar';
         }catch(e){ err = 'Sin conexión'; break; }
       }
-      if(ok === dias.length){ m.remove(); toast('Solicitud enviada: '+ok+' día'+(ok===1?'':'s')); renderMark(); }
+      if(ok === dias.length){ m.remove(); toast('Solicitud enviada: '+ok+' día'+(ok===1?'':'s')); renderMark();
+                              if(avisoFoto) alert(dias.length === 1 ? avisoFoto
+                                : 'Se registraron los '+ok+' días, pero la foto del certificado no se pudo guardar '+
+                                  '(no quedó en ninguno de ellos). Envíasela a Administración.'); }
       else{ b.disabled = false; b.textContent = 'Enviar';
             toast('Se enviaron '+ok+' de '+dias.length+' días. '+err+'. Vuelve a intentar.'); }
       return;
@@ -7232,11 +7289,11 @@ function abrirAdmin(){
       .then(res=>{ if(res[0]||res[1]){ PANEL_SYNC.ult = Date.now(); PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; }
                    else falloAlAbrir('el servidor no devolvió datos'); },
             e=>{ falloAlAbrir((e && e.message) || 'sin respuesta'); })
-      .then(()=>{ PANEL_SYNC.corriendo = false; renderTab(); })
+      .then(()=>{ PANEL_SYNC.corriendo = false; if(cfgAMedias()) pintarEstadoSync(); else repintarAlCargar(); })
       // El inicio de operación llega con el arranque: recién ahí se sabe desde cuándo traer
       .then(()=>{ const r = rangoSync();
                   return r.desde < sem.desde ? sincronizarMarcajes(r.desde, diaISO(sem.desde, -1)) : false; })
-      .then(ok=>{ if(ok) renderTab(); })
+      .then(ok=>{ if(ok && !cfgAMedias()) repintarAlCargar(); })
       .catch(()=>{ /* el panel sigue con lo local */ });
   }
 }
@@ -9482,6 +9539,9 @@ function tabPermisos(b){
       '<td class="num" data-l="Hora">'+esc(p.hora ? (p.horaFin ? p.hora+'–'+p.horaFin : p.hora) : '—')+'</td>'+
       '<td class="tc-wide" data-l="Motivo" style="white-space:normal;min-width:180px">'+esc(motivoSinMarca(p))+
         (p.adjunto ? '<div><a href="'+esc(p.adjunto)+'" target="_blank" rel="noopener" style="font-size:13px;font-weight:700;color:var(--navy)">'+ico('clip')+' Ver certificado</a></div>' : '')+
+        (p.constancia ? '<div style="font-size:11.5px;line-height:1.4;margin-top:3px;'+
+          (/^ALERTA/.test(p.constancia) ? 'color:var(--danger);font-weight:700' :
+           /^AVISO/.test(p.constancia) ? 'color:var(--warn-text);font-weight:700' : 'color:var(--muted)')+'">'+esc(p.constancia)+'</div>' : '')+
         (t.id==='VACACIONES' && saldoVac(EMP.find(e=>e.id===p.empId)||{}) ?
           '<div style="font-size:11.5px;color:var(--muted)">Saldo: '+saldoVac(EMP.find(e=>e.id===p.empId)).saldo+' días</div>' : '')+'</td>'+
       '<td class="tc-wide" data-l="Estado">'+(p.estado==='PENDIENTE' && p.vistoJefe ? '<span class="tag tag-ok" style="margin-bottom:4px">VISTO JEFE</span><br>' :
@@ -10747,6 +10807,7 @@ function tabPersonal(b){
 }
 
 function tabCfg(b){
+  let firmaPintada = firmaCfg();      // la configuración con la que se pinta este formulario
   b.innerHTML = avisoUbicacion() +
   (CFG.modoRecepcion
     ? '<div class="alert alert-ok" style="margin-bottom:16px">🏢 <b>Modo recepción activo.</b> '+
@@ -11028,8 +11089,27 @@ function tabCfg(b){
       x[f] = (f==='nombre') ? inp.value.trim() : (inp.value.trim()==='' ? null : +inp.value);
     });
   };
+  /* Si mientras el formulario estaba abierto llegó otra configuración del servidor
+     (no se repintó para no borrar lo que se escribía), guardar ahora subiría encima
+     la vieja sin que nadie lo note. Se avisa y se ofrece recargar. true = detenerse. */
+  const cfgCambioDesdeQueSePinto = ()=>{
+    const ahora = firmaCfg();
+    if(ahora === firmaPintada) return false;
+    if(confirm('La configuración cambió en el servidor después de abrir este formulario '+
+               '(alguien la guardó desde otro equipo).\n\n'+
+               'Aceptar: recargar el formulario con lo del servidor. Se pierde lo que escribiste aquí.\n'+
+               'Cancelar: seguir aquí sin guardar. Si vuelves a pulsar, lo de este formulario reemplaza lo del servidor.')){
+      renderTab();
+      toast('Formulario recargado con la configuración del servidor');
+    } else {
+      firmaPintada = ahora;
+      toast('No se guardó. Revisa el formulario antes de volver a guardar');
+    }
+    return true;
+  };
   const addS = $('#cSedAdd');
   if(addS) addS.onclick = ()=>{
+    if(cfgCambioDesdeQueSePinto()) return;
     CFG.sedesExtra = sedesExtra();
     leerSedes();
     CFG.sedesExtra.push({id:'S'+Date.now().toString(36).toUpperCase(), nombre:'Nueva sede', lat:null, lng:null, radio:300});
@@ -11039,6 +11119,7 @@ function tabCfg(b){
     const x = CFG.sedesExtra[+bt.dataset.i];
     const usan = EMP.filter(e=>e.sede===x.id).length;
     if(!confirm('Quitar la sede «'+(x.nombre||'')+'».'+(usan?'\n\n'+usan+' colaborador(es) la tienen asignada y pasarán a la sede principal.':'')+'\n\n¿Continuar?')) return;
+    if(cfgCambioDesdeQueSePinto()) return;
     leerSedes();
     CFG.sedesExtra.splice(+bt.dataset.i, 1);
     saveCfg(); renderTab();
@@ -11069,6 +11150,7 @@ function tabCfg(b){
   };
 
   $('#cSave').onclick = ()=>{
+    if(cfgCambioDesdeQueSePinto()) return;
     $$('.tI').forEach(inp=>{
       const t=CFG.turnos[+inp.dataset.i], f=inp.dataset.f;
       // Los dos son sí/no. Guardar el texto '0' lo dejaba en "sí", porque '0' cuenta como verdadero
@@ -11206,7 +11288,7 @@ function tabCfg(b){
   if(bCola) bCola.onclick = async ()=>{ apiOut('Reintentando…'); await enviarCola(); renderTab(); };
 
   /* Celulares vinculados: ver y liberar */
-  $('#devVer').onclick = async ()=>{
+  $('#devVer').onclick = verCelularesVinculados = async ()=>{
     const cont = $('#devLista');
     cont.innerHTML = '<p style="font-size:13px;color:var(--muted);margin:0">Consultando…</p>';
     try{
@@ -11226,13 +11308,13 @@ function tabCfg(b){
           '<b>Sin vincular ('+sinCel.length+'):</b> '+sinCel.map(e=>esc(e.nombre)).join(', ')+
           '.<br>Se vinculan solos la primera vez que marcan.</p>' : '')+
         '<button class="btn btn-sm btn-line" id="devVer2" style="margin-top:12px">Actualizar lista</button>';
-      $('#devVer2').onclick = $('#devVer').onclick;
+      $('#devVer2').onclick = verCelularesVinculados;
       $$('.devLib').forEach(b=>b.onclick = async ()=>{
         if(!confirm('Se libera el celular de '+b.dataset.n+'.\n\nLa próxima vez que marque, quedará vinculado al teléfono que use.\n\n¿Continuar?')) return;
         b.disabled = true; b.textContent = 'Liberando…';
         try{
           const rr = await api('liberar', {id:b.dataset.id}, {timeout:25000});
-          if(rr && rr.ok){ toast('Celular de '+b.dataset.n+' liberado'); $('#devVer').onclick(); }
+          if(rr && rr.ok){ toast('Celular de '+b.dataset.n+' liberado'); verCelularesVinculados(); }
           else toast('No se pudo liberar');
         }catch(e){ toast('Sin conexión con el servidor'); b.disabled=false; b.textContent='Liberar'; }
       });
