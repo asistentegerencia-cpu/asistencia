@@ -6279,6 +6279,7 @@ function ayudaMarcar(emp){
                                       fecha: hoyISO(), motivo: motivo.slice(0, 400),
                                       deviceId: idDispositivo(), equipo: infoEquipo(), gpsEstado: GEO.estado || '',
                                       dist: GEO.dist==null ? '' : GEO.dist, precision: GEO.precision==null ? '' : GEO.precision,
+                                      lat: GEO.lat==null ? '' : GEO.lat, lng: GEO.lng==null ? '' : GEO.lng,
                                       sedeNombre: GEO.sedeNombre || ''}, {timeout:30000});
       if(!r || !r.ok) throw new Error((r && r.error) || 'No se pudo registrar');
       if(r.permiso) PERMISOS.push(r.permiso);
