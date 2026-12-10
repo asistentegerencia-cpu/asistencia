@@ -29,7 +29,8 @@ var HOJA = {
   pro: 'Programacion',
   not: 'NotasProg',
   jef: 'Jefes',
-  usu: 'Usuarios'
+  usu: 'Usuarios',
+  blq: 'Bloqueos'
 };
 
 var COLS = {
@@ -73,7 +74,14 @@ var COLS = {
      padrón no los borre. El PIN se guarda solo como huella (hash), nunca tal cual. */
   jef: ['emp_id','nombre','areas','pin_hash','actualizado'],
   // Quienes entran al panel con nombre propio. La clave se guarda como huella, nunca tal cual.
-  usu: ['usuario','nombre','rol','pass_hash','activo','actualizado','areas','emp_id']
+  usu: ['usuario','nombre','rol','pass_hash','activo','actualizado','areas','emp_id'],
+  /* Cada vez que la ubicación impide marcar una entrada: la rechaza el servidor
+     (origen SERVIDOR) o el celular deja el botón bloqueado (origen CELULAR). Sirve
+     para distinguir un falso «fuera de zona» (alguien en la oficina con una mala
+     lectura) de alguien que de verdad estaba lejos. Por privacidad NO se guardan
+     las coordenadas: con la distancia a la sede y la precisión basta para eso. */
+  blq: ['ts_servidor','fecha','hora','emp_id','nombre','origen','motivo','tipo','dist','radio',
+        'precision','edad_s','aproximada','gps','sede','equipo','dispositivo','cid','detalle']
 };
 
 /* v27: columnas de los controles de Config. NO están en COLS a propósito: con los
@@ -165,6 +173,11 @@ function manejar(e, p) {
   } catch (err) {
     r = { ok: false, error: String((err && err.message) || err) };
   }
+  // Quien escribe borra la memoria ANTES de escribir; un pedido que leyó la hoja
+  // mientras tanto pudo dejar en ella lo de antes por 15 minutos. Se borra otra vez
+  // al terminar (solo los pedidos que escribieron: marcar no pasa por aquí).
+  // flush: que lo escrito ya esté en la hoja cuando el próximo pedido la relea.
+  if (MEMO_ESCRIBE_) { try { SpreadsheetApp.flush(); } catch (e) { } olvidar(); }
   return responder(r, callback);
 }
 
@@ -289,6 +302,8 @@ function enrutar(p) {
                         if (rol === 'area' && (p.ids || p.id)) return borrarMarcajes(mezclar(p, { desde: '', hasta: '' }), ambitoDe(p));
                         return NO_AUTORIZADO;
     case 'liberar':     return rolDe(p) === 'admin' ? liberarDispositivo(p)  : NO_AUTORIZADO;
+    // «Ver celulares vinculados»: con qué equipo se vinculó cada uno y sus rechazos
+    case 'celulares':   return rolDe(p) === 'admin' ? listarCelulares()      : NO_AUTORIZADO;
     // v27: resolver de un toque lo que quedó por revisar
     case 'celular':     return rolDe(p) === 'admin' ? resolverCelular(p)     : NO_AUTORIZADO;
     // Quién aprueba huellas lo dice la lista de Config (llaveAprobadores / casaAprobadores)
@@ -303,6 +318,10 @@ function enrutar(p) {
     case 'config':      return rolDe(p) === 'admin' ? guardarConfig(p)       : NO_AUTORIZADO;
     case 'guardarjefe': return rolDe(p) === 'admin' ? guardarJefe(p)         : NO_AUTORIZADO;
     case 'usuarios':    return rolDe(p) === 'admin' ? listarUsuarios()        : NO_AUTORIZADO;
+    // Reportes → Bloqueos de ubicación (el jefe de área ve solo a su gente)
+    case 'bloqueos':    rol = rolDe(p);
+                        if (!rol || rol === 'servicio') return NO_AUTORIZADO;
+                        return listarBloqueos(p, rol === 'area' ? ambitoDe(p) : null);
     case 'guardarusuario': return rolDe(p) === 'admin' ? guardarUsuario(p)    : NO_AUTORIZADO;
 
     default:            return { ok: false, error: 'Acción desconocida: ' + accion };
@@ -744,7 +763,7 @@ var MEMO_SEG = 900;   // quince minutos: lo escrito desde la app la borra al ins
                       // «calentar» (cada 10 min, desde GitHub) la renueva antes de que venza
 var MEMO_ = {};                  // dentro de una misma ejecución, para no repetir
 var MEMO_ESCRIBE_ = false;       // esta ejecución escribe: no deja nada en la memoria compartida
-var MEMO_CLAVES = ['memo_cfg', 'memo_emp', 'memo_pro', 'memo_per', 'memo_jef', 'memo_usu'];
+var MEMO_CLAVES = ['memo_cfg', 'memo_emp', 'memo_pro', 'memo_per', 'memo_jef', 'memo_usu', 'memo_aus', 'memo_not'];
 
 function memo(clave, calcular) {
   if (MEMO_.hasOwnProperty(clave)) return MEMO_[clave];
@@ -753,20 +772,77 @@ function memo(clave, calcular) {
   try { cache = CacheService.getScriptCache(); } catch (e) { cache = null; }
   if (cache) {
     var guardado = null;
-    try { guardado = cache.get(clave); } catch (e) { guardado = null; }
+    try { guardado = leerMemoria(cache, clave); } catch (e) { guardado = null; }
     if (guardado) {
       try { return (MEMO_[clave] = JSON.parse(guardado)); } catch (e) { /* mal guardado: se recalcula */ }
     }
   }
 
+  // Si alguien escribe mientras esto lee la hoja, olvidar() cambia memo_ver y lo
+  // leído (ya viejo) no se guarda: lo mismo que hace calentar().
+  var ver = null;
+  if (cache && !MEMO_ESCRIBE_) { try { ver = cache.get('memo_ver'); } catch (e) { ver = null; } }
   var valor = calcular();
   MEMO_[clave] = valor;
   // Si no entra (100 KB por clave) se sigue sin memoria: esto es una mejora de
   // velocidad, no puede ser el motivo de que algo falle.
   // Quien escribe lee ANTES de escribir: si dejara eso en la memoria compartida,
   // los demás verían durante cinco minutos la hoja sin lo que acaba de escribir.
-  if (cache && !MEMO_ESCRIBE_) { try { cache.put(clave, JSON.stringify(valor), MEMO_SEG); } catch (e) { } }
+  if (cache && !MEMO_ESCRIBE_) {
+    try { if (cache.get('memo_ver') === ver) guardarMemoria(cache, clave, JSON.stringify(valor)); } catch (e) { }
+  }
   return valor;
+}
+
+/* Una clave de la memoria admite 100 KB. La programación de horarios ocupa unos
+   200 bytes por turno y pasa de eso en pocas semanas: desde ahí no entraba, y cada
+   marca, cada «mis marcas» y cada arranque del panel volvían a leer la hoja.
+   Lo que no entra se guarda en trozos con una misma marca; si al leer falta uno o
+   alguno es de otra tanda (dos pedidos guardando a la vez), se lee la hoja.
+   Borrar la clave principal (olvidar) basta: los trozos sin ella no se leen. */
+var MEMO_TROZO = 30000;          // caracteres: aun con tildes y símbolos queda bajo 100 KB
+var MEMO_MAX_TROZOS = 12;
+
+function guardarMemoria(cache, clave, texto) {
+  if (texto.length <= MEMO_TROZO) { cache.put(clave, texto, MEMO_SEG); return; }
+  var marca = String(new Date().getTime()) + String(Math.random()).slice(2, 8), partes = {};
+  var i = 0, n = 0;
+  while (i < texto.length) {
+    var j = Math.min(i + MEMO_TROZO, texto.length);
+    // Un emoji son dos unidades (par sustituto): cortarlo al medio lo estropea si
+    // la memoria guarda cada trozo en UTF-8. Se corta uno antes.
+    var u = texto.charCodeAt(j - 1);
+    if (j < texto.length && u >= 0xD800 && u <= 0xDBFF) j--;
+    if (n >= MEMO_MAX_TROZOS) return;                     // demasiado grande: sin memoria, como antes
+    partes[clave + '_t' + n] = marca + '|' + texto.slice(i, j);
+    n++; i = j;
+  }
+  cache.putAll(partes, MEMO_SEG);
+  cache.put(clave, 'TROZOS|' + n + '|' + marca, MEMO_SEG);   // la principal al final
+}
+
+/* Todas las claves de la memoria: las principales y sus posibles trozos. */
+function clavesDeMemoria() {
+  var ks = MEMO_CLAVES.slice();
+  for (var k = 0; k < MEMO_CLAVES.length; k++) {
+    for (var i = 0; i < MEMO_MAX_TROZOS; i++) ks.push(MEMO_CLAVES[k] + '_t' + i);
+  }
+  return ks;
+}
+
+function leerMemoria(cache, clave) {
+  var v = cache.get(clave);
+  if (!v || v.indexOf('TROZOS|') !== 0) return v;
+  var d = v.split('|'), n = Number(d[1]), marca = d[2], ks = [];
+  if (!(n > 0) || n > MEMO_MAX_TROZOS || !marca) return null;
+  for (var i = 0; i < n; i++) ks.push(clave + '_t' + i);
+  var hay = cache.getAll(ks) || {}, out = '';
+  for (var j = 0; j < n; j++) {
+    var t = hay[ks[j]];
+    if (!t || t.indexOf(marca + '|') !== 0) return null;
+    out += t.slice(marca.length + 1);
+  }
+  return out;
 }
 
 /** Se llama al escribir cualquier cosa: la próxima lectura vuelve a la hoja. */
@@ -775,7 +851,7 @@ function olvidar() {
   MEMO_ESCRIBE_ = true;
   try {
     var c = CacheService.getScriptCache();
-    c.removeAll(MEMO_CLAVES);
+    c.removeAll(clavesDeMemoria());           // las principales y todos sus trozos
     c.put('memo_ver', String(new Date().getTime()) + Math.random(), 21600);   // ver calentar()
   } catch (e) { }
 }
@@ -839,13 +915,14 @@ function calentar(p) {
   cache.put('calentado', '1', 60);
   var ver = cache.get('memo_ver');
   var fuentes = { memo_cfg: leerConfigDeHoja, memo_emp: leerPersonalDeHoja, memo_pro: leerProgramacionDeHoja,
-                  memo_per: leerPermisosDeHoja, memo_jef: leerJefesDeHoja, memo_usu: leerUsuariosDeHoja };
+                  memo_per: leerPermisosDeHoja, memo_jef: leerJefesDeHoja, memo_usu: leerUsuariosDeHoja,
+                  memo_aus: leerAusenciasDeHoja, memo_not: leerNotasProgDeHoja };
   var t0 = new Date().getTime(), hechos = 0;
   for (var k in fuentes) {
     try {
       var v = fuentes[k]();
       if (cache.get('memo_ver') !== ver) return { ok: true, interrumpido: true, calentados: hechos };
-      cache.put(k, JSON.stringify(v), MEMO_SEG);
+      guardarMemoria(cache, k, JSON.stringify(v));
       hechos++;
     } catch (e) { /* una que no entre en memoria no impide las demás */ }
   }
@@ -903,7 +980,11 @@ function leerPersonalDeHoja() {
     });
 }
 
-function leerAusencias() {
+/* Por la memoria: solo se escriben desde instalar() y guardarAusencia(), y las
+   dos llaman a olvidar(). Una edición a mano en la hoja tarda hasta 15 minutos. */
+function leerAusencias() { return memo('memo_aus', leerAusenciasDeHoja); }
+
+function leerAusenciasDeHoja() {
   return filas(HOJA.aus, COLS.aus)
     .filter(function (f) { return f.id; })
     .map(function (f) {
@@ -950,7 +1031,9 @@ function arranque(rol, p) {
   if (rol === 'admin' || rol === 'vista') {
     r.emp = leerPersonal();
     r.aus = leerAusencias();
-    r.dispositivos = leerDispositivos();
+    // Una sola lectura de Dispositivos para el mapa y el total de filas (antes eran dos)
+    var filasDev = filas(HOJA.dev, COLS.dev);
+    r.dispositivos = leerDispositivos(filasDev);
     // v27: los celulares nuevos que esperan aprobación, {empId: {pend, desde}}
     if (controlActivo(cfg, 'controlCelulares')) r.celularesPendientes = celularesPendientes();
     // Huella: las llaves de cada persona (sin la parte pública), solo con llaveModo encendido
@@ -958,8 +1041,9 @@ function arranque(rol, p) {
     // leerDispositivos devuelve un mapa por persona, así que una fila repetida se
     // perdería sin que nadie la viera. Se manda también el total de filas: si no
     // cuadra con el número de personas, el panel lo avisa.
-    try { r.dispositivosFilas = filas(HOJA.dev, COLS.dev).length; } catch (e) { r.dispositivosFilas = null; }
+    r.dispositivosFilas = filasDev.length;
     r.alertas = leerAlertas(60);
+    r.bloqueosFilas = contarBloqueos();
     r.permisos = leerPermisos();
     r.programacion = leerProgramacion();
     r.notasProg = leerNotasProg();
@@ -980,6 +1064,7 @@ function arranque(rol, p) {
     r.dispositivos = dsp;
     r.dispositivosFilas = null;
     r.alertas = leerAlertas(60).filter(mio);
+    r.bloqueosFilas = contarBloqueos();
     r.permisos = leerPermisos().filter(mio);
     r.programacion = leerProgramacion().filter(mio);
     r.notasProg = [];
@@ -1044,8 +1129,11 @@ function leerProgramacionDeHoja() {
   });
 }
 
-/** Las notas al pie del horario, todas. Son pocas: una semana tiene tres o cuatro. */
-function leerNotasProg() {
+/** Las notas al pie del horario, todas. Son pocas: una semana tiene tres o cuatro.
+    Por la memoria: solo las escribe guardarNotasProg(), que llama a olvidar(). */
+function leerNotasProg() { return memo('memo_not', leerNotasProgDeHoja); }
+
+function leerNotasProgDeHoja() {
   var out;
   try { out = filas(HOJA.not, COLS.not); } catch (e) { return []; }
   return out.filter(function (f) { return f.semana && String(f.texto || '').trim(); })
@@ -2496,9 +2584,9 @@ function avisarJefes(emp, tipo, fecha, motivo) {
   });
 }
 
-function leerDispositivos() {
+function leerDispositivos(yaLeidas) {
   var m = {};
-  filas(HOJA.dev, COLS.dev).forEach(function (f) {
+  (yaLeidas || filas(HOJA.dev, COLS.dev)).forEach(function (f) {
     if (f.emp_id) m[String(f.emp_id)] = String(f.dispositivo || '');
   });
   return m;
@@ -2517,6 +2605,76 @@ function registrarDispositivo(emp, deviceId) {
     }
   }
   h.appendRow(valores);
+}
+
+/* ── Celulares vinculados, para entender un rechazo de un vistazo ──────────
+   Lo aprendido el 04/12: un asesor nuevo no podía marcar porque su primera marca
+   la hizo desde otro navegador (un enlace abierto dentro de WhatsApp), y ese quedó
+   como «su celular». La hoja Dispositivos solo guarda un identificador; el equipo
+   y el navegador salen de lo que declaró el celular en sus marcas, y los intentos
+   rechazados, de la hoja Alertas. Solo lee: la regla no cambia. */
+function fechaHoraTexto(v) {
+  if (v === '' || v === null || v === undefined) return '';
+  if (Object.prototype.toString.call(v) === '[object Date]') {
+    return isNaN(v.getTime()) ? '' : Utilities.formatDate(v, TZ, 'yyyy-MM-dd HH:mm');
+  }
+  return String(v);
+}
+
+/* El id lo arma la app: 'D' + la hora en que ese navegador abrió la app por
+   primera vez (base 36) + 6 caracteres al azar. De ahí sale esa fecha. */
+function creadoDelId(id) {
+  var m = /^D([0-9a-z]+)[0-9a-z]{6}$/.exec(String(id || ''));
+  if (!m) return '';
+  var ms = parseInt(m[1], 36);
+  if (!(ms > 1704067200000 && ms < new Date().getTime() + 86400000)) return '';
+  return Utilities.formatDate(new Date(ms), TZ, 'yyyy-MM-dd HH:mm');
+}
+
+/* Marcas y rechazos de los últimos CEL_DIAS días: con un vínculo viejo, leer desde
+   su fecha era leer casi todo Marcajes (y Alertas se leía entera) en cada consulta. */
+var CEL_DIAS = 60;
+function listarCelulares() {
+  var porEmp = {}, out = [], minDesde = '';
+  var hoy = ahoraISO().fecha;
+  var corte = Utilities.formatDate(new Date(new Date(hoy + 'T12:00:00').getTime() - CEL_DIAS * 86400000), TZ, 'yyyy-MM-dd');
+  filas(HOJA.dev, COLS.dev).forEach(function (f) {
+    if (!f.emp_id) return;
+    var x = { empId: String(f.emp_id), nombre: String(f.nombre || ''), dispositivo: String(f.dispositivo || ''),
+              desde: fechaHoraTexto(f.desde), idCreado: creadoDelId(f.dispositivo),
+              pendiente: String(f.dispositivo_pendiente || ''),
+              equipo: '', primeraMarca: '', marcas: 0, intentos: 0, ultimoIntento: null, equiposRechazados: [] };
+    porEmp[x.empId] = x; out.push(x);
+    var d = x.desde.slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d) && (!minDesde || d < minDesde)) minDesde = d;
+  });
+  if (!out.length) return { ok: true, celulares: [], dias: CEL_DIAS, desde: corte };
+  // El equipo con que se vinculó: lo que declaró el celular en su primera marca con ese
+  // id dentro de la ventana (si se vinculó antes, la primera de los últimos CEL_DIAS días)
+  var mar = filasDesde(HOJA.mar, COLS.mar, minDesde && minDesde > corte ? minDesde : corte);
+  for (var i = 0; i < mar.length; i++) {
+    var x = porEmp[String(mar[i].emp_id)];
+    if (!x || !x.dispositivo || String(mar[i].dispositivo) !== x.dispositivo) continue;
+    if (fechaTexto(mar[i].fecha) < corte) continue;      // una fila fuera de orden, anterior a la ventana
+    x.marcas++;
+    if (!x.primeraMarca) { x.primeraMarca = fechaTexto(mar[i].fecha) + ' ' + horaTexto(mar[i].hora); x.equipo = String(mar[i].equipo || ''); }
+  }
+  // Intentos rechazados desde otro equipo, desde que tiene este vínculo
+  var hAle = libro().getSheetByName(HOJA.ale);
+  if (hAle && hAle.getLastRow() > 1) {
+    filasDesde(HOJA.ale, COLS.ale, corte).forEach(function (a) {
+      var y = porEmp[String(a.emp_id)];
+      if (!y || String(a.tipo || '').indexOf('MARCAJE RECHAZADO') !== 0) return;
+      var f = fechaTexto(a.fecha);
+      if (f < corte) return;
+      if (y.desde && f < y.desde.slice(0, 10)) return;
+      y.intentos++;
+      var eq = String(a.equipo || '');
+      y.ultimoIntento = { fecha: f, hora: horaTexto(a.hora), equipo: eq };
+      if (eq && y.equiposRechazados.indexOf(eq) < 0 && y.equiposRechazados.length < 5) y.equiposRechazados.push(eq);
+    });
+  }
+  return { ok: true, celulares: out, dias: CEL_DIAS, desde: corte };
 }
 
 /** Libera el vínculo para que la persona pueda registrar otro celular. */
@@ -3051,14 +3209,30 @@ function marcar(p) {
                         String(cfg.gpsModo) === 'bloquear' &&
                         String(emp.modalidad || 'PRESENCIAL') === 'PRESENCIAL';
     var permisoCasa = vaAValidarGps ? permisoAprobado(emp.id, fecha, 'CASA') : null;
+    // La programación viene de la memoria (hasta 15 min). Antes de rechazar a alguien
+    // por la ubicación se relee la hoja: si la jefatura acaba de ponerle hoy un tramo
+    // desde casa (desde la app o a mano), no se le exige estar en la oficina.
+    var sinCoords = p.lat === undefined || p.lat === '' || p.lat === null ||
+                    p.lng === undefined || p.lng === '' || p.lng === null;
+    if (vaAValidarGps && !permisoCasa && (sinCoords || fueraZona)) {
+      var progHoja = null;
+      try { progHoja = leerProgramacionDeHoja(); } catch (e) { progHoja = null; }
+      var tramoHoja = progHoja ? segmentoEn(progHoja, emp.id, fecha, hora, true) : null;
+      if (tramoHoja && tramoHoja.modalidad === 'REMOTO') {
+        prog = progHoja;
+        ev = evaluarEntrada(emp, fecha, hora, cfg, prog);
+        vaAValidarGps = false;
+      }
+    }
     if (vaAValidarGps && !permisoCasa) {
-      if (p.lat === undefined || p.lat === '' || p.lat === null ||
-          p.lng === undefined || p.lng === '' || p.lng === null) {
+      if (sinCoords) {
+        registrarBloqueoServidor(emp, cfg, p, 'sin_ubicacion', tipo, null, diferido);
         return { ok: false, motivo: 'sin_ubicacion',
                  error: 'Sin ubicación activada no se puede registrar tu asistencia. ' +
                         'Actívala y vuelve a intentar.' };
       }
       if (fueraZona) {
+        registrarBloqueoServidor(emp, cfg, p, 'fuera_zona', tipo, ubic, diferido);
         return { ok: false, motivo: 'fuera_zona',
                  error: 'Estás a ' + dist + ' m de ' + (ubic.sedeNombre || 'la oficina') +
                         '. Acércate e inténtalo de nuevo.' };
@@ -3237,6 +3411,127 @@ function marcar(p) {
     lock.releaseLock();
     if (despues) { try { despues(); } catch (e) { } }
   }
+}
+
+/* ══════════════════════════════════════════════════════════════
+   BLOQUEOS DE UBICACIÓN
+   Un rechazo por ubicación no dejaba rastro: no había forma de saber si quien
+   quedó «fuera de zona» estaba de verdad lejos o dentro de la oficina con una
+   mala lectura del GPS. marcar() lo anota cuando rechaza una entrada por
+   fuera_zona o sin_ubicacion, con lo que trae ese mismo pedido: la distancia la
+   calcula el servidor, el radio es el de la sede en Config, y el celular agrega
+   la precisión (±m), cuántos segundos tenía la lectura y si era la aproximada.
+   No hay otra forma de escribir aquí: solo queda quien de verdad intentó marcar.
+   Solo informa: se apaga con registroBloqueos = false en Config. Un fallo aquí
+   nunca tumba un marcaje (todo va en try/catch y la respuesta no cambia).
+   ══════════════════════════════════════════════════════════════ */
+var BLOQ_MAX = 40;            // filas por persona cada 6 horas, como mucho
+var BLOQ_EDAD_VIEJA = 120;    // segundos: una lectura más vieja no dice dónde estaba al marcar
+
+function registroBloqueosActivo(cfg) {
+  var v = String(cfg && cfg.registroBloqueos != null ? cfg.registroBloqueos : '').trim().toLowerCase();
+  return !(v === 'false' || v === 'no' || v === '0');
+}
+
+function numBloq(v, max) {
+  if (v === undefined || v === null || v === '') return '';
+  var n = Number(v);
+  if (isNaN(n) || n < 0) return '';
+  return Math.min(Math.round(n), max || 100000000);
+}
+
+/* Texto para la hoja: sin saltos, corto, y nunca empezando con = + - @, que Sheets
+   tomaría como fórmula. Se le antepone un apóstrofo (Sheets no lo muestra). */
+function txtBloq(v, n) {
+  var s = String(v == null ? '' : v).replace(/[\r\n\t]+/g, ' ').slice(0, n || 80);
+  return /^[=+\-@]/.test(s) ? "'" + s : s;
+}
+
+/* Tope por persona: aunque solo escribe marcar(), nadie debe poder llenar la hoja. */
+function cupoBloqueo(empId) {
+  try {
+    var c = CacheService.getScriptCache(), k = 'blq_n_' + empId;
+    var n = Number(c.get(k)) || 0;
+    if (n >= BLOQ_MAX) return false;
+    c.put(k, String(n + 1), 21600);
+  } catch (e) { }
+  return true;
+}
+
+function anotarBloqueo(fila) {
+  var h = asegurarColumnas(HOJA.blq, COLS.blq);
+  anexar(h, HOJA.blq, COLS.blq, fila);
+}
+
+function radioDeSede(emp, cfg, sedeId) {
+  var s = sedesDe(emp, cfg);
+  for (var i = 0; i < s.length; i++) if (s[i].id === sedeId) return s[i].radio;
+  return s.length ? s[0].radio : '';
+}
+
+/* Lo llama marcar() justo antes de devolver el rechazo. No cambia la respuesta. */
+function registrarBloqueoServidor(emp, cfg, p, motivo, tipo, ubic, diferido) {
+  try {
+    if (!registroBloqueosActivo(cfg) || !cupoBloqueo(emp.id)) return;
+    var ah = ahoraISO();
+    var precision = numBloq(p.precision);
+    var hayLectura = precision !== '' || (p.aproximada !== undefined && p.aproximada !== '');
+    var aprox = String(p.aproximada) === 'true' || p.aproximada === true || (precision !== '' && precision >= 1000);
+    anotarBloqueo({
+      ts_servidor: new Date(), fecha: ah.fecha, hora: ah.hora, emp_id: emp.id, nombre: txtBloq(emp.nombre, 120),
+      origen: 'SERVIDOR', motivo: motivo, tipo: tipo,
+      dist: (ubic && ubic.dist !== null && ubic.dist !== undefined) ? ubic.dist : '',
+      radio: (ubic && ubic.sede) ? radioDeSede(emp, cfg, ubic.sede) : '',
+      precision: precision, edad_s: numBloq(p.edad, 864000), aproximada: hayLectura ? (aprox ? 'SI' : 'NO') : '',
+      gps: txtBloq(p.gps, 20), sede: txtBloq((ubic && ubic.sede) || '', 30),
+      equipo: txtBloq(p.equipo, 80), dispositivo: txtBloq(p.deviceId, 40), cid: txtBloq(p.cid, 40),
+      detalle: diferido ? 'enviada desde la cola del celular' : ''
+    });
+  } catch (e) { /* solo informa: nunca puede tumbar un marcaje */ }
+}
+
+/* ¿Falla de lectura o de verdad lejos? La precisión es el radio de duda del
+   celular: si alcanza para cubrir lo que le faltaba para entrar en la zona (con el
+   radio de la sede del servidor), la persona pudo estar dentro. Una lectura
+   aproximada o de más de dos minutos tampoco dice dónde estaba al marcar. */
+function clasificarBloqueo(b) {
+  if (b.dist === null) return 'SIN_UBICACION';
+  if (b.aproximada) return 'FALLA_LECTURA';
+  if (b.edadS !== null && b.edadS > BLOQ_EDAD_VIEJA) return 'FALLA_LECTURA';
+  if (b.precision === null) return 'SIN_PRECISION';
+  var sobrante = b.radio !== null ? b.dist - b.radio : b.dist;
+  return b.precision >= sobrante ? 'FALLA_LECTURA' : 'LEJOS';
+}
+
+/* Cuántas filas tiene la hoja (sin leerlas): el panel muestra la sub pestaña solo si hay algo */
+function contarBloqueos() {
+  try { var h = libro().getSheetByName(HOJA.blq); return h ? Math.max(0, h.getLastRow() - 1) : 0; }
+  catch (e) { return 0; }
+}
+
+function listarBloqueos(p, amb) {
+  var hoyF = ahoraISO().fecha;
+  var desde = p.desde || diaDespues(hoyF, -30), hasta = p.hasta || hoyF;
+  var activo = registroBloqueosActivo(leerConfig());
+  var h = libro().getSheetByName(HOJA.blq);
+  if (!h || h.getLastRow() < 2) return { ok: true, activo: activo, bloqueos: [] };
+  var n = function (v) { return (v === '' || v === null || v === undefined || isNaN(Number(v))) ? null : Number(v); };
+  var out = filasDesde(HOJA.blq, COLS.blq, desde).map(function (f) {
+    var b = {
+      fecha: fechaTexto(f.fecha), hora: horaTexto(f.hora), empId: String(f.emp_id || ''), nombre: String(f.nombre || ''),
+      origen: String(f.origen || ''), motivo: String(f.motivo || ''), tipo: String(f.tipo || ''),
+      dist: n(f.dist), radio: n(f.radio), precision: n(f.precision), edadS: n(f.edad_s),
+      aproximada: String(f.aproximada).toUpperCase() === 'SI', gps: String(f.gps || ''), sede: String(f.sede || ''),
+      equipo: String(f.equipo || ''), detalle: String(f.detalle || '')
+    };
+    b.sobrante = (b.dist !== null && b.radio !== null) ? b.dist - b.radio : null;
+    b.clasif = clasificarBloqueo(b);
+    return b;
+  }).filter(function (b) {
+    return b.fecha >= desde && b.fecha <= hasta && (!amb || amb.ids[b.empId]);
+  });
+  out.reverse();
+  return { ok: true, activo: activo, desde: desde, hasta: hasta, bloqueos: out };
 }
 
 function reporte(p, amb) {
@@ -3454,7 +3749,9 @@ function guardarConfig(p) {
 var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'controlDiferidos', 'servicioN8n',
                       'manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'casaDiasAnticipacion',
                       'casaJefe', 'casaTopeMes', 'correoGerencia', 'diferidoHorasMax', 'diferidoMinRevisar',
-                      'llaveModo', 'llaveAprobadores'];
+                      'llaveModo', 'llaveAprobadores',
+                      // registro de bloqueos de ubicación: ENCENDIDO salvo «false» (solo informa)
+                      'registroBloqueos'];
 // Las que nombran usuarios o correos: no viajan a los celulares
 var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia', 'llaveAprobadores'];
 

@@ -541,6 +541,7 @@ function ico(n, extra){
         <div class="id-icon" id="idIcon"></div>
         <h1>Hola</h1>
         <p class="lead">Ingresa tu número de DNI para vincular este equipo. Solo te lo pediremos esta vez.</p>
+        <div id="idOtraApp"></div>
         <div id="idAlert"></div>
         <div class="field">
           <label for="inpId">Número de DNI</label>
@@ -566,6 +567,7 @@ function ico(n, extra){
         </div>
         <div class="statusrow"><span class="chip chip-idle" id="gpsChip"><span class="dot"></span><span id="gpsTxt">Verificando ubicación…</span></span></div>
         <div id="mkPend"></div>
+        <div id="mkOtraApp"></div>
         <div id="mkAlert"></div>
         <div id="mkAvisos"></div>
         <div id="mkLlave"></div>
@@ -622,6 +624,7 @@ function ico(n, extra){
   </div>
   </div>
   <div id="srvAviso" class="hidden" style="max-width:1200px;margin:14px auto 0;padding:0 16px"></div>
+  <div id="panelGuardado" class="hidden" style="max-width:1200px;margin:14px auto 0;padding:0 16px"></div>
   <div class="apanel"><h1 class="ptitle" id="adPageTitle">Hoy</h1><div id="adBody"></div></div>
 </div>
 
@@ -3250,6 +3253,7 @@ let NOTAS_PROG = [];                  // las notas al pie del horario, por seman
    «Actualizar lista» y «Liberar» no pueden volver a leerlo de ahí (fallaba con
    «Cannot read properties of null» y la lista nunca se veía). */
 let verCelularesVinculados = null;
+let BLOQ_FILAS = 0;                   // filas de la hoja Bloqueos (la sub pestaña aparece si hay alguna)
 let PROG_NOTAS_EDIT = false;          // si el bloque de notas está abierto para escribir
 
 const saveCfg = ()=>save(K.cfg,CFG);
@@ -3392,7 +3396,51 @@ function jsonp(url, ms){
 let CLAVE = '';
 let USUARIO = null;                    // {usuario, nombre} si entró con su usuario propio
 
+/* Pedidos de lectura compartidos. Dos pedidos iguales al mismo tiempo (por
+   ejemplo, abrir el panel en Configuración, que pide el arranque por su cuenta)
+   esperan la misma respuesta en vez de salir dos veces. Y quien lo pida con
+   «reciente» reutiliza uno que terminó hace menos de ese tiempo. Nunca se
+   reutiliza un pedido que salió antes de la última escritura de este equipo:
+   cualquier acción que no esté en LECTURAS_API cuenta como escritura. */
+const LECTURAS_API = ['arranque','reporte','ping','entrar','identificar','mios','manuales','usuarios','celulares','bloqueos'];
+let ESCRITURAS = 0;               // cuántas escrituras salieron de este equipo (no la hora: dos pueden empatar)
+const EN_CURSO = {};
+function pedidoCompartido(clave, reciente, fn){
+  const v = EN_CURSO[clave], ahora = Date.now();
+  if(v && v.escr === ESCRITURAS){
+    if(!v.fin) return v.p;
+    if(reciente && v.ok && ahora - v.fin < reciente) return Promise.resolve(true);
+  }
+  const x = {escr: ESCRITURAS, fin: 0, ok: false, p: null};
+  x.p = Promise.resolve().then(fn).then(
+    r=>{ x.fin = Date.now(); x.ok = !!r; return r; },
+    e=>{ x.fin = Date.now(); if(EN_CURSO[clave] === x) delete EN_CURSO[clave]; throw e; });
+  EN_CURSO[clave] = x;
+  return x.p;
+}
+function quienPanel(){ return (ROL||'') + '|' + (USUARIO && USUARIO.usuario ? USUARIO.usuario : '') + '|' + (CLAVE ? 'clave' : ''); }
+
+/* Token de sesión: cambia al salir y con cada persona o rol. Una LECTURA que
+   vuelve con otro token ya no es de quien está mirando el panel y se descarta
+   (las escrituras sí se devuelven: ya ocurrieron). */
+let SESION_N = 0;
+function tokenSesion(){ return SESION_N + '|' + quienPanel() + '|' + (CLAVE || ''); }
+
+/* Una escritura cuenta al salir y al terminar: una lectura que salió mientras se
+   escribía tampoco se reutiliza. */
 async function api(accion, datos, opts){
+  const escribe = LECTURAS_API.indexOf(accion) < 0;
+  const ses = tokenSesion();
+  if(escribe) ESCRITURAS++;
+  try{
+    const r = await apiPedido(accion, datos, opts);
+    if(!escribe && ses !== tokenSesion()) return {ok:false, sesionCambiada:true, error:'La sesión cambió mientras llegaba la respuesta'};
+    return r;
+  }finally{
+    if(escribe) ESCRITURAS++;
+  }
+}
+async function apiPedido(accion, datos, opts){
   opts = opts || {};
   if(!hayServidor()) throw new Error('No hay servidor configurado');
   const cuerpo = Object.assign({accion}, datos||{});
@@ -3502,11 +3550,66 @@ function infoEquipo(){
   return [modelo, so, nav].filter(Boolean).join(' · ') || 'desconocido';
 }
 
+/* ¿La página corre dentro de otra app (el navegador de WhatsApp, Facebook,
+   Instagram…)? Ese navegador guarda sus datos aparte: la primera marca desde ahí
+   vincula ESE navegador, y después la app instalada queda rechazada como «otro
+   celular». Pasó el 04/12 con un asesor nuevo. Devuelve el nombre de la app o ''. */
+function dentroDeOtraApp(){
+  const ua = navigator.userAgent || '';
+  if(/WhatsApp/i.test(ua))                       return 'WhatsApp';
+  if(/Instagram/.test(ua))                       return 'Instagram';
+  if(/FBAN|FBAV|FB_IAB|FBIOS|Messenger/.test(ua)) return 'Facebook';
+  if(/musical_ly|BytedanceWebview|TikTok/i.test(ua)) return 'TikTok';
+  if(/; wv\)/.test(ua))                          return 'otra app';
+  return '';
+}
+/* Se avisa ANTES de la primera marca: mientras este navegador no haya marcado bien
+   una vez. No bloquea nada; solo explica. */
+function avisoOtraApp(){
+  const app = dentroDeOtraApp();
+  if(!app) return '';
+  let yaMarco = false;
+  try{ yaMarco = !!localStorage.getItem('ca_marco_aqui'); }catch(e){}
+  if(yaMarco) return '';
+  const donde = app==='otra app' ? 'dentro de otra aplicación' : 'dentro de '+app;
+  return '<div class="alert alert-warn" style="text-align:left"><b>Estás abriendo la asistencia '+esc(donde)+'.</b> '+
+    'La primera vez que marques, tu asistencia quedará amarrada a <b>este</b> navegador, y después no podrás marcar desde la app. '+
+    'Mejor ciérralo y abre la app desde su <b>ícono</b> en tu celular. Si todavía no la tienes, toca los tres puntos (⋮ o ···) y elige '+
+    '<b>«Abrir en el navegador»</b> (Chrome o Safari) para instalarla desde ahí.</div>';
+}
+function pintarAvisoOtraApp(){
+  ['#idOtraApp','#mkOtraApp'].forEach(s=>{ const x = $(s); if(x) x.innerHTML = avisoOtraApp(); });
+}
+
 /* Identificador estable de este navegador, para la auditoría del servidor */
 function idDispositivo(){
   let d = localStorage.getItem('ca_devid');
   if(!d){ d = 'D' + Date.now().toString(36) + Math.random().toString(36).slice(2,8); localStorage.setItem('ca_devid', d); }
   return d;
+}
+
+/* ---- Bloqueos de ubicación ----
+   El pedido de marcar lleva además cómo era la lectura: precisión (±m), cuántos
+   segundos tenía y si era la «aproximada». Si el servidor la rechaza por la
+   ubicación, lo anota con eso (sin coordenadas) y Administración ve si fue una
+   mala lectura o alguien lejos. Va siempre, también con el GPS «dentro»: el
+   servidor puede ver fuera lo que el celular vio dentro.
+
+   En modo «bloquear», con el celular viendo «fuera» o sin ubicación, el botón de
+   la entrada se puede tocar igual: el pedido va al servidor, que es quien valida.
+   Lo normal es que lo rechace y lo anote (así se miden los falsos «fuera de
+   zona»); si él ve otra cosa (un tramo desde casa recién puesto, otra sede), lo
+   acepta. La persona ve el mismo aviso de siempre. Sin conexión no se encola. */
+function consultaServidor(){
+  return CFG.gpsModo === 'bloquear' && (GEO.estado === 'fuera' || GEO.estado === 'error') && !GEO.afinando && hayServidor();
+}
+const avisoBloqueo = ()=> GEO.estado === 'error' ? 'Activa tu ubicación para poder marcar' : 'No se puede marcar fuera de la oficina';
+function datosLectura(){
+  return {
+    precision: GEO.precision==null || GEO.lat==null ? '' : GEO.precision,
+    edad: GEO.ts && GEO.lat!=null ? Math.max(0, Math.round((Date.now() - GEO.ts)/1000)) : '',
+    aproximada: !!(GEO.precision >= 1000)
+  };
 }
 
 /* Reintenta los marcajes que quedaron en cola. Se llama al arrancar, al volver
@@ -3555,10 +3658,18 @@ async function enviarCola(){
 }
 
 /* Trae del servidor el padrón, la configuración y las ausencias. */
-async function sincronizarArranque(){
+function sincronizarArranque(op){
+  if(!hayServidor()) return Promise.resolve(false);
+  return pedidoCompartido('arranque|' + quienPanel(), op && op.reciente, sincronizarArranqueAhora);
+}
+let ARR_N = 0, ARR_APLICADO = 0;
+async function sincronizarArranqueAhora(){
   if(!hayServidor()) return false;
+  const mio = ++ARR_N;
   const r = await api('arranque', {}, {timeout:20000});
   if(!r || !r.ok) return false;
+  if(mio < ARR_APLICADO) return true;     // ya se aplicó uno que salió después: este viene viejo
+  ARR_APLICADO = mio;
 
   // El padrón solo viene si hay clave. El celular que marca no lo recibe:
   // identifica preguntándole al servidor de a una persona.
@@ -3580,6 +3691,7 @@ async function sincronizarArranque(){
     pintarSubtitulo();
   }
   DISP_FILAS = (typeof r.dispositivosFilas === 'number') ? r.dispositivosFilas : null;
+  if(typeof r.bloqueosFilas === 'number') BLOQ_FILAS = r.bloqueosFilas;
   if(r.cfg) CFG.tieneCorreoAlertas = !!r.cfg.tieneCorreoAlertas;
   if(r.cfg) leerControles(r.cfg);
   if(r.cfg){
@@ -3592,6 +3704,7 @@ async function sincronizarArranque(){
     if(CFG.lat!==DEF_CFG.lat || CFG.lng!==DEF_CFG.lng) CFG.ubicacionOk = true;
     saveCfg();
   }
+  guardarFotoPanel();
   return true;
 }
 
@@ -3886,14 +3999,17 @@ async function refrescarPanel(forzar){
   PANEL_SYNC.corriendo = true;
   pintarEstadoSync();
   let error = '';
+  const ses = tokenSesion();
   try{
     await enviarCola();
     const sem = rangoReciente();
     // Con que uno de los dos responda, el servidor está: no es «sin conexión»
     const res = await Promise.allSettled([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)]);
+    if(ses !== tokenSesion()) return false;        // ya es otra sesión: nada de esto le corresponde
     const alguno = res.some(x=>x.status==='fulfilled' && x.value);
     if(alguno) PANEL_SYNC.ult = Date.now();
     else error = res.map(x=>x.status==='rejected' && x.reason ? x.reason.message : '').filter(Boolean)[0] || 'el servidor no devolvió datos';
+    if(res.every(x=>x.status==='fulfilled' && x.value)) FOTO_T = 0;   // lo que se ve ya está al día
   }catch(e){
     error = (e && e.message) || 'sin respuesta';
   }finally{
@@ -3925,6 +4041,7 @@ function falloAlAbrir(msg){
   setTimeout(()=>{ PANEL_SYNC.reintentando = false; if(panelVisible()) refrescarPanel(false); else PANEL_SYNC.error = msg; }, 15000);
 }
 function pintarEstadoSync(){
+  pintarFoto();
   const t = $('#rHoyT'); if(t) t.textContent = textoEstadoSync();
   const b = $('#rHoy');  if(b) b.title = PANEL_SYNC.error ? 'No se pudo actualizar: '+PANEL_SYNC.error : 'Traer lo último del servidor';
 }
@@ -3943,7 +4060,10 @@ function rangoReciente(){
 }
 
 /* Trae los marcajes del rango y los deja como única verdad para ese periodo. */
-async function sincronizarMarcajes(desde, hasta){
+function sincronizarMarcajes(desde, hasta){
+  return pedidoCompartido('reporte|' + desde + '|' + hasta + '|' + quienPanel(), 0, ()=>sincronizarMarcajesAhora(desde, hasta));
+}
+async function sincronizarMarcajesAhora(desde, hasta){
   if(desde > hasta){ const r = rangoSync(); desde = r.desde; hasta = r.hasta; }
   if(!hayServidor()) return false;
   const r = await api('reporte', {desde, hasta}, {timeout:30000});
@@ -5420,7 +5540,7 @@ document.addEventListener('visibilitychange', ()=>{
   if(marcarVisible() && GEO_WATCH===null && GEO.estado!=='off' && ubicacionVieja()) refrescarUbicacion(true);
 });
 setInterval(()=>{
-  if(marcarVisible() && GEO_WATCH===null && GEO.estado==='fuera' && $('#btnMark').disabled &&
+  if(marcarVisible() && GEO_WATCH===null && GEO.estado==='fuera' && ($('#btnMark').disabled || $('#btnMark').dataset.consulta==='1') &&
      Date.now() - (GEO.ts||0) > 30000) refrescarUbicacion(true);
 }, 30000);
 
@@ -5508,6 +5628,7 @@ function nombrePropio(t){
 }
 
 function renderId(){
+  pintarAvisoOtraApp();
   const ic = $('#idIcon'); if(ic && !ic.innerHTML) ic.innerHTML = ico('idcard');
   const ih = $('#idHintIco'); if(ih && !ih.innerHTML) ih.innerHTML = ico('pin');
   show('viewId');
@@ -5631,6 +5752,7 @@ function renderMark(){
   const emp = EMP.find(e=>e.id===DEV.empId);
   if(!emp){ DEV=null; localStorage.removeItem(K.dev); return renderId(); }
   show('viewMark');
+  pintarAvisoOtraApp();
   // Su programación guardada en el celular: así, al abrir, ya sabe si a esta hora
   // le toca casa, aunque el servidor tarde o no haya señal. Sin esto el botón se
   // bloqueaba "fuera de zona" en el tramo desde casa hasta que respondía el servidor.
@@ -6060,7 +6182,7 @@ function diagnosticoMarcaje(emp){
   if(ULTIMO_PROBLEMA && ULTIMO_PROBLEMA.motivo!=='sin_conexion'){
     const m = ULTIMO_PROBLEMA.motivo;
     items.push({ok:false, titulo:'Último intento ('+ULTIMO_PROBLEMA.hora+')', detalle:ULTIMO_PROBLEMA.error||m,
-      consejo: (m==='otro_dispositivo'||m==='sin_dispositivo') ? 'Tu cuenta está vinculada a otro celular. Administración tiene que liberarlo para que puedas marcar desde este.'
+      consejo: (m==='otro_dispositivo'||m==='sin_dispositivo') ? 'Tu asistencia está amarrada a otro celular o a otro navegador. Abre la app desde el ícono instalado (no desde un enlace de WhatsApp). Si ya lo hiciste, pide a Administración que libere tu celular.'
              : m==='fuera_zona' ? 'El sistema te ubicó fuera de tu sede. Acércate a la entrada y vuelve a intentar.'
              : m==='sin_ubicacion' ? 'No llegó tu ubicación. Actívala y vuelve a intentar.'
              : m==='sin_entrada' ? 'No hay una entrada registrada hoy. Si te olvidaste de marcarla, pide el permiso "Trabajé y no marqué".'
@@ -6527,6 +6649,7 @@ function pintarBoton(emp){
   const j = jornadaDe(emp.id, hoyISO());
   const btn=$('#btnMark'), lab=$('#mkBtnLabel'), hint=$('#mkBtnHint'), al=$('#mkAlert'), icn=$('#mkBtnIcon');
   al.innerHTML='';
+  btn.dataset.consulta = '';
   const llegada = !j.entrada ? llegadaRegistrada(emp.id, hoyISO()) : null;
   // Pasada la medianoche, la salida del tramo de anoche que quedó abierto
   const anoche = (!j.entrada && !llegada) ? salidaDeAnoche(emp) : null;
@@ -6574,6 +6697,8 @@ function pintarBoton(emp){
 
   if(!gpsPermite(btn.dataset.tipo)){
     btn.disabled = true;
+    // Mismo aspecto y aviso, pero se puede tocar: decide el servidor (ver consultaServidor)
+    if(consultaServidor()){ btn.disabled = false; btn.dataset.consulta = '1'; }
     if(GEO.afinando){
       btn.className='markbtn mb-wait';
       if(icn) icn.innerHTML = '<span class="spin"></span>';
@@ -6912,7 +7037,10 @@ async function marcar(){
   if(CFG.gpsModo!=='off' && GEO.estado==='dentro' && ubicacionVieja() && fueraBloquea()){
     await refrescarUbicacion(true);
   }
-  if(!gpsPermite(huella ? huella.tipo : ($('#btnMark').dataset.tipo || 'ENTRADA'))){ llaveSoltar(huella); toast('No se puede marcar fuera de la oficina'); return; }
+  // chicas: en modo «bloquear» con el celular viendo fuera, la entrada va igual al
+  // servidor, que es quien valida (consultaServidor). Con huella, el tipo es el firmado.
+  const consulta = !gpsPermite(huella ? huella.tipo : ($('#btnMark').dataset.tipo || 'ENTRADA'));
+  if(consulta && !consultaServidor()){ llaveSoltar(huella); toast('No se puede marcar fuera de la oficina'); return; }
 
   // Con huella, la hora y el tipo son los del toque: son los que quedaron firmados
   const now = huella ? huella.now : new Date();
@@ -6973,6 +7101,8 @@ async function marcar(){
       sede: GEO.sede || 'PRINCIPAL', sedeNombre: GEO.sedeNombre || sedePrincipal().nombre
     };
     if(firmado) Object.assign(datosMarcaje, firmado);     // {llave} o {llaveError}
+    // Cómo estaba el GPS al tocar el botón, por si el servidor rechaza por la ubicación
+    Object.assign(datosMarcaje, datosLectura());
     try{
       let r = await api('marcar', datosMarcaje, {timeout:45000});
 
@@ -7004,6 +7134,8 @@ async function marcar(){
         fecha = reg.fecha; hora = reg.hora;
         ev = {estado:reg.estado, tardanza:reg.tardanza, anticipada:reg.anticipada};
         integrarMarcaje(reg);
+        try{ localStorage.setItem('ca_marco_aqui', '1'); }catch(e){}
+        pintarAvisoOtraApp();
         if(r.duplicado){
           btn.disabled=false; $('#mkBtnLabel').textContent = etiquetaPrevia;
           toast(r.aviso || 'Ese marcaje ya estaba registrado');
@@ -7030,9 +7162,17 @@ async function marcar(){
         btn.disabled=false; $('#mkBtnLabel').textContent = etiquetaPrevia;
         // El rechazo por dispositivo merece una explicación en pantalla, no un aviso que se va
         if(r.motivo==='otro_dispositivo' || r.motivo==='sin_dispositivo'){
+          const app = dentroDeOtraApp();
           $('#mkAlert').innerHTML = '<div class="alert alert-bad" style="text-align:left">'+
             '<b>No puedes marcar desde este celular.</b><br>'+
-            esc(r.error||'')+'</div>';
+            esc(r.error||'')+
+            (r.motivo==='otro_dispositivo'
+              ? '<div style="margin-top:8px"><b>Qué hacer:</b><br>'+
+                (app ? '· Ahora la estás abriendo <b>dentro de '+esc(app==='otra app' ? 'otra aplicación' : app)+'</b>. Ciérrala.<br>' : '')+
+                '1. Abre la asistencia desde el <b>ícono instalado</b> en tu celular, no desde un enlace de WhatsApp.<br>'+
+                '2. Si ya la abriste desde el ícono y sale este mensaje, pide a <b>Administración</b> que libere tu celular.</div>'
+              : '')+
+            '</div>';
           return;
         }
         if(r.motivo==='llave_invalida'){
@@ -7055,10 +7195,22 @@ async function marcar(){
             'Mañana, al abrir la app, podrás pedir la corrección de tu salida.</div>';
           return;
         }
+        if(consulta && (r.motivo==='fuera_zona' || r.motivo==='sin_ubicacion')){
+          toast(avisoBloqueo());           // lo de siempre; el aviso de la pantalla se repinta igual
+          return renderMark();
+        }
         toast(r.error || 'El servidor rechazó el marcaje');
         return renderMark();
       }
     }catch(e){
+      // Un intento que el celular ya veía fuera no se guarda para después: sin el
+      // servidor no hay quien lo valide, y quedaría como «registrado sin conexión».
+      if(consulta){
+        ULTIMO_PROBLEMA = {hora: hhmm(new Date()), tipo, motivo: GEO.estado==='error' ? 'sin_ubicacion' : 'fuera_zona', error: avisoBloqueo()};
+        btn.disabled = false; $('#mkBtnLabel').textContent = etiquetaPrevia;
+        toast(avisoBloqueo());
+        return renderMark();
+      }
       // Sin conexión: se guarda localmente y se reintenta después
       ULTIMO_PROBLEMA = {hora: hhmm(new Date()), tipo, motivo: 'sin_conexion',
                          error: 'No se pudo conectar con el servidor; quedó guardado para enviarse después.'};
@@ -7749,10 +7901,63 @@ const puedeResolverPermisos = ()=> !soloVista() || !!(USUARIO && USUARIO.aprueba
    Es opcional, dura 30 días y "Salir" la borra. Se guarda la clave en este
    navegador: por eso conviene usarla con la clave de solo vista. */
 const K_SESION = 'ca_sesion';
+
+/* Instantánea del panel. Lo que trae el arranque (permisos, horarios, alertas,
+   jefes, notas, celulares) vivía solo en memoria: al abrir, el panel quedaba
+   vacío hasta que respondía el servidor. Se guarda en este equipo y se muestra al
+   instante la próxima vez, con un aviso visible de que es lo guardado y de que se
+   está actualizando; el aviso se va solo cuando llegó lo nuevo. Es de una persona
+   y un rol: si entra otra, se borra sin mostrarse. «Salir» también la borra.
+   Solo se guarda si se marcó «recordar sesión» en este equipo, dura 24 horas y no
+   lleva identificadores de celular (ni los vinculados ni los que esperan). */
+const K_FOTO = 'ca_panel_foto';
+const FOTO_MAX = 400000;          // caracteres: si no entra, no se guarda (el espacio es para la cola de marcas)
+let FOTO_T = 0;                   // hora de lo guardado que se está viendo; 0 = lo que se ve está al día
+const FOTO_VIDA = 24*3600000;
+function guardarFotoPanel(){
+  if(!CLAVE) return;              // solo el panel; el celular que marca no la usa
+  try{
+    let ses = null;
+    try{ ses = JSON.parse(localStorage.getItem(K_SESION) || 'null'); }catch(e){}
+    if(!ses || ses.clave !== CLAVE){ localStorage.removeItem(K_FOTO); return; }   // sin «recordar sesión», nada
+    const desde = diaISO(hoyISO(), -42);
+    const alertas = ALERTAS.map(a=>{ const x = Object.assign({}, a); delete x.dispositivo; return x; });
+    const txt = JSON.stringify({quien: quienPanel(), t: Date.now(), PERMISOS, ALERTAS: alertas, JEFES, NOTAS_PROG,
+      DISP_FILAS, BLOQ_FILAS, PROGRAMACION: PROGRAMACION.filter(p=>p.fecha >= desde)});
+    if(txt.length > FOTO_MAX){ localStorage.removeItem(K_FOTO); return; }
+    localStorage.setItem(K_FOTO, txt);
+  }catch(e){ try{ localStorage.removeItem(K_FOTO); }catch(e2){} }
+}
+function restaurarFotoPanel(){
+  let f = null;
+  try{ f = JSON.parse(localStorage.getItem(K_FOTO) || 'null'); }catch(e){}
+  if(!f || f.quien !== quienPanel() || !(Date.now() - f.t < FOTO_VIDA)){
+    if(f){ try{ localStorage.removeItem(K_FOTO); }catch(e){} }
+    if(FOTO_T){ PERMISOS = []; ALERTAS = []; JEFES = []; NOTAS_PROG = []; PROGRAMACION = []; DISP = {}; CEL_PEND = {}; FOTO_T = 0; }
+    return false;
+  }
+  PERMISOS = f.PERMISOS || []; ALERTAS = f.ALERTAS || []; JEFES = f.JEFES || []; NOTAS_PROG = f.NOTAS_PROG || [];
+  PROGRAMACION = f.PROGRAMACION || [];
+  DISP_FILAS = typeof f.DISP_FILAS === 'number' ? f.DISP_FILAS : null;
+  if(typeof f.BLOQ_FILAS === 'number') BLOQ_FILAS = f.BLOQ_FILAS;
+  FOTO_T = f.t;
+  return true;
+}
+function pintarFoto(){
+  const box = $('#panelGuardado'); if(!box) return;
+  if(!FOTO_T){ box.classList.add('hidden'); box.innerHTML = ''; return; }
+  const d = new Date(FOTO_T);
+  const cuando = (hoyISO(d) === hoyISO() ? 'hoy' : 'el ' + fechaCorta(hoyISO(d))) + ' a las ' + hhmm(d);
+  const estado = PANEL_SYNC.error ? 'no se pudo actualizar (' + PANEL_SYNC.error + ')'
+               : PANEL_SYNC.reintentando ? 'el servidor no respondió, reintentando…' : 'actualizando…';
+  box.classList.remove('hidden');
+  box.innerHTML = '<div class="alert alert-warn" style="margin:0;text-align:left">Estás viendo lo guardado en este equipo ' +
+    esc(cuando) + '. <b>' + esc(estado) + '</b></div>';
+}
 function recordarSesion(clave, rol){
   try{ localStorage.setItem(K_SESION, JSON.stringify({clave, rol, usuario: USUARIO, hasta: Date.now() + 30*86400000})); }catch(e){}
 }
-function olvidarSesion(){ try{ localStorage.removeItem(K_SESION); }catch(e){} }
+function olvidarSesion(){ try{ localStorage.removeItem(K_SESION); localStorage.removeItem(K_FOTO); }catch(e){} }
 function restaurarSesion(){
   let ses = null;
   try{ ses = JSON.parse(localStorage.getItem(K_SESION) || 'null'); }catch(e){}
@@ -7872,6 +8077,9 @@ function abrirAdmin(){
     TAB='hoy';
     $$('#adTabs .tab').forEach(x=>x.classList.toggle('on', x.dataset.tab==='hoy'));
   }
+  // Lo guardado la última vez, al instante y avisado, mientras llega lo nuevo
+  if(hayServidor() && !PANEL_SYNC.ult) restaurarFotoPanel();
+  pintarFoto();
   renderTab();
 
   // Al abrir el panel se trae lo del servidor: administración siempre ve lo último.
@@ -7884,13 +8092,18 @@ function abrirAdmin(){
     const sem = rangoReciente();
     revisarServidor();
     PANEL_SYNC.corriendo = true;
+    const ses = tokenSesion();      // si se sale o entra otra persona, esta apertura ya no aplica nada
     Promise.all([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)])
-      .then(res=>{ if(res[0]||res[1]){ PANEL_SYNC.ult = Date.now(); PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; }
-                   else falloAlAbrir('el servidor no devolvió datos'); },
-            e=>{ falloAlAbrir((e && e.message) || 'sin respuesta'); })
-      .then(()=>{ PANEL_SYNC.corriendo = false; if(cfgAMedias()) pintarEstadoSync(); else repintarAlCargar(); })
+      .then(res=>{ if(ses !== tokenSesion()) return;
+                   if(res[0]||res[1]){ PANEL_SYNC.ult = Date.now(); PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; }
+                   else falloAlAbrir('el servidor no devolvió datos');
+                   if(res[0] && res[1]) FOTO_T = 0; },
+            e=>{ if(ses !== tokenSesion()) return; falloAlAbrir((e && e.message) || 'sin respuesta'); })
+      .then(()=>{ if(ses !== tokenSesion()) return; PANEL_SYNC.corriendo = false;
+                  if(cfgAMedias()) pintarEstadoSync(); else repintarAlCargar(); pintarFoto(); })
       // El inicio de operación llega con el arranque: recién ahí se sabe desde cuándo traer
-      .then(()=>{ const r = rangoSync();
+      .then(()=>{ if(ses !== tokenSesion()) return false;
+                  const r = rangoSync();
                   return r.desde < sem.desde ? sincronizarMarcajes(r.desde, diaISO(sem.desde, -1)) : false; })
       .then(ok=>{ if(ok && !cfgAMedias()) repintarAlCargar(); })
       .catch(()=>{ /* el panel sigue con lo local */ });
@@ -7899,6 +8112,10 @@ function abrirAdmin(){
 $('#btnExit').addEventListener('click', ()=>{
   ROL='admin'; CLAVE=''; USUARIO=null;   // al salir se olvidan rol y clave: la próxima vez se vuelve a pedir
   olvidarSesion();
+  SESION_N++;                                   // lo que vuelva de antes ya no se aplica
+  PANEL_SYNC.ult = 0; PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; PANEL_SYNC.corriendo = false;
+  FOTO_T = 0; pintarFoto();
+  for(const k in EN_CURSO) delete EN_CURSO[k];
   $$('#adTabs .tab').forEach(t=>t.classList.remove('hidden'));
   $('#appAdmin').classList.add('hidden');
   $('#appMarcaje').classList.remove('hidden');
@@ -8890,9 +9107,11 @@ function tabReportes(b){
     if(REP_SUB==='sup') h += bloqueSuplantacion(ANA.desde, ANA.hasta);
     if(REP_SUB==='rev') h += '<div id="revOut"></div>';
     if(REP_SUB==='man') h += '<div id="manOut"></div>';
+    if(REP_SUB==='blq') h += '<div id="blqOut"></div>';
     $('#aOut').innerHTML = h;
     if(REP_SUB==='rev') pintarPorRevisar($('#revOut'));
     if(REP_SUB==='man') pintarManuales($('#manOut'), ANA.desde, ANA.hasta, ANA_EMP);
+    if(REP_SUB==='blq') pintarBloqueos($('#blqOut'), ANA.desde, ANA.hasta, ANA_EMP);
 
     const det = $('#anD');
     if(det) det.onchange = ()=>{ ANA_DET = det.value; pintar(); };
@@ -10776,6 +10995,8 @@ function subsReportes(){
   const s = [['res','Resumen'],['col','Colaboradores'],['mar','Marcajes'],['aus','Ausencias y permisos'],['sup','Suplantación']];
   if(ROL === 'admin' && (ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales') || llaveOblig())) s.push(['rev','Por revisar']);
   if(ctlOn('controlManuales')) s.push(['man','Marcas manuales']);
+  // Aparece en cuanto la ubicación bloqueó a alguien al menos una vez
+  if(BLOQ_FILAS > 0 || REP_SUB === 'blq') s.push(['blq','Bloqueos de ubicación']);
   return s;
 }
 
@@ -11085,6 +11306,87 @@ async function revisarMarcasPanel(ids, decision, cont){
    suyo, que no dice quién la cargó o que el motivo habla de trabajar desde casa. */
 const MAN = {clave:'', datos:null, ts:0};
 
+/* ---------- Bloqueos de ubicación ----------
+   Cada vez que la ubicación no dejó marcar una entrada. La pregunta que responde:
+   ¿estaba lejos de verdad o estaba en la oficina con una mala lectura del GPS?
+   La precisión (±m) es el radio de duda del celular: si cubre lo que le faltaba
+   para entrar en la zona, pudo estar dentro. */
+const BLQ = {clave:'', datos:null, ts:0};
+const CLASIF_BLQ = {
+  FALLA_LECTURA: ['Probable falla de lectura', 'tag-warn'],
+  LEJOS:         ['Realmente lejos', 'tag-bad'],
+  SIN_UBICACION: ['Sin ubicación (permiso o señal)', 'tag-neutral'],
+  SIN_PRECISION: ['Sin dato de precisión', 'tag-neutral']
+};
+async function cargarBloqueos(desde, hasta, forzar){
+  const k = desde+'|'+hasta;
+  if(!forzar && BLQ.clave===k && BLQ.datos && Date.now() - BLQ.ts < 60000) return BLQ.datos;
+  const r = await api('bloqueos', {desde, hasta}, {timeout:40000});
+  if(!r || !r.ok) throw new Error((r && r.error) || 'el servidor no respondió');
+  BLQ.clave = k; BLQ.datos = r; BLQ.ts = Date.now();
+  return r;
+}
+function metros(m){ return m==null ? '—' : (m>=1000 ? (m/1000).toFixed(1)+' km' : Math.round(m)+' m'); }
+async function pintarBloqueos(cont, desde, hasta, empId){
+  if(!cont) return;
+  cont.innerHTML = '<div class="tblwrap"><div class="empty">Trayendo los bloqueos de ubicación…</div></div>';
+  let r;
+  try{ r = await cargarBloqueos(desde, hasta); }
+  catch(e){ if(cont.isConnected) cont.innerHTML = '<div class="alert alert-bad">No se pudo traer el reporte: '+esc(e.message)+'</div>'; return; }
+  if(!cont.isConnected) return;
+  const bs = (r.bloqueos||[]).filter(x=>!empId || x.empId===empId);
+  const cuenta = l=>({total:l.length, falla:l.filter(x=>x.clasif==='FALLA_LECTURA').length, lejos:l.filter(x=>x.clasif==='LEJOS').length,
+                      sinUb:l.filter(x=>x.clasif==='SIN_UBICACION').length, sinPr:l.filter(x=>x.clasif==='SIN_PRECISION').length});
+  const n = cuenta(bs);
+  const agrupar = f=>{ const m = {}; bs.forEach(x=>{ (m[f(x)] = m[f(x)] || []).push(x); }); return m; };
+  const porEmp = agrupar(x=>x.empId), porDia = agrupar(x=>x.fecha);
+  const tag = c=>{ const x = CLASIF_BLQ[c] || [c, 'tag-neutral']; return '<span class="tag '+x[1]+'" style="font-size:9px">'+esc(x[0])+'</span>'; };
+  const celda = (v, cls)=>'<td class="num">'+(v ? (cls ? '<span class="tag '+cls+'">'+v+'</span>' : v) : '0')+'</td>';
+  const MAX = 300;
+  const filasEmp = Object.keys(porEmp).map(id=>{ const l = porEmp[id]; return {id, nombre:l[0].nombre, l, c:cuenta(l)}; })
+    .sort((a,b)=>b.c.falla-a.c.falla || b.c.total-a.c.total);
+  cont.innerHTML =
+    '<p class="hint" style="margin:0 0 12px">Cada vez que el servidor rechazó una entrada por la ubicación (fuera de zona o sin ubicación). '+
+      '<b>Probable falla de lectura</b>: la precisión del GPS (±m) alcanzaba para que la persona estuviera dentro de la zona, o la lectura era aproximada o de hace más de 2 minutos; '+
+      '<b>realmente lejos</b>: ni con esa duda llegaba. No se guardan coordenadas, solo la distancia y la precisión.</p>'+
+    (r.activo===false ? '<div class="alert alert-warn" style="text-align:left">El registro está apagado (<b>registroBloqueos</b> = false en la hoja Config): no se anotan bloqueos nuevos.</div>' : '')+
+    '<div class="alert '+(n.falla ? 'alert-warn' : 'alert-ok')+'" style="margin-bottom:16px;text-align:left">'+
+      '<b>'+n.total+' bloqueo'+(n.total===1?'':'s')+'</b> en el periodo'+
+      (n.falla ? ' · <b>'+n.falla+'</b> probable'+(n.falla===1?'':'s')+' falla'+(n.falla===1?'':'s')+' de lectura' : '')+
+      (n.lejos ? ' · <b>'+n.lejos+'</b> realmente lejos' : '')+
+      (n.sinUb ? ' · <b>'+n.sinUb+'</b> sin ubicación' : '')+
+      (n.sinPr ? ' · <b>'+n.sinPr+'</b> sin dato de precisión' : '')+'.</div>'+
+    (bs.length
+      ? '<h3 style="margin:0 0 8px;font-size:15px">Por persona</h3>'+
+        '<div class="tblwrap" style="margin-bottom:22px"><div class="tblscroll"><table><thead><tr><th>Colaborador</th><th>Bloqueos</th><th>Falla de lectura</th><th>Lejos</th><th>Sin ubicación</th><th>Días</th><th>Último equipo</th></tr></thead><tbody>'+
+        filasEmp.map(x=>'<tr><td class="name">'+esc(nombrePropio(x.nombre))+'</td>'+celda(x.c.total)+celda(x.c.falla,'tag-warn')+celda(x.c.lejos,'tag-bad')+celda(x.c.sinUb)+
+          '<td class="num">'+new Set(x.l.map(b=>b.fecha)).size+'</td>'+
+          '<td style="font-size:12px;color:var(--muted);white-space:normal">'+esc((x.l.find(b=>b.equipo)||{}).equipo || '—')+'</td></tr>').join('')+
+        '</tbody></table></div></div>'+
+        '<h3 style="margin:0 0 8px;font-size:15px">Por día</h3>'+
+        '<div class="tblwrap" style="margin-bottom:22px"><div class="tblscroll"><table><thead><tr><th>Día</th><th>Bloqueos</th><th>Personas</th><th>Falla de lectura</th><th>Lejos</th><th>Sin ubicación</th></tr></thead><tbody>'+
+        Object.keys(porDia).sort().reverse().map(d=>{ const l = porDia[d], c = cuenta(l);
+          return '<tr><td class="num">'+esc(fechaCorta(d))+'</td>'+celda(c.total)+'<td class="num">'+new Set(l.map(b=>b.empId)).size+'</td>'+
+            celda(c.falla,'tag-warn')+celda(c.lejos,'tag-bad')+celda(c.sinUb)+'</tr>'; }).join('')+
+        '</tbody></table></div></div>'+
+        '<h3 style="margin:0 0 8px;font-size:15px">Cada bloqueo</h3>'+
+        '<div class="tblwrap"><div class="tblscroll"><table class="tcards"><thead><tr><th>Colaborador</th><th>Día</th><th>Hora</th><th>Dónde</th><th>Distancia</th><th>Le faltaba</th><th>Precisión</th><th>Edad</th><th>Equipo</th><th>Lectura</th></tr></thead><tbody>'+
+        bs.slice(0, MAX).map(b=>'<tr>'+
+          '<td class="name">'+esc(nombrePropio(b.nombre))+'</td>'+
+          '<td class="num" data-l="Día">'+esc(fechaCorta(b.fecha))+'</td>'+
+          '<td class="num" data-l="Hora">'+esc(b.hora)+'</td>'+
+          '<td data-l="Dónde">'+(b.origen==='SERVIDOR' ? 'Rechazó el servidor' : 'Botón bloqueado')+'</td>'+
+          '<td class="num" data-l="Distancia">'+metros(b.dist)+'</td>'+
+          '<td class="num" data-l="Le faltaba">'+(b.sobrante==null ? '—' : metros(Math.max(0, b.sobrante)))+'</td>'+
+          '<td class="num" data-l="Precisión">'+(b.precision==null ? '—' : '±'+metros(b.precision))+(b.aproximada ? ' <span class="tag tag-warn" style="font-size:9px">APROXIMADA</span>' : '')+'</td>'+
+          '<td class="num" data-l="Edad">'+(b.edadS==null ? '—' : b.edadS+' s')+'</td>'+
+          '<td class="tc-wide" data-l="Equipo" style="white-space:normal;font-size:12px">'+esc(b.equipo || '—')+(b.detalle ? '<div style="color:var(--muted)">'+esc(b.detalle)+'</div>' : '')+'</td>'+
+          '<td data-l="Lectura">'+tag(b.clasif)+'</td>'+
+        '</tr>').join('')+'</tbody></table></div></div>'+
+        (bs.length > MAX ? '<p style="font-size:12.5px;color:var(--muted)">Se muestran los '+MAX+' más recientes de '+bs.length+'.</p>' : '')
+      : '<div class="tblwrap"><div class="empty">Nadie quedó bloqueado por la ubicación en el periodo.</div></div>');
+}
+
 async function cargarManuales(desde, hasta, forzar){
   const k = desde+'|'+hasta;
   if(!forzar && MAN.clave===k && MAN.datos && Date.now() - MAN.ts < 120000) return MAN.datos;
@@ -11209,7 +11511,7 @@ async function tabControles(b){
   b.innerHTML = '<div class="cfg"><h3>Controles de marcas</h3><p style="color:var(--muted)">Cargando…</p></div>';
   let us = null;
   // Lo último del servidor (los interruptores) y los usuarios, para avisar a quién falta vincular
-  try{ await sincronizarArranque(); }catch(e){}
+  try{ await sincronizarArranque({reciente: 5000}); }catch(e){}
   try{ const r = await api('usuarios', {}, {timeout:20000}); if(r && r.ok) us = r.usuarios || []; }catch(e){}
   if(TAB !== 'cfg' || CFG_SEC !== 'controles' || !b.isConnected) return;
   const viejo = VERSIONES.servidor !== null && VERSIONES.servidor < 30;
@@ -11514,6 +11816,60 @@ function editarJefe(empId){
       }else{ bt.disabled = false; bt.textContent = 'Guardar'; toast((r && r.error) || 'No se pudo guardar'); }
     }catch(e){ bt.disabled = false; bt.textContent = 'Guardar'; toast('Sin conexión con el servidor'); }
   };
+}
+
+/* «Ver celulares vinculados» (servidor con la acción 'celulares'). Para cada persona:
+   el equipo y el navegador con que se vinculó, desde cuándo, y los intentos que el
+   servidor le rechazó desde otro equipo. Así se entiende de un vistazo el caso del
+   04/12: alguien que «no puede marcar» porque su primera marca fue desde otro
+   navegador (un enlace abierto dentro de WhatsApp). */
+function fechaHoraCorta(s){
+  s = String(s||'');
+  if(!/^\d{4}-\d{2}-\d{2}/.test(s)) return s || '—';
+  return fechaCorta(s.slice(0,10)) + (s.length > 10 ? ' '+s.slice(11,16) : '');
+}
+function pintarCelularesVinculados(cont, lista, dias){
+  const por = {}; lista.forEach(c=>{ por[c.empId] = c; });
+  const conCel = EMP.filter(e=>e.activo && e.modalidad!=='EXENTO' && por[e.id] && por[e.id].dispositivo)
+    .sort((a,b)=>(por[b.id].intentos||0)-(por[a.id].intentos||0) || a.nombre.localeCompare(b.nombre));
+  const sinCel = EMP.filter(e=>e.activo && e.modalidad!=='EXENTO' && !(por[e.id] && por[e.id].dispositivo));
+  const nRech = conCel.filter(e=>por[e.id].intentos > 0).length;
+  cont.innerHTML =
+    (nRech ? '<div class="alert alert-warn" style="text-align:left;margin-bottom:12px"><b>'+nRech+' persona'+(nRech===1?'':'s')+
+      ' con intentos rechazados desde otro equipo.</b> Compara el equipo: si es su mismo celular con otro navegador '+
+      '(por ejemplo, abrió el enlace dentro de WhatsApp), pídele que abra la app desde el ícono instalado; si cambió de celular, libéralo.</div>' : '')+
+    '<div class="tblscroll"><table class="tcards"><thead><tr><th>Colaborador</th><th>Se vinculó con</th><th>Desde</th><th>Rechazos desde otro equipo'+(dias ? ' (últimos '+dias+' días)' : '')+'</th><th></th></tr></thead><tbody>'+
+    (conCel.length ? conCel.map(e=>{
+      const c = por[e.id];
+      return '<tr>'+
+        '<td class="name">'+esc(e.nombre)+'</td>'+
+        '<td class="tc-wide" data-l="Se vinculó con" style="white-space:normal">'+(c.equipo ? esc(c.equipo) : '<span style="color:var(--muted)">sin marcas desde este celular</span>')+
+          '<div style="font-size:11px;color:var(--muted)">'+esc(String(c.dispositivo).slice(0,12))+'…'+
+          (c.idCreado ? ' · ese navegador abrió la app el '+esc(fechaHoraCorta(c.idCreado)) : '')+'</div>'+
+          (c.pendiente ? '<span class="tag tag-warn" style="font-size:9px">OTRO CELULAR ESPERA APROBACIÓN</span>' : '')+'</td>'+
+        '<td class="num" data-l="Desde">'+esc(fechaHoraCorta(c.desde))+'</td>'+
+        '<td class="tc-wide" data-l="Rechazos" style="white-space:normal">'+(c.intentos
+          ? '<span class="tag tag-bad">'+c.intentos+'</span>'+(c.ultimoIntento
+              ? ' <span style="font-size:12px">último '+esc(fechaCorta(c.ultimoIntento.fecha))+' '+esc(c.ultimoIntento.hora||'')+
+                (c.ultimoIntento.equipo ? ' desde <b>'+esc(c.ultimoIntento.equipo)+'</b>' : '')+'</span>' : '')
+          : '<span style="color:var(--muted)">ninguno</span>')+'</td>'+
+        '<td><button class="btn btn-sm btn-line devLib" data-id="'+e.id+'" data-n="'+esc(e.nombre)+'">Liberar</button></td>'+
+      '</tr>'; }).join('') : '<tr><td colspan="5"><div class="empty">Todavía nadie tiene celular vinculado.</div></td></tr>')+
+    '</tbody></table></div>'+
+    (sinCel.length ? '<p style="font-size:12.5px;color:var(--muted);margin:12px 0 0;line-height:1.55">'+
+      '<b>Sin vincular ('+sinCel.length+'):</b> '+sinCel.map(e=>esc(e.nombre)).join(', ')+
+      '.<br>Se vinculan solos la primera vez que marcan: que esa primera vez sea desde la app instalada.</p>' : '')+
+    '<button class="btn btn-sm btn-line" id="devVer2" style="margin-top:12px">Actualizar lista</button>';
+  $('#devVer2').onclick = verCelularesVinculados;
+  $$('.devLib').forEach(b=>b.onclick = async ()=>{
+    if(!confirm('Se libera el celular de '+b.dataset.n+'.\n\nLa próxima vez que marque, quedará vinculado al teléfono que use.\n\n¿Continuar?')) return;
+    b.disabled = true; b.textContent = 'Liberando…';
+    try{
+      const rr = await api('liberar', {id:b.dataset.id}, {timeout:25000});
+      if(rr && rr.ok){ toast('Celular de '+b.dataset.n+' liberado'); verCelularesVinculados(); }
+      else toast('No se pudo liberar');
+    }catch(e){ toast('Sin conexión con el servidor'); b.disabled=false; b.textContent='Liberar'; }
+  });
 }
 
 /* El celular al que está amarrada esa persona, con el modelo que se sacó de sus
@@ -12648,6 +13004,11 @@ function tabCfg(b){
     const cont = $('#devLista');
     cont.innerHTML = '<p style="font-size:13px;color:var(--muted);margin:0">Consultando…</p>';
     try{
+      // Lo nuevo: con qué equipo se vinculó cada uno y cuántos rechazos lleva. Un
+      // servidor anterior no conoce 'celulares' y entonces se muestra lo de siempre.
+      let rc = null;
+      try{ rc = await api('celulares', {}, {timeout:25000}); }catch(e){ rc = null; }
+      if(rc && rc.ok && Array.isArray(rc.celulares)){ pintarCelularesVinculados(cont, rc.celulares, rc.dias); return; }
       const r = await api('arranque', {}, {timeout:25000});
       const devs = (r && r.dispositivos) || {};
       const conCel = EMP.filter(e=>e.activo && e.modalidad!=='EXENTO' && devs[e.id]);
