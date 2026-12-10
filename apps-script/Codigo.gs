@@ -104,6 +104,33 @@ var COLS_V27 = {
 };
 function colsV27(k) { return COLS[k].concat(COLS_V27[k]); }
 
+/* Paquete «incidencias con evidencia» (interruptor controlIncidencias, apagado por
+   defecto; ver revision/incidencias/DISENO.md). Una incidencia es una fila de
+   Permisos con la columna 'incidencia' llena: no hay hoja nueva. Mismas reglas que
+   COLS_V27: fuera de COLS, al final, y solo la primera vez que se escribe una
+   incidencia con el interruptor encendido. El orden canónico es uno solo
+   (COLS + COLS_V27 + COLS_INC) para que asegurarColumnas no lo lea como «otro
+   orden»; si la hoja aún no tiene las dos de v27, se agregan vacías antes.
+   Permisos pasa de 19 o 21 columnas (con constancia_celular de #54) a 40: más que la rejilla de 26, así que
+   asegurarColumnas la amplía antes de escribir y toda lectura usa anchoSeguro.
+   Solo las compactas (incidencia, motivo, tope, aprobación previa, memorándum)
+   entran en la memoria compartida (leerPermisos); ubicación, celular y evidencia
+   se leen de la fila cuando hacen falta. */
+var COLS_INC = {
+  //   incidencia        → NO_PUDE_MARCAR | CASA_EMERGENCIA | OLVIDO_SALIDA | OLVIDO_ENTRADA | JORNADA_SIN_MARCAR
+  //   incidencia_motivo → UBICACION | HORARIO | CELULAR | APP | OTRO (solo NO_PUDE_MARCAR)
+  //   cuenta_tope       → SI | NO (si entra en el tope de su grupo)
+  //   tope_n            → número de esa incidencia en el periodo al pedirla, p. ej. 4/3
+  //   requiere_previa   → SI: no tiene efecto hasta que RR.HH. la apruebe
+  //   requiere_motivo   → TOPE, LEJOS, SIN_UBICACION, CELULAR (y notas como HORARIO_SIN_TRAMO)
+  //   memorandum        → '' | CORRESPONDE | ENTREGADO | NO_APLICA (olvidos de salida)
+  //   copias            → resultado del correo de copia (enviado a 4, cuota baja, falló: …)
+  per: ['incidencia', 'incidencia_motivo', 'cuenta_tope', 'tope_n', 'requiere_previa', 'requiere_motivo',
+        'lat', 'lng', 'precision', 'dist', 'dispositivo', 'evidencia', 'evidencia_el', 'evidencia_meta',
+        'evidencia_vista', 'marca_ids', 'intentos', 'memorandum', 'copias']
+};
+function colsInc(k) { return COLS[k].concat(COLS_V27[k] || [], COLS_INC[k]); }
+
 /* ══════════════════════════════════════════════════════════════
    ENTRADA HTTP
    ══════════════════════════════════════════════════════════════ */
@@ -310,6 +337,8 @@ function enrutar(p) {
     case 'llaveresolver': return usuarioDe(p) ? llaveResolver(p)           : NO_AUTORIZADO;
     case 'revisarmarcas': return rolDe(p) === 'admin' ? revisarMarcas(p)     : NO_AUTORIZADO;
     case 'resolver':    return (puedeResolver(p) || puedeResolverPorLista(p)) ? resolverPermiso(p) : NO_AUTORIZADO;
+    // Incidencias (B6): quién puede lo decide entregarMemorandum (manualUsuarios, nunca lo propio)
+    case 'memorandum':  return rolDe(p) ? entregarMemorandum(p) : NO_AUTORIZADO;
     case 'programar':   return puedeProgramar(p) ? guardarProgramacion(p)    : NO_AUTORIZADO;
     case 'notasprog':   return rolDe(p) === 'admin' ? guardarNotasProg(p)     : NO_AUTORIZADO;
     case 'reparar':     return rolDe(p) === 'admin' ? repararTodo()           : NO_AUTORIZADO;
@@ -945,7 +974,7 @@ function leerConfigDeHoja() {
     else if (['lat','lng','radio','tolerancia','umbralGrave','cierreMargenMin','refrigerioMin','refrigerioDesdeMin'].indexOf(k) >= 0) v = Number(v);
     // Si la hoja convirtió la fecha en fecha/hora, dejarla como texto AAAA-MM-DD.
     // Un "2026-08-24T05:00:00.000Z" rompe las comparaciones y esconde las faltas del día.
-    else if (k === 'inicioOperacion') v = fechaTexto(v);
+    else if (k === 'inicioOperacion' || k === 'incidenciasDesde') v = fechaTexto(v);
     cfg[k] = v;
   });
   if (!cfg.turnos || !cfg.turnos.length) {
@@ -1051,6 +1080,12 @@ function arranque(rol, p) {
       return { empId: j.empId, nombre: j.nombre, areas: j.areas, tienePin: !!j.pinHash };
     });
     r.rol = rol;
+  }
+  // Incidencias: si quien entró puede registrar «Memorándum entregado» (el panel
+  // esconde el botón a quien el servidor rechazaría). Apagado, no viaja.
+  if (rol && incidenciasActivas(cfg)) {
+    var yo = quienPide(p || {});
+    r.memo = { registra: registraMemorandum(cfg, yo), empId: yo && yo.empId ? String(yo.empId) : '' };
   }
   // El jefe de área recibe lo mismo, pero solo de la gente de sus áreas
   if (rol === 'area') {
@@ -1433,6 +1468,18 @@ function leerPermisosDeHoja() {
     // v27: solo si se pidió sin la anticipación exigida (las filas viejas no lo traen)
     if (String(f.sin_aviso || '').toUpperCase() === 'SI') { o.sinAviso = true; o.diasAviso = Number(f.dias_aviso) || 0; }
     if (f.constancia_celular) o.constancia = String(f.constancia_celular);
+    // Incidencias: solo los campos compactos y solo en las filas que los tienen. La
+    // ubicación, el celular y la evidencia no entran aquí: esto va a la memoria
+    // compartida (100 KB) y a «mios», que abre con solo el DNI.
+    if (f.incidencia) {
+      o.incidencia = String(f.incidencia);
+      if (f.incidencia_motivo) o.incidenciaMotivo = String(f.incidencia_motivo);
+      if (String(f.cuenta_tope || '').toUpperCase() === 'SI') o.cuentaTope = true;
+      if (f.tope_n) o.topeN = String(f.tope_n).replace(/^'/, '');
+      if (String(f.requiere_previa || '').toUpperCase() === 'SI') o.requierePrevia = true;
+      if (f.evidencia) o.tieneEvidencia = true;
+    }
+    if (f.memorandum) o.memorandum = String(f.memorandum).split(' ')[0];
     return o;
   });
 }
@@ -1559,10 +1606,21 @@ function pedirPermiso(p) {
     if (casa.sinAviso) motivo = '[Sin aviso] ' + motivo;
   }
 
+  // Incidencias (interruptor controlIncidencias): la copia de B2 reemplaza a los
+  // correos de siempre de esta solicitud. Apagado, plan es null y nada cambia.
+  var cfgInc = leerConfig();
+  var plan = planCopia(cfgInc, emp, tipo);
+  var llegada = ahoraISO();
+  // Etapa 2: celular, ubicación y motivo de la incidencia, fuera del candado. El
+  // conteo del tope va dentro, con la hoja recién leída. Apagado, inc es null.
+  var inc = incidenciasActivas(cfgInc) ? prepararIncidencia(cfgInc, emp, emps, tipo, casa, p, fecha) : null;
+  if (inc && inc.rechazo) return inc.rechazo;
+
   // La foto se guarda en Drive ANTES de tomar el candado: subirla tarda varios
   // segundos y, mientras el candado está tomado, nadie puede marcar. Una foto mal
   // hecha se rechaza como siempre; si lo que falla es Drive, la solicitud se
   // registra igual, sin foto, y se avisa a la persona y a Administración.
+  // (Va después de las incidencias: lo que ellas rechazan no sube nada.)
   var falloAdjunto = '';
   if (p.adjunto && !adjuntoUrl) {
     var fotoMala = fotoInvalida(String(p.adjunto));
@@ -1587,7 +1645,10 @@ function pedirPermiso(p) {
   try {
     // Una sola solicitud viva por persona, día y tipo: si no, se acumulan
     // duplicados de quien toca el botón dos veces y administración no sabe cuál resolver.
-    var yaHay = leerPermisos().filter(function (x) {
+    // (Incidencias: con la hoja recién leída. La memoria se leyó antes del candado
+    // y no ve lo que otro pedido escribió mientras este esperaba.)
+    var perLock = inc ? leerPermisosDeHoja() : null;
+    var yaHay = (perLock || leerPermisos()).filter(function (x) {
       return String(x.empId) === emp.id && x.fecha === fecha &&
              x.tipo === tipo && x.estado === 'PENDIENTE';
     });
@@ -1595,24 +1656,60 @@ function pedirPermiso(p) {
       return { ok: true, duplicado: true, permiso: sinConstancia(yaHay[0]),
                aviso: 'Ya tienes una solicitud pendiente para ese día.' };
     }
+    if (inc && tipo === 'ENTRADA_FALLIDA' && perLock.some(function (x) {
+      return String(x.empId) === emp.id && x.tipo === 'ENTRADA_FALLIDA' && x.fecha === fecha && x.estado !== 'RECHAZADO';
+    })) return { ok: false, error: 'Ya registraste tu llegada de hoy. Ahora puedes marcar tu salida.' };
 
     if (casa && numeroCfg(cfgPer, 'casaTopeMes', 0, false) > 0) {
       var errTope2 = topeCasa(emp, fecha, cfgPer, leerPermisosDeHoja());
       if (errTope2) return { ok: false, motivo: 'tope_casa', error: errTope2 };
     }
 
-    var h = asegurarColumnas(HOJA.per, casa ? colsV27('per') : COLS.per);
+    var conCopia = !!plan && String(p.sinCorreo) !== 'true';
+    var h = asegurarColumnas(HOJA.per, (plan || inc) ? colsInc('per') : casa ? colsV27('per') : COLS.per);
+    var colsDeInc = inc ? cerrarIncidencia(cfgInc, emp, fecha, inc, perLock) : {};
+    var envCopia = conCopia ? envioCopia(plan) : null;
     var id = 'P' + new Date().getTime() + Math.floor(Math.random() * 900 + 100);
-    anexar(h, HOJA.per, COLS.per, {
+    anexar(h, HOJA.per, COLS.per, mezclar(colsDeInc, {
       ts_servidor: new Date(), id: id, emp_id: emp.id, nombre: emp.nombre, tipo: tipo,
       fecha: "'" + fecha, hora: "'" + horaTexto(p.hora || ''),
       hora_fin: "'" + horaTexto(p.horaFin || ''), motivo: motivo,
       estado: 'PENDIENTE', resuelto_por: '', resuelto_el: '', comentario: '',
       adjunto: adjuntoUrl, visto_jefe: '', visto_jefe_por: '', visto_jefe_el: '',
       constancia_celular: constancia || '',
-      sin_aviso: casa ? (casa.sinAviso ? 'SI' : 'NO') : '', dias_aviso: casa ? casa.dias : ''
-    });
+      sin_aviso: casa ? (casa.sinAviso ? 'SI' : 'NO') : '', dias_aviso: casa ? casa.dias : '',
+      copias: envCopia ? envCopia.texto : ''
+    }));
 
+    if (plan) {
+      // B2: una sola copia en lugar de los tres correos de siempre. Un pedido de
+      // varios días llega como una solicitud por día: copia solo con la primera.
+      if (conCopia) correos.push(function () {
+        var res = avisarSolicitud(cfgInc, emp, plan, envCopia, {
+          tipo: tipo, fecha: fecha, hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
+          llegada: llegada.fecha + ' ' + llegada.hora, motivo: motivo,
+          senales: senalesIncidencia(inc, casa), tope: inc ? inc.topeTexto : '',
+          topeQue: inc ? inc.topeQue : '',
+          constancia: constancia, falloAdjunto: falloAdjunto,
+          estadoTexto: inc && inc.previa
+            ? 'Requiere aprobación previa (' + inc.motivos.join(', ') + '): ' +
+              (tipo === 'ENTRADA_FALLIDA' ? 'la llegada no cuenta hasta que se apruebe.' : 'no tiene efecto hasta que se apruebe.')
+            : inc && inc.memorandum === 'CORRESPONDE' ? 'Corresponde memorándum: ' + inc.n + ' olvidos de salida ' + inc.periodo +
+              ' (días ' + listaDias(inc.dias) + ').'
+            : inc && inc.memorandum === 'NO_APLICA' ? 'Pasó el tope de olvidos de salida, pero no está en planilla: el memorándum no aplica.'
+            : '' });
+        if (res.cambio) anotarPermiso(id, { copias: res.texto });
+        if (/^falló/.test(res.texto)) {
+          registrarAlerta('COPIA DE SOLICITUD FALLÓ', emp, 'La copia de la solicitud del ' + fecha + ' no llegó a todos: ' +
+                          res.texto + '. Revisa el correo en Personal o en Configuración (copias de solicitudes).', {}, res.texto);
+        }
+        // La alerta de casa sin aviso queda igual que con avisarCasa
+        if (casa && casa.sinAviso) {
+          registrarAlerta('CASA SIN AVISO', emp, 'Pidió trabajar desde casa el ' + fecha + ' con ' + casa.dias +
+                          ' día(s) hábiles de anticipación (emergencia).', {}, res.texto);
+        }
+      });
+    } else {
     // Trabajo desde casa: aviso a quien aprueba y a Gerencia (además de lo de siempre)
     if (casa && String(p.sinCorreo) !== 'true') correos.push(avisarCasa.bind(null, cfgPer, emp, fecha, motivo, casa));
 
@@ -1628,10 +1725,26 @@ function pedirPermiso(p) {
 
     // Y a su jefe de área, que es quien da el primer visto bueno.
     if (String(p.sinCorreo) !== 'true') correos.push(avisarJefes.bind(null, emp, tipo, fecha, motivo));
+    }
+
+    // Incidencias (B6): pasado el tope de olvidos de salida, correo aparte de
+    // «corresponde memorándum». Reemplaza al aviso viejo «desde el tercero».
+    if (inc && inc.memorandum === 'CORRESPONDE') correos.push(avisarMemorandum.bind(null, cfgInc, emp, inc, fecha));
 
     // Olvidos de salida: desde el tercero del mes se avisa al jefe y a Administración
     // y lo mismo con los de entrada, contados aparte.
-    if (tipo === 'SALIDA_OLVIDO' || tipo === 'ENTRADA_OLVIDO') {
+    // (Con el interruptor encendido se cuentan DÍAS distintos, no solicitudes: el día
+    // en que se pidió la misma corrección tres veces contaba tres. El de salida lo
+    // reemplaza el memorándum, salvo con memorandumModo = apagado.)
+    if (inc && !inc.antes && (tipo === 'ENTRADA_OLVIDO' || (tipo === 'SALIDA_OLVIDO' && inc.memoModo === 'apagado'))) {
+      var cOlv = contarIncidencias(emp, fecha, [inc.codigo], cfgInc, perLock, true);
+      var nuevoDia = !cOlv.claves[fecha + '|' + inc.codigo];
+      var nOlv = cOlv.n + (nuevoDia ? 1 : 0);
+      if (nuevoDia && nOlv >= 3) {
+        correos.push(avisarOlvidos.bind(null, emp, nOlv, fecha.slice(0, 7), tipo === 'ENTRADA_OLVIDO' ? 'entrada' : 'salida',
+                                        inc.periodo === 'este mes' ? '' : inc.periodo));
+      }
+    } else if (!inc && (tipo === 'SALIDA_OLVIDO' || tipo === 'ENTRADA_OLVIDO')) {
       var mes = fecha.slice(0, 7);
       var olvidos = leerPermisos().filter(function (x) {
         return String(x.empId) === emp.id && x.tipo === tipo && x.fecha.slice(0, 7) === mes;
@@ -1639,11 +1752,23 @@ function pedirPermiso(p) {
       if (olvidos >= 3) correos.push(avisarOlvidos.bind(null, emp, olvidos, mes, tipo === 'ENTRADA_OLVIDO' ? 'entrada' : 'salida'));
     }
 
-    var resp = { ok: true, permiso: { id: id, empId: emp.id, nombre: emp.nombre, tipo: tipo,
-                                  fecha: fecha, motivo: motivo, estado: 'PENDIENTE',
-                                  hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
-                                  adjunto: adjuntoUrl },
-             aviso: casa && casa.sinAviso ? casa.aviso : undefined };
+    var permiso = { id: id, empId: emp.id, nombre: emp.nombre, tipo: tipo,
+                    fecha: fecha, motivo: motivo, estado: 'PENDIENTE',
+                    hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
+                    adjunto: adjuntoUrl };
+    if (inc) {
+      if (inc.memorandum) permiso.memorandum = inc.memorandum;
+      // Los mismos campos compactos que leerPermisos (nunca ubicación ni celular)
+      permiso.incidencia = inc.codigo;
+      if (inc.motivoInc) permiso.incidenciaMotivo = inc.motivoInc;
+      if (inc.cuenta) permiso.cuentaTope = true;
+      if (inc.topeN) permiso.topeN = inc.topeN;
+      if (inc.previa) permiso.requierePrevia = true;
+    }
+    var resp = { ok: true, permiso: permiso,
+                 aviso: inc && inc.previa ? avisoPrevia(inc, tipo, horaTexto(p.hora || ''))
+                      : inc && inc.codigo === 'OLVIDO_SALIDA' ? avisoOlvidoSalida(inc)
+                      : casa && casa.sinAviso ? casa.aviso : undefined };
     if (falloAdjunto) resp.avisoAdjunto = 'Tu solicitud quedó registrada, pero la foto del certificado no se pudo guardar. ' +
                                           'Envíasela a Administración.';
     return resp;
@@ -1879,12 +2004,34 @@ function borrarPermiso(p) {
     if (datos.length < 2) return { ok: true, borrados: 0 };
     var cab = datos[0];
     var cId = cab.indexOf('id'), cNom = cab.indexOf('nombre'), cFecha = cab.indexOf('fecha');
+    var cInc = cab.indexOf('incidencia'), cEmp = cab.indexOf('emp_id'), cTipo = cab.indexOf('tipo');
+    var cEst = cab.indexOf('estado'), cTope = cab.indexOf('tope_n'), cSin = cab.indexOf('sin_aviso');
+    var quien = usuarioDe(p);
+    // Una fila sin «incidencia» escrita (de antes de encender, o escrita con el
+    // interruptor apagado) también gasta tope si es de incidenciasDesde en adelante:
+    // borrarla devuelve cupo y deja la misma alerta.
+    var cfgB = leerConfig(), desdeB = incidenciasActivas(cfgB) ? fechaTexto(cfgB.incidenciasDesde) : '';
+    var gastan = desdeB ? listaCodigosCfg(cfgB, 'incidenciaTopeCodigos', INC_TOPE_CODIGOS).concat(['OLVIDO_SALIDA']) : [];
+    var codigoDeFila = function (fila) {
+      if (cInc >= 0 && fila[cInc]) return String(fila[cInc]);
+      if (!desdeB || fechaTexto(fila[cFecha]) < desdeB) return '';
+      var c = codigoIncidencia({ tipo: String(fila[cTipo] || ''), sinAviso: cSin >= 0 && String(fila[cSin]).toUpperCase() === 'SI' });
+      return gastan.indexOf(c) >= 0 ? c : '';
+    };
 
     var borrados = 0, detalle = [];
     // De abajo hacia arriba: borrar una fila corre las que faltan por revisar.
     for (var i = datos.length - 1; i >= 1; i--) {
       if (ids.indexOf(String(datos[i][cId])) < 0) continue;
       detalle.push(fechaTexto(datos[i][cFecha]) + ' ' + String(datos[i][cNom] || ''));
+      var codB = codigoDeFila(datos[i]);
+      if (codB) {
+        registrarAlerta('INCIDENCIA BORRADA', { id: String(datos[i][cEmp] || ''), nombre: String(datos[i][cNom] || '') },
+          'Se borró su pedido ' + String(datos[i][cTipo] || '') + ' (' + codB + ') del ' +
+          fechaTexto(datos[i][cFecha]) + ', estado ' + String(datos[i][cEst] || '') +
+          (cTope >= 0 && datos[i][cTope] ? ', incidencia ' + String(datos[i][cTope]).replace(/^'/, '') : '') +
+          '. Borró: ' + (quien ? quien.nombre + ' (' + quien.usuario + ')' : 'administración') + '.', {}, '');
+      }
       h.deleteRow(i + 1);
       borrados++;
     }
@@ -2551,11 +2698,13 @@ function jefeResolver(p) {
 }
 
 /* Desde el tercer olvido del mes (de salida o de entrada): correo al jefe de área y a Administración. */
-function avisarOlvidos(emp, n, mes, que) {
+function avisarOlvidos(emp, n, mes, que, periodo) {
   que = que || 'salida';
-  var cuerpo = emp.nombre + ' (' + emp.area + ') ya lleva ' + n + ' olvidos de marcar su ' + que + ' en ' + mes + '.\n\n' +
+  // periodo: solo con el control de incidencias y 30 días corridos («en 30 días corridos»)
+  var cuerpo = emp.nombre + ' (' + emp.area + ') ya lleva ' + n + ' olvidos de marcar su ' + que + ' ' +
+               (periodo || 'en ' + mes) + '.\n\n' +
                'Cada olvido queda como solicitud de corrección para aprobar. Conviene conversarlo con esa persona.';
-  avisarPorCorreo(leerConfig(), emp.nombre + ': ' + n + ' olvidos de ' + que + ' este mes', cuerpo);
+  avisarPorCorreo(leerConfig(), emp.nombre + ': ' + n + ' olvidos de ' + que + ' ' + (periodo || 'este mes'), cuerpo);
   var emps = leerPersonal();
   leerJefes().forEach(function (j) {
     if (j.empId === emp.id || j.areas.indexOf(emp.area) < 0) return;
@@ -3751,9 +3900,18 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       'casaJefe', 'casaTopeMes', 'correoGerencia', 'diferidoHorasMax', 'diferidoMinRevisar',
                       'llaveModo', 'llaveAprobadores',
                       // registro de bloqueos de ubicación: ENCENDIDO salvo «false» (solo informa)
-                      'registroBloqueos'];
+                      'registroBloqueos',
+                      // Incidencias con evidencia (ver la sección INCIDENCIAS). Todas aquí,
+                      // también las de etapas que todavía no actúan: así guardar
+                      // Configuración desde un panel que no las conoce no las borra.
+                      'controlIncidencias', 'incidenciasDesde', 'incidenciaTopeMes', 'incidenciaTopeCodigos',
+                      'incidenciaVentana', 'incidenciaCuentaRechazadas', 'incidenciaDistMax', 'olvidoSalidaTope',
+                      'memorandumModo', 'copiaSolicitudes', 'copiaTipos', 'copiaJefe', 'copiaAlertas', 'evidenciaExigida',
+                      'evidenciaPlazoH', 'evidenciaLectores', 'evidenciaDias', 'casaAvisoModo',
+                      'casaHorasAnticipacion', 'tramoMargenMin'];
 // Las que nombran usuarios o correos: no viajan a los celulares
-var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia', 'llaveAprobadores'];
+var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia', 'llaveAprobadores',
+                               'copiaSolicitudes', 'evidenciaLectores'];
 
 function controlActivo(cfg, k) {
   var v = String(cfg && cfg[k] != null ? cfg[k] : '').trim().toLowerCase();
@@ -3782,10 +3940,21 @@ function correosLista(txt) {
    esto, cambiar una tolerancia apagaría los controles sin que nadie lo note. */
 function conservarControles(cfg, pares) {
   var previo = leerConfigDeHoja();
+  var puestos = {};
   CLAVES_CONTROL.forEach(function (k) {
     var v = cfg[k] !== undefined ? cfg[k] : previo[k];
-    if (v !== undefined && v !== null && String(v) !== '') pares.push([k, String(v)]);
+    // La fecha desde la que cuentan los topes de incidencias no se borra con un
+    // campo vacío: si se perdiera, se volvería a fijar con la fecha del día y
+    // los topes «olvidarían» lo ya usado.
+    if (k === 'incidenciasDesde' && (v === undefined || v === null || String(v) === '')) v = previo[k];
+    if (k === 'incidenciasDesde' && v) v = "'" + fechaTexto(v);
+    if (v !== undefined && v !== null && String(v) !== '') { pares.push([k, String(v)]); puestos[k] = String(v); }
   });
+  // Primer encendido de controlIncidencias: desde hoy cuentan los topes (nada
+  // anterior, por ejemplo los fallos de la app de B1, gasta cupo).
+  if (controlActivo(puestos, 'controlIncidencias') && !puestos.incidenciasDesde) {
+    pares.push(['incidenciasDesde', "'" + ahoraISO().fecha]);
+  }
 }
 
 function sinTildes(s) { return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, ''); }
@@ -4065,6 +4234,627 @@ function avisarCasa(cfg, emp, fecha, motivo, casa) {
                     ' día(s) hábiles de anticipación (emergencia).', {}, envio);
   }
   return envio;
+}
+
+/* ══════════════════════════════════════════════════════════════
+   INCIDENCIAS CON EVIDENCIA (interruptor controlIncidencias)
+   Pedidos B2 a B7 de RR.HH.; diseño en revision/incidencias/DISENO.md.
+   Apagado (sin la fila, o con un valor distinto de true/SI/1) nada de esto
+   actúa: ninguna hoja gana columnas, ningún correo cambia, ningún rechazo nuevo.
+   Parámetros de Config, todos con un valor prudente si faltan:
+     incidenciasDesde                fecha del primer encendido (se llena sola);
+                                     nada anterior cuenta para los topes
+     incidenciaTopeMes          3    tope de «no pude marcar» y casa por emergencia
+     incidenciaTopeCodigos           qué cuenta para ese tope (NO_PUDE_MARCAR,CASA_EMERGENCIA)
+     incidenciaVentana          mes  'mes' calendario o '30dias' corridos
+     incidenciaCuentaRechazadas SI   una rechazada también gasta cupo
+     incidenciaDistMax          300  metros (ver reglaUbicacionInc)
+     olvidoSalidaTope           3    olvidos de salida sin consecuencia (tope aparte)
+     memorandumModo             avisar  'avisar' (marca y correo) o 'apagado'
+     copiaSolicitudes                correos o usuarios del panel; vacío = sin copias
+     copiaTipos                      qué solicitudes llevan copia
+     copiaJefe                  SI   la jefa o jefe del área recibe la copia
+     copiaAlertas               SI   correoAlertas sigue recibiendo la copia («Nueva solicitud»)
+   Las de evidencia, casaAvisoModo y tramoMargenMin son de etapas posteriores:
+   están en CLAVES_CONTROL para que no se pierdan, pero todavía no actúan.
+   ══════════════════════════════════════════════════════════════ */
+
+var INC_TOPE_CODIGOS = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
+var INC_POR_TIPO = { ENTRADA_FALLIDA: 'NO_PUDE_MARCAR', SALIDA_OLVIDO: 'OLVIDO_SALIDA',
+                     ENTRADA_OLVIDO: 'OLVIDO_ENTRADA', JORNADA: 'JORNADA_SIN_MARCAR' };
+var INC_MOTIVOS = ['UBICACION', 'HORARIO', 'CELULAR', 'APP', 'OTRO'];
+
+function incidenciasActivas(cfg) { return controlActivo(cfg, 'controlIncidencias'); }
+
+/* Una lista de códigos de Config (separados por coma), en mayúsculas. */
+function listaCodigosCfg(cfg, k, porDefecto) {
+  var v = cfg && cfg[k] != null && String(cfg[k]).trim() !== '' ? String(cfg[k]) : porDefecto;
+  return String(v).split(/[,;|\s]+/).map(function (x) { return x.trim().toUpperCase(); })
+    .filter(function (x) { return x; });
+}
+
+/* SI/NO de Config con su valor por defecto si falta. */
+function siNoCfg(cfg, k, porDefecto) {
+  var v = String(cfg && cfg[k] != null ? cfg[k] : '').trim().toLowerCase();
+  if (!v) return porDefecto;
+  return v === 'si' || v === 'sí' || v === 'true' || v === '1';
+}
+
+/* El código de incidencia de una fila de Permisos: el escrito o, si la fila se
+   escribió con el interruptor apagado, el que corresponde a su tipo. */
+function codigoIncidencia(x) {
+  if (x.incidencia) return x.incidencia;
+  if (x.tipo === 'CASA') return x.sinAviso ? 'CASA_EMERGENCIA' : '';
+  return INC_POR_TIPO[x.tipo] || '';
+}
+
+function ventana30Inc(cfg) { return String(cfg.incidenciaVentana || '').trim().toLowerCase() === '30dias'; }
+
+/* ¿La fecha f puede compartir periodo con ref? Mes calendario, o (30dias) a
+   menos de 30 días hacia atrás O hacia adelante: un pedido puede ser de un día
+   anterior a otros ya pedidos (un olvido de ayer pedido después del de hoy). */
+function enVentanaInc(cfg, f, ref) {
+  if (ventana30Inc(cfg)) return f >= diaDespues(ref, -29) && f <= diaDespues(ref, 29);
+  return f.slice(0, 7) === ref.slice(0, 7);
+}
+
+/**
+ * Cuántas incidencias de esos códigos tiene la persona en el periodo de `fecha`:
+ * una por día y código (tocar dos veces no gasta dos), solo desde
+ * incidenciasDesde, y las rechazadas según incidenciaCuentaRechazadas (o lo que
+ * diga conRechazadas). {n, claves: {'fecha|CODIGO': true}, dias: [fechas en orden]}
+ *
+ * Con «mes», el periodo es el mes calendario de `fecha`. Con «30dias» la regla es:
+ * NINGUNA ventana de 30 días corridos que contenga `fecha` puede pasar el tope.
+ * Se miran las 30 ventanas posibles (la que termina en `fecha`, la que termina un
+ * día después, … la que empieza en `fecha`) y n es la que más tiene; dias son los
+ * de esa ventana. Así da igual el orden en que se pidan: un olvido del día 8
+ * pedido después del del día 9 ve al del 9. (claves trae todo lo de ±29 días, que
+ * es lo que sirve para saber si ese día y código ya estaban.)
+ */
+function contarIncidencias(emp, fecha, codigos, cfg, permisos, conRechazadas) {
+  var desde = fechaTexto(cfg.incidenciasDesde) || '';
+  if (conRechazadas === undefined) conRechazadas = siNoCfg(cfg, 'incidenciaCuentaRechazadas', true);
+  var claves = {}, dias = {};
+  (permisos || []).forEach(function (x) {
+    if (String(x.empId) !== String(emp.id)) return;
+    var c = codigoIncidencia(x);
+    if (!c || codigos.indexOf(c) < 0) return;
+    if (!x.fecha || (desde && x.fecha < desde) || !enVentanaInc(cfg, x.fecha, fecha)) return;
+    if (x.estado === 'RECHAZADO' && !conRechazadas) return;
+    claves[x.fecha + '|' + c] = true;
+    dias[x.fecha] = true;
+  });
+  if (!ventana30Inc(cfg)) return { n: Object.keys(claves).length, claves: claves, dias: Object.keys(dias).sort() };
+  var lista = Object.keys(claves), mejor = { n: -1, dias: [] };
+  for (var k = 0; k < 30; k++) {
+    var ini = diaDespues(fecha, k - 29), fin = diaDespues(fecha, k), d = {}, n = 0;
+    lista.forEach(function (cl) {
+      var f = cl.split('|')[0];
+      if (f >= ini && f <= fin) { n++; d[f] = true; }
+    });
+    if (n > mejor.n) mejor = { n: n, dias: Object.keys(d).sort() };
+  }
+  return { n: mejor.n, claves: claves, dias: mejor.dias };
+}
+
+/* Si el interruptor se encendió editando la hoja a mano, la fecha desde la que
+   cuentan los topes todavía no existe: se fija la primera vez que se usa. Se
+   llama dentro del candado. */
+function asegurarIncidenciasDesde(cfg) {
+  var d = fechaTexto(cfg.incidenciasDesde);
+  if (d || !incidenciasActivas(cfg)) return d;
+  try {
+    var previo = fechaTexto(leerConfigDeHoja().incidenciasDesde);
+    if (previo) { cfg.incidenciasDesde = previo; return previo; }
+    d = ahoraISO().fecha;
+    hoja(HOJA.cfg, COLS.cfg).appendRow(['incidenciasDesde', "'" + d]);
+    try { CacheService.getScriptCache().remove('memo_cfg'); } catch (e) { }
+  } catch (e) { d = ahoraISO().fecha; }
+  cfg.incidenciasDesde = d;
+  return d;
+}
+
+/* ── Etapa 2: modelo y tope ────────────────────────────────────────────────
+   Con el interruptor encendido, cada solicitud de incidencia escribe sus columnas
+   (COLS_INC) y las que pasan por el tope se cuentan DENTRO del candado con la hoja
+   recién leída. «Aprobación previa» (requiere_previa = SI) no bloquea el registro:
+   lo que espera es el efecto (contar como llegada, eximir del GPS). */
+
+/* El código de incidencia de la solicitud que se está pidiendo, o ''. Casa solo
+   es incidencia si se pidió sin la anticipación exigida (controlCasa). */
+function codigoDeSolicitud(tipo, casa) {
+  if (tipo === 'CASA') return casa && casa.sinAviso ? 'CASA_EMERGENCIA' : '';
+  return INC_POR_TIPO[tipo] || '';
+}
+
+function numeroLectura(v) {
+  if (v === undefined || v === null || v === '') return null;
+  var n = Number(v);
+  return isNaN(n) ? null : n;
+}
+
+/* «A 4,8 KM» o «A 450 M», para el asunto de la copia. */
+function textoDistancia(d) {
+  if (d === '' || d === null || d === undefined) return '';
+  d = Number(d);
+  return d >= 1000 ? 'A ' + String(Math.round(d / 100) / 10).replace('.', ',') + ' KM' : 'A ' + Math.round(d) + ' M';
+}
+
+/**
+ * Regla de ubicación de «No pude marcar». LEJOS solo si la lectura está a más de
+ * incidenciaDistMax de TODAS sus sedes y ninguna cabe en el círculo de error
+ * (dist − precisión > radio): la «ubicación aproximada» de ±2 km que incluye la
+ * oficina no castiga a quien está dentro; una lectura precisa a 5 km, sí.
+ * Sin lectura: SIN_UBICACION. Quien trabaja en casa en ese momento (modalidad,
+ * tramo remoto o permiso de casa aprobado) no pasa por la regla.
+ */
+function reglaUbicacionInc(emp, cfg, p, fecha, hora) {
+  var lat = numeroLectura(p.lat), lng = numeroLectura(p.lng);
+  var prec = numeroLectura(p.precision);
+  if (prec === null || prec < 0) prec = 0;
+  var out = { lat: lat === null ? '' : lat, lng: lng === null ? '' : lng,
+              precision: lat === null ? '' : Math.round(prec), dist: '', motivo: '' };
+  if (String(emp.modalidad || 'PRESENCIAL') !== 'PRESENCIAL') return out;
+  var tramo = segmentoEn(leerProgramacion(), emp.id, fecha, hora, true);
+  if (tramo && tramo.modalidad === 'REMOTO') return out;
+  if (permisoAprobado(emp.id, fecha, 'CASA')) return out;
+  if (lat === null || lng === null) { out.motivo = 'SIN_UBICACION'; return out; }
+  if (!cfg.lat) return out;                                   // sin sede configurada no hay con qué comparar
+  var max = numeroCfg(cfg, 'incidenciaDistMax', 300, false);
+  var mejor = null, cabe = false;
+  sedesDe(emp, cfg).forEach(function (x) {
+    var d = Math.round(haversine(lat, lng, x.lat, x.lng));
+    if (mejor === null || d < mejor) mejor = d;
+    if (d <= max || d - prec <= x.radio) cabe = true;
+  });
+  out.dist = mejor === null ? '' : mejor;
+  if (!cabe) out.motivo = 'LEJOS';
+  return out;
+}
+
+/**
+ * Control de celular de «No pude marcar» y de casa de emergencia (solo con
+ * exigirDispositivo y controlCelulares). Celular aprobado de otra persona:
+ * {rechazo} (otro_dispositivo, definitivo) con alerta y correo. Celular nuevo o
+ * sin identificar (la app de hoy no lo manda con las solicitudes): {motivo:
+ * 'CELULAR'}, aprobación previa. Nunca deja el celular esperando aprobación: eso
+ * lo hace solo una marca.
+ */
+function celularDeIncidencia(emp, emps, cfg, p, tipo) {
+  if (String(cfg.exigirDispositivo) !== 'true' || !controlActivo(cfg, 'controlCelulares')) return {};
+  var dev = String(p.deviceId || '');
+  if (!dev) return { motivo: 'CELULAR' };
+  var cels = leerCelulares();
+  var mio = cels[emp.id] || { disp: '' };
+  if (mio.disp && mio.disp === dev) return {};
+  var dueno = duenoDeCelular(cels, dev, emp.id);
+  if (dueno) {
+    var otroNombre = nombreDeEmp(emps, dueno, cels);
+    var que = NOMBRE_SOLICITUD[tipo] || tipo;
+    var envio = avisarPorCorreo(cfg, 'Pedido de incidencia desde el celular de otra persona',
+      emp.nombre + ' intentó pedir «' + que + '» desde el celular de ' + otroNombre + '.\n\n' +
+      'Fecha: ' + ahoraISO().fecha + ' ' + ahoraISO().hora + '\n' +
+      'Equipo usado: ' + (p.equipo || 'desconocido') + '\n\n' +
+      'El pedido fue RECHAZADO. Cada persona pide sus incidencias desde su propio celular.');
+    registrarAlerta('INCIDENCIA RECHAZADA · celular de otra persona', emp,
+      'Intentó pedir «' + que + '» desde el celular de ' + otroNombre + '. Rechazado.', p, envio);
+    return { rechazo: respuestaCelularAjeno(emp, otroNombre) };
+  }
+  return { motivo: 'CELULAR' };
+}
+
+/* «Llegué antes y no me dejó»: ¿tiene hoy un tramo que empiece más tarde que ahora? */
+function tieneTramoPosterior(emp, fecha, hora, cfg) {
+  var h = horarioDe(emp, fecha, cfg, leerProgramacion());
+  if (!h) return false;
+  var ahora = aMin(hora);
+  var inicios = h.tramos && h.tramos.length ? h.tramos.map(function (t) { return t.entrada; }) : [h.in];
+  return inicios.some(function (x) { return x && aMin(x) > ahora; });
+}
+
+/**
+ * Lo que se decide FUERA del candado sobre una solicitud de incidencia: celular,
+ * ubicación y motivo. {rechazo} corta el pedido. Si no, {codigo, motivoInc,
+ * motivos[] (los que piden aprobación previa), notas[] (para quien revisa, no
+ * bloquean), ubic, dispositivo}.
+ */
+function prepararIncidencia(cfg, emp, emps, tipo, casa, p, fecha) {
+  var codigo = codigoDeSolicitud(tipo, casa);
+  if (!codigo) return null;
+  var inc = { codigo: codigo, motivoInc: '', motivos: [], notas: [],
+              ubic: { lat: '', lng: '', precision: '', dist: '', motivo: '' }, dispositivo: String(p.deviceId || '') };
+  if (codigo === 'NO_PUDE_MARCAR' || codigo === 'CASA_EMERGENCIA') {
+    var cel = celularDeIncidencia(emp, emps, cfg, p, tipo);
+    if (cel.rechazo) return { rechazo: cel.rechazo };
+    if (codigo === 'NO_PUDE_MARCAR') {
+      var m = String(p.incidenciaMotivo || '').trim().toUpperCase();
+      inc.motivoInc = INC_MOTIVOS.indexOf(m) >= 0 ? m : '';
+      inc.ubic = reglaUbicacionInc(emp, cfg, p, fecha, ahoraISO().hora);
+      if (inc.ubic.motivo) inc.motivos.push(inc.ubic.motivo);
+      if (inc.motivoInc === 'HORARIO' && !tieneTramoPosterior(emp, fecha, ahoraISO().hora, cfg)) inc.notas.push('HORARIO_SIN_TRAMO');
+    }
+    if (cel.motivo) inc.motivos.push(cel.motivo);
+  }
+  return inc;
+}
+
+/**
+ * Lo que se decide DENTRO del candado: el conteo con la hoja recién leída (dos
+ * pedidos simultáneos no pasan los dos con el último cupo). Completa inc con
+ * cuenta, n, topeN, topeTexto y previa, y devuelve las columnas de la fila.
+ */
+function cerrarIncidencia(cfg, emp, fecha, inc, permisos) {
+  var desde = asegurarIncidenciasDesde(cfg);
+  var codTope = listaCodigosCfg(cfg, 'incidenciaTopeCodigos', INC_TOPE_CODIGOS);
+  // Un día anterior a incidenciasDesde no cuenta para ningún tope (contarIncidencias
+  // ya lo deja fuera en lo que hay): tampoco el que se está pidiendo.
+  inc.antes = !!desde && fecha < desde;
+  inc.cuenta = codTope.indexOf(inc.codigo) >= 0 && !inc.antes;
+  inc.topeN = ''; inc.topeTexto = ''; inc.memorandum = '';
+  inc.periodo = ventana30Inc(cfg) ? 'en 30 días corridos' : 'este mes';
+  if (inc.antes) {
+    // sin conteo: ni tope, ni memorándum, ni aviso de olvidos
+  } else if (inc.codigo === 'OLVIDO_SALIDA') {
+    // B6: tope propio (olvidoSalidaTope), por días distintos y con las rechazadas
+    // (el olvido existió igual). La misma corrección pedida varias veces el mismo
+    // día cuenta una, y solo un día nuevo pasado el tope marca memorándum.
+    var co = contarIncidencias(emp, fecha, ['OLVIDO_SALIDA'], cfg, permisos, true);
+    inc.diaNuevo = !co.claves[fecha + '|OLVIDO_SALIDA'];
+    inc.n = co.n + (inc.diaNuevo ? 1 : 0);
+    inc.dias = inc.diaNuevo ? co.dias.concat([fecha]).sort() : co.dias;
+    inc.tope = numeroCfg(cfg, 'olvidoSalidaTope', 3, false);            // 0 = sin tope
+    inc.topeN = inc.tope > 0 ? inc.n + '/' + inc.tope : String(inc.n);
+    inc.topeTexto = inc.tope > 0 ? inc.n + ' de ' + inc.tope : String(inc.n);
+    inc.topeQue = 'olvido de salida';
+    inc.memoModo = String(cfg.memorandumModo || '').trim().toLowerCase() === 'apagado' ? 'apagado' : 'avisar';
+    if (inc.tope > 0 && inc.n > inc.tope && inc.diaNuevo && inc.memoModo !== 'apagado') {
+      inc.memorandum = emp.planilla === false ? 'NO_APLICA' : 'CORRESPONDE';
+      // Si en el periodo ya hay uno por entregar o entregado, este se anota pero
+      // no manda otro correo «corresponde memorándum» (queda la alerta).
+      inc.yaAvisado = (permisos || []).some(function (x) {
+        return String(x.empId) === String(emp.id) && codigoIncidencia(x) === 'OLVIDO_SALIDA' &&
+               (x.memorandum === 'CORRESPONDE' || x.memorandum === 'ENTREGADO') && inc.dias.indexOf(x.fecha) >= 0;
+      });
+    }
+  } else if (inc.cuenta) {
+    var cnt = contarIncidencias(emp, fecha, codTope, cfg, permisos);
+    inc.n = cnt.n + (cnt.claves[fecha + '|' + inc.codigo] ? 0 : 1);   // el mismo día y código no gasta otro
+    var tope = numeroCfg(cfg, 'incidenciaTopeMes', 3, false);          // 0 = sin tope
+    inc.topeN = tope > 0 ? inc.n + '/' + tope : String(inc.n);
+    inc.topeTexto = tope > 0 ? inc.n + ' de ' + tope : String(inc.n);
+    inc.tope = tope;
+    if (tope > 0 && inc.n > tope) inc.motivos.unshift('TOPE');
+  }
+  inc.previa = inc.motivos.length > 0;
+  return {
+    incidencia: inc.codigo, incidencia_motivo: inc.motivoInc,
+    cuenta_tope: inc.cuenta ? 'SI' : 'NO',
+    tope_n: inc.topeN ? "'" + inc.topeN : '',                         // texto: «3/3» no es una fecha
+    requiere_previa: inc.previa ? 'SI' : '',
+    requiere_motivo: inc.motivos.concat(inc.notas).join(','),
+    lat: inc.ubic.lat, lng: inc.ubic.lng, precision: inc.ubic.precision, dist: inc.ubic.dist,
+    dispositivo: inc.dispositivo, memorandum: inc.memorandum
+  };
+}
+
+/* Las señales del asunto de la copia (B2). */
+function senalesIncidencia(inc, casa) {
+  var s = [];
+  if (casa && casa.sinAviso) s.push('SIN AVISO');
+  if (!inc) return s;
+  inc.motivos.forEach(function (m) {
+    if (m === 'TOPE') s.push('PASA EL TOPE');
+    else if (m === 'LEJOS') s.push(textoDistancia(inc.ubic.dist));
+    else if (m === 'SIN_UBICACION') s.push('SIN UBICACIÓN');
+    else if (m === 'CELULAR') s.push('CELULAR NO APROBADO');
+  });
+  if (inc.memorandum === 'CORRESPONDE') s.push('CORRESPONDE MEMORÁNDUM');
+  return s;
+}
+
+/* «3, 9, 15 y 22» (o «28/11 y 2/12» si cruza de mes) */
+function listaDias(dias) {
+  var mes = {};
+  dias.forEach(function (d) { mes[d.slice(0, 7)] = true; });
+  var uno = Object.keys(mes).length === 1;
+  var t = dias.map(function (d) { return uno ? String(Number(d.slice(8, 10))) : Number(d.slice(8, 10)) + '/' + Number(d.slice(5, 7)); });
+  return t.length > 1 ? t.slice(0, -1).join(', ') + ' y ' + t[t.length - 1] : t.join('');
+}
+
+var ORDINALES = ['', 'primero', 'segundo', 'tercero', 'cuarto', 'quinto', 'sexto', 'séptimo', 'octavo', 'noveno', 'décimo'];
+
+/* Qué le dice la app a la persona al pedir una salida olvidada (B6). */
+function avisoOlvidoSalida(inc) {
+  if (inc.antes) return undefined;                                  // anterior al inicio del control
+  var lleva = (inc.periodo === 'este mes' ? 'Este mes llevas ' : 'En 30 días corridos llevas ') +
+              inc.n + ' olvido' + (inc.n === 1 ? '' : 's') + ' de salida';
+  if (!(inc.tope > 0) || inc.memoModo === 'apagado') return lleva + '.';
+  if (inc.n > inc.tope) return lleva + (inc.memorandum === 'NO_APLICA' ? '.' : ': RR.HH. evalúa un memorándum.');
+  return lleva + '. Desde el ' + (ORDINALES[inc.tope + 1] || (inc.tope + 1) + '.º') + ', RR.HH. evalúa un memorándum.';
+}
+
+/* «Corresponde memorándum»: correo aparte a quienes cargan las marcas manuales
+   (manualUsuarios, Bárbara) o, si la lista está vacía, a correoAlertas. */
+function avisarMemorandum(cfg, emp, inc, fecha) {
+  var dest = correosDeLista(cfg.manualUsuarios);
+  var cfgCorreo = dest.length ? mezclar(cfg, { correoAlertas: dest.join(',') }) : cfg;
+  var cuando = inc.periodo === 'este mes' ? 'en ' + MESES[Number(fecha.slice(5, 7)) - 1] : inc.periodo;
+  var resumen = inc.n + ' olvidos de salida ' + cuando + ' (días ' + listaDias(inc.dias) + ')';
+  var envio = inc.yaAvisado ? 'sin correo: el periodo ya tiene uno por entregar o entregado'
+    : avisarPorCorreo(cfgCorreo, 'Corresponde memorándum por olvidos de salida (pedido del ' + fecha + ')',
+    'Corresponde memorándum: ' + emp.nombre + ' (' + (emp.area || 'sin área') + ') lleva ' + resumen + '.\n\n' +
+    'El tope sin consecuencia es ' + inc.tope + (inc.periodo === 'este mes' ? ' al mes' : ' en 30 días corridos') +
+    '. El pedido de la salida sigue su curso normal: apruébalo o ' +
+    'recházalo en el panel. Cuando entregues el memorándum, regístralo en la pestaña Permisos con «Memorándum entregado».');
+  registrarAlerta('CORRESPONDE MEMORÁNDUM', emp, resumen + '.', {}, envio);
+  return envio;
+}
+
+/**
+ * «Memorándum entregado» (acción memorandum): lo registra quien carga las marcas
+ * manuales (manualUsuarios, sea cual sea su rol; sin lista, administración), con
+ * su usuario vinculado, nunca sobre lo propio, y solo si la fila dice CORRESPONDE.
+ */
+function registraMemorandum(cfg, x) {
+  if (!x || !x.empId || x.rol === 'servicio') return false;
+  var lista = listaUsuarios(cfg.manualUsuarios);
+  if (!lista.length) return esAdministrador(x);
+  return lista.indexOf(x.usuario) >= 0 || listaUsuarios(cfg.aprobadoresSuplentes).indexOf(x.usuario) >= 0;
+}
+
+function entregarMemorandum(p) {
+  olvidar();
+  var cfg = leerConfig();
+  if (!incidenciasActivas(cfg)) return { ok: false, error: 'El control de incidencias está apagado.' };
+  var x = quienPide(p);
+  if (!x) return { ok: false, motivo: 'no_autorizado', error: 'Entra al panel con tu usuario.' };
+  if (!x.empId) return { ok: false, motivo: 'no_autorizado', error: MSG_SIN_VINCULO };
+  // Como resolver un permiso con la lista: manda manualUsuarios (ahí puede estar
+  // RR.HH. con rol de solo vista); sin lista, administración. Lo verifica
+  // autorizadoPorLista con la fila ya leída (nunca lo propio).
+  var id = String(p.id || '');
+  if (!id) return { ok: false, error: 'Indica qué solicitud.' };
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var h = hoja(HOJA.per, COLS.per);
+    var datos = h.getRange(1, 1, Math.max(h.getLastRow(), 1), anchoSeguro(h, 1)).getValues();
+    var cab = datos[0].map(function (c) { return String(c == null ? '' : c).trim(); });
+    var cId = cab.indexOf('id'), cMemo = cab.indexOf('memorandum');
+    for (var i = 1; i < datos.length; i++) {
+      if (String(datos[i][cId]) !== id) continue;
+      var f = {};
+      cab.forEach(function (c, j) { if (c) f[c] = datos[i][j]; });
+      var emp = leerPersonal().filter(function (e) { return e.id === String(f.emp_id); })[0] ||
+                { id: String(f.emp_id || ''), nombre: String(f.nombre || '') };
+      if (mismaPersona(x, emp)) return { ok: false, motivo: 'no_autorizado', error: 'No puedes registrar tu propio memorándum.' };
+      if (!autorizadoPorLista(cfg, 'manualUsuarios', x, emp, esAdministrador)) {
+        return { ok: false, motivo: 'no_autorizado', error: 'El memorándum lo registra quien carga las marcas manuales (Configuración).' };
+      }
+      var estado = cMemo >= 0 ? String(f.memorandum || '').split(' ')[0] : '';
+      if (estado === 'ENTREGADO') return { ok: false, error: 'Ese memorándum ya se registró como entregado.' };
+      if (estado !== 'CORRESPONDE') return { ok: false, error: 'Esa solicitud no tiene un memorándum por entregar.' };
+      var ah = ahoraISO();
+      var texto = 'ENTREGADO · ' + ah.fecha + ' ' + ah.hora + ' · ' + firmaDe(x);
+      h.getRange(i + 1, cMemo + 1).setValue(texto);
+      registrarAlerta('MEMORÁNDUM ENTREGADO', emp, 'Por el olvido de salida del ' + fechaTexto(f.fecha) +
+        (f.tope_n ? ' (' + String(f.tope_n).replace(/^'/, '') + ')' : '') + '. Lo registró ' + firmaDe(x) + '.', {}, '');
+      return { ok: true, id: id, memorandum: 'ENTREGADO', detalle: texto };
+    }
+    return { ok: false, error: 'No encontré esa solicitud.' };
+  } finally { lock.releaseLock(); }
+}
+
+/* Qué le dice la app a la persona cuando su incidencia quedó con aprobación previa. */
+function avisoPrevia(inc, tipo, hora) {
+  var por = inc.motivos.map(function (m) {
+    return { TOPE: 'ya usaste ' + (inc.n - 1) + ' de ' + inc.tope + ' ' + inc.periodo,
+             LEJOS: 'tu ubicación no coincide con tu lugar de trabajo',
+             SIN_UBICACION: 'no llegó tu ubicación',
+             CELULAR: 'no es tu celular aprobado' }[m] || '';
+  }).filter(function (x) { return x; }).join('; ');
+  var cabeza = tipo === 'ENTRADA_FALLIDA'
+    ? 'Tu llegada quedó registrada a las ' + hora + '. RR.HH. tiene que aprobarla para que cuente'
+    : 'Tu pedido quedó registrado. RR.HH. tiene que aprobarlo antes';
+  return cabeza + (por ? ' (' + por + ').' : '.');
+}
+
+/* ── B2: copia de las solicitudes ──────────────────────────────────────────
+   Con el interruptor encendido y alguien en copiaSolicitudes, las solicitudes de
+   los tipos de copiaTipos mandan UN correo (a la primera persona de la lista, el
+   resto en copia) en lugar de los tres de siempre («Nueva solicitud» a
+   correoAlertas, el del jefe de área y, para casa, el de avisarCasa). correoAlertas
+   sigue en la copia salvo copiaAlertas = NO. Los demás tipos siguen como hoy.
+   Nunca lleva la foto, coordenadas ni enlaces, y el asunto solo dice quién y qué:
+   las señales (tope, memorándum, distancia) van en el cuerpo.
+   Una dirección mala no tumba la copia: lo que no es un correo se descarta antes
+   y, si el envío igual falla, se reintenta de a una. Lo que no llegó queda en la
+   columna copias (empieza con «falló») y como alerta COPIA DE SOLICITUD FALLÓ. */
+
+var INC_COPIA_TIPOS = 'ENTRADA_FALLIDA,SALIDA_OLVIDO,ENTRADA_OLVIDO,JORNADA,CASA';
+var NOMBRE_SOLICITUD = { TARDANZA: 'Llegar tarde', SALIDA_ANTES: 'Salir antes', DIA: 'Día de permiso',
+  CASA: 'Trabajar desde casa', JORNADA: 'Trabajé y no marqué', SALIDA_OLVIDO: 'Olvidé marcar mi salida',
+  ENTRADA_FALLIDA: 'No pude marcar mi entrada', ENTRADA_OLVIDO: 'Olvidé marcar mi entrada' };
+var CUOTA_RESERVA = 10;   // correos que se guardan para las alertas de seguridad del día
+
+function correoValido(x) {
+  return /^[^@\s,;]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(String(x || ''));
+}
+
+/* El correo de Personal del colaborador vinculado a un usuario ACTIVO del panel
+   (desactivar el usuario corta sus copias). '' si no hay; null si está desactivado. */
+function correoDeUsuario(u) {
+  var x = usuarioPorNombre(normUsuario(u));
+  if (x && !x.activo) return null;
+  if (!x || !x.empId) return '';
+  var e = leerPersonal().filter(function (q) { return q.id === String(x.empId); })[0];
+  if (e && e.activo === false) return null;
+  return e && correoValido(e.email) ? e.email : '';
+}
+
+/* Correos o usuarios del panel, en el orden escrito. Lo mal escrito se descarta
+   (no impide que lleguen los demás) y, si se pasa malos, se anota ahí; un
+   usuario desactivado se salta sin más. */
+function correosDeLista(txt, malos) {
+  var out = [];
+  String(txt || '').split(/[,;|\s]+/).forEach(function (x) {
+    x = x.trim();
+    if (!x) return;
+    var c = x.indexOf('@') >= 0 ? (correoValido(x) ? x : '') : correoDeUsuario(x);
+    if (c) out.push(c);
+    else if (c !== null && malos) malos.push(x);
+  });
+  return out;
+}
+
+function sinRepetidos(lista) {
+  var vistos = {};
+  return lista.filter(function (c) {
+    var k = String(c).toLowerCase();
+    if (vistos[k]) return false;
+    vistos[k] = true;
+    return true;
+  });
+}
+
+/* A quién va la copia de esta solicitud, o null si no lleva copia (y salen los
+   correos de siempre). {principales, alertas, jefes, casa, todos, malos} */
+function planCopia(cfg, emp, tipo) {
+  if (!incidenciasActivas(cfg)) return null;
+  if (listaCodigosCfg(cfg, 'copiaTipos', INC_COPIA_TIPOS).indexOf(tipo) < 0) return null;
+  var malos = [];
+  var principales = correosDeLista(cfg.copiaSolicitudes, malos);
+  if (!principales.length) return null;                       // vacío = B2 apagado
+  // correoAlertas recibía «Nueva solicitud»: sigue recibiéndola dentro de la copia
+  var alertas = siNoCfg(cfg, 'copiaAlertas', true) ? correosDeLista(String(cfg.correoAlertas || ''), malos) : [];
+  var jefes = [];
+  if (siNoCfg(cfg, 'copiaJefe', true)) {
+    var emps = leerPersonal();
+    leerJefes().forEach(function (j) {
+      if (j.empId === emp.id || j.areas.indexOf(emp.area) < 0) return;   // nadie es jefe de sí mismo
+      emps.forEach(function (e) {
+        if (e.id !== j.empId || !String(e.email || '').trim()) return;
+        if (correoValido(String(e.email).trim())) jefes.push(String(e.email).trim()); else malos.push(String(e.email).trim());
+      });
+    });
+  }
+  var casa = [];
+  if (tipo === 'CASA' && controlActivo(cfg, 'controlCasa')) {
+    casa = correosDeLista(cfg.casaAprobadores, malos).concat(correosDeLista(cfg.correoGerencia, malos));
+  }
+  return { principales: principales, alertas: alertas, jefes: jefes, casa: casa, malos: sinRepetidos(malos),
+           todos: sinRepetidos(principales.concat(alertas, jefes, casa)) };
+}
+
+/* A quién sale la copia y qué se escribe en la columna copias, decidido DENTRO del
+   candado para guardarlo con la misma escritura de la fila (sin un segundo
+   candado por solicitud). Cuota: si no alcanza para todos más la reserva, va
+   solo a la primera persona. {para[], texto} */
+function envioCopia(plan) {
+  var cuota = 1000;
+  try { cuota = MailApp.getRemainingDailyQuota(); } catch (e) { }
+  var env = { para: plan.todos.slice(), malos: plan.malos.slice() };
+  if (!env.para.length) { env.texto = 'sin destinatario'; }
+  else if (cuota < env.para.length + CUOTA_RESERVA) {
+    env.para = cuota < 1 ? [] : [plan.todos[0]];
+    env.texto = cuota < 1 ? 'sin cuota' : 'cuota baja: solo a ' + plan.todos[0];
+  } else {
+    env.texto = 'enviado a ' + env.para.length;
+  }
+  if (env.malos.length) env.texto = textoFallo(env.malos.map(function (x) { return x + ': no es un correo válido'; }), env.texto);
+  return env;
+}
+
+function textoFallo(fallos, resto) {
+  return ('falló para ' + fallos.length + ' (' + fallos.join('; ') + ')').slice(0, 300) + (resto ? '; ' + resto : '');
+}
+
+/* El motivo tal como lo escribió la persona, sin enlaces ni nada que parezca
+   una coordenada: la ubicación y los archivos se ven solo en el panel. */
+function textoSeguro(t) {
+  return String(t || '').replace(/https?:\/\/\S+/gi, '[enlace]')
+    .replace(/-?\d{1,3}[.,]\d{4,}/g, '[número]').slice(0, 600);
+}
+
+/**
+ * Manda la copia a env.para (de envioCopia). d = {tipo, fecha, hora, horaFin,
+ * llegada, motivo, senales[], tope (texto «2 de 3»), topeQue, estadoTexto,
+ * constancia (la de «No pude marcar mi entrada», #54), falloAdjunto}.
+ * Devuelve {texto, cambio}: texto es lo que debe quedar en la columna copias y
+ * cambio dice si difiere de env.texto (ya escrito) porque algo no salió.
+ */
+function avisarSolicitud(cfg, emp, plan, env, d) {
+  if (!env.para.length) return { texto: env.texto, cambio: false };
+  var que = NOMBRE_SOLICITUD[d.tipo] || d.tipo;
+  var senales = (d.senales || []).filter(function (x) { return x; });
+  var hora = d.hora ? (d.horaFin ? d.hora + ' a ' + d.horaFin : d.hora) : '';
+  // El asunto se ve en la bandeja y en las notificaciones: solo quién y qué
+  var asunto = '[Asistencia Grupo Robles] Nueva solicitud de ' + emp.nombre + ': ' + que + ' (' + d.fecha + ')';
+  // El motivo de un descanso médico no sale por correo (dato de salud)
+  var medico = d.tipo === 'DIA' && String(d.motivo || '').indexOf('[Descanso médico]') === 0;
+  // De la constancia del celular (#54) la copia lleva solo de quién es el celular:
+  // la ubicación se ve solo en el panel, como el resto de lo de incidencias.
+  var celular = String(d.constancia || '').split(' · ')[0];
+  var cuerpo = (celular.indexOf('ALERTA') === 0 ? celular + '\n\n' : '') +
+    emp.nombre + ' (' + (emp.area || 'sin área') + ') pidió: ' + que + '.\n\n' +
+    (senales.length ? 'Señales: ' + senales.join(', ') + '\n' : '') +
+    'Fecha: ' + d.fecha + '\n' +
+    (hora ? (d.tipo === 'ENTRADA_FALLIDA' ? 'Hora que vale (la del servidor): ' : 'Hora que declara: ') + hora + '\n' : '') +
+    'Llegó al servidor: ' + d.llegada + '\n' +
+    'Motivo: ' + (medico ? 'descanso médico (el detalle y el certificado se ven solo en el panel)' : textoSeguro(d.motivo)) + '\n' +
+    (d.tope ? (d.topeQue ? 'Olvidos de salida: ' : 'Incidencia: ') + d.tope + ' en el periodo\n' : '') +
+    (celular ? 'Celular: ' + celular + '\n' : '') +
+    (d.falloAdjunto ? 'Certificado: no se pudo guardar la foto (' + d.falloAdjunto + '). Pídesela a la persona.\n' : '') +
+    (d.estadoTexto ? '\n' + d.estadoTexto + '\n' : '') +
+    '\nApruébalo o recházalo en el panel, pestaña Permisos. La ubicación y la evidencia se ven solo en el panel.' +
+    '\n\n—\nCopia automática del control de asistencia (va a ' + env.para.length + ' persona' +
+    (env.para.length === 1 ? '' : 's') + ').';
+  var mandar = function (lista) {
+    var m = { to: lista[0], subject: asunto, body: cuerpo };
+    if (lista.length > 1) m.cc = lista.slice(1).join(',');
+    MailApp.sendEmail(m);
+  };
+  var error = function (e) { return String(e && e.message ? e.message : e).slice(0, 120); };
+  try {
+    mandar(env.para);
+    return { texto: env.texto, cambio: false };
+  } catch (e) {
+    // Una sola dirección que MailApp rechace tumba el envío entero: de a una
+    var fallos = env.malos.map(function (x) { return x + ': no es un correo válido'; }), bien = 0;
+    if (env.para.length === 1) fallos.push(env.para[0] + ': ' + error(e));
+    else env.para.forEach(function (c) {
+      try { mandar([c]); bien++; } catch (e2) { fallos.push(c + ': ' + error(e2)); }
+    });
+    return { texto: textoFallo(fallos, bien ? 'enviado a ' + bien : ''), cambio: true };
+  }
+}
+
+/* Escribe unas columnas de una solicitud ya guardada (buscada por id). Toma el
+   candado un instante; si no lo consigue, no pasa nada: es solo una anotación
+   (la copia solo lo usa cuando un envío falló, y entonces queda además la alerta). */
+function anotarPermiso(id, campos) {
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(10000); } catch (e) { return false; }
+  try {
+    var h = hoja(HOJA.per, COLS.per);
+    var ultima = h.getLastRow();
+    if (ultima < 2) return false;
+    var cab = h.getRange(1, 1, 1, anchoSeguro(h, 1)).getValues()[0].map(function (x) { return String(x == null ? '' : x).trim(); });
+    var cId = cab.indexOf('id');
+    if (cId < 0) return false;
+    var ids = h.getRange(2, cId + 1, ultima - 1, 1).getValues();
+    for (var i = ids.length - 1; i >= 0; i--) {
+      if (String(ids[i][0]) !== String(id)) continue;
+      for (var k in campos) {
+        var c = cab.indexOf(k);
+        if (campos.hasOwnProperty(k) && c >= 0) h.getRange(i + 2, c + 1).setValue(campos[k]);
+      }
+      return true;
+    }
+    return false;
+  } catch (e) { return false; }
+  finally { lock.releaseLock(); }
 }
 
 /* ── Marcas por revisar (controlDiferidos y controlCelulares) ── */
@@ -4589,7 +5379,8 @@ function resumenSemana(p) {
   var permisos = leerPermisos(), aprob = {}, llegada = {}, pendientes = [];
   permisos.forEach(function (x) {
     if (x.estado === 'APROBADO') aprob[x.empId + '|' + x.fecha + '|' + x.tipo] = x;
-    if ((x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') && x.estado !== 'RECHAZADO') llegada[x.empId + '|' + x.fecha] = x;
+    if ((x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') && x.estado !== 'RECHAZADO' &&
+        (!x.requierePrevia || x.estado === 'APROBADO')) llegada[x.empId + '|' + x.fecha] = x;
     if (x.estado === 'PENDIENTE') pendientes.push(x);
   });
   var aus = leerAusencias();
@@ -4775,9 +5566,13 @@ function resumenDia(p) {
   var aprobado = function (id, f, tipo) {
     return buscar(id, f, function (x) { return x.estado === 'APROBADO' && x.tipo === tipo; });
   };
-  var llegadaDe = function (id, f) {
+  // Incidencias: la llegada con aprobación previa (pasó el tope, lejos, sin
+  // ubicación, celular no aprobado) no cuenta como presente hasta aprobarse.
+  // Solo existe en filas escritas con controlIncidencias encendido.
+  var llegadaDe = function (id, f, conPrevia) {
     return buscar(id, f, function (x) {
-      return (x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') && x.estado !== 'RECHAZADO';
+      return (x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') && x.estado !== 'RECHAZADO' &&
+             (conPrevia || !x.requierePrevia || x.estado === 'APROBADO');
     });
   };
   var aus = leerAusencias();
@@ -4788,13 +5583,13 @@ function resumenDia(p) {
   var tol = Number(cfg.tolerancia) || 0;
 
   var presentes = 0, programados = 0, minutos = 0;
-  var faltan = [], tardes = [], llegadas = [], conPermiso = [], sinSalidaAyer = [];
+  var faltan = [], tardes = [], llegadas = [], previas = [], conPermiso = [], sinSalidaAyer = [];
   emps.forEach(function (emp) {
     var n = nombreCorto(emp.nombre);
 
     // Ayer: marcó entrada (o registró su llegada) y no marcó salida ni pidió corregirla
     var jAyer = jornadaResumen(emp, ayer, porDia, cfg, prog);
-    if (!jAyer.salida && (jAyer.entrada || llegadaDe(emp.id, ayer)) &&
+    if (!jAyer.salida && (jAyer.entrada || llegadaDe(emp.id, ayer, true)) &&
         !buscar(emp.id, ayer, function (x) { return x.tipo === 'SALIDA_OLVIDO' && x.estado === 'PENDIENTE'; }))
       sinSalidaAyer.push({ n: n, d: '' });
 
@@ -4816,6 +5611,8 @@ function resumenDia(p) {
       if (lleg.tipo === 'ENTRADA_FALLIDA' && lleg.estado === 'PENDIENTE') llegadas.push({ n: n, d: lleg.hora || '' });
       return;
     }
+    var previa = !j.entrada ? llegadaDe(emp.id, hoy, true) : null;
+    if (previa) { previas.push({ n: n, d: (previa.hora || '') + (previa.topeN ? ' · ' + previa.topeN : '') }); return; }
     if (j.entrada) {
       presentes++;
       var ev = evaluarEntrada(emp, j.entrada.fecha, j.entrada.hora, cfg, prog);
@@ -4857,6 +5654,7 @@ function resumenDia(p) {
       { titulo: 'No marcaron entrada', items: faltan },
       { titulo: 'Llegaron tarde', items: tardes.map(function (x) { return { n: x.n, d: x.d }; }) },
       { titulo: 'Llegada registrada sin poder marcar (por aprobar)', items: llegadas },
+      { titulo: 'Llegada registrada, espera aprobación previa (no cuenta)', items: previas },
       { titulo: 'Con permiso, comisión o ausencia', items: conPermiso },
       { titulo: 'Ayer no marcaron salida', items: sinSalidaAyer }
     ].filter(function (s) { return s.items.length; }),
