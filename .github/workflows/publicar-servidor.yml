@@ -64,7 +64,9 @@ jobs:
       - name: Revisar permisos nuevos (antes de tocar nada)
         run: |
           # Solo se mira el código (sin comentarios de línea): es lo que lee Apps Script.
-          if sed 's://.*$::' apps-script/*.gs | grep -q 'UrlFetchApp'; then
+          # Sin tubería: con pipefail, «sed | grep -q» puede dar 141 (SIGPIPE) y saltarse la revisión.
+          codigo=$(sed 's://.*$::' apps-script/*.gs)
+          if grep -q 'UrlFetchApp' <<< "$codigo"; then
             if [ "$PERMISO_CONEXIONES_EXTERNAS" != "autorizado" ]; then
               echo "::error::El código usa UrlFetchApp (permiso «conectarse a servicios externos»)."
               echo "::error::Antes de publicar: en el editor de Apps Script ejecuta autorizarConexiones y acepta;"
@@ -123,8 +125,14 @@ jobs:
       - name: Anotar la versión que está publicada ahora (para volver atrás)
         run: |
           cd vivo
-          anterior=$(clasp deployments | grep "$DEPLOYMENT_ID" | grep -o '@[0-9]*' | tr -d '@' | head -1)
-          echo "Versión publicada antes de este cambio: ${anterior:-desconocida}"
+          # Si la implementación está en @HEAD (sin número) o clasp falla, no se tumba el paso:
+          # VERSION_ANTERIOR queda vacía y la comprobación avisa que la vuelta atrás es manual.
+          anterior=$( { clasp deployments || true; } | grep -F "$DEPLOYMENT_ID" | grep -o '@[0-9][0-9]*' | tr -d '@' | head -1 || true)
+          if [ -n "$anterior" ]; then
+            echo "Versión publicada antes de este cambio: $anterior"
+          else
+            echo "::warning::No se pudo leer el número de la versión publicada (¿implementación en @HEAD?). Si algo falla, la vuelta atrás será manual."
+          fi
           echo "VERSION_ANTERIOR=$anterior" >> "$GITHUB_ENV"
 
       - name: Publicar versión nueva en la misma implementación
@@ -135,20 +143,27 @@ jobs:
       - name: Comprobar que el servidor responde la versión nueva
         run: |
           esperada=$(grep -o "version: [0-9]*" apps-script/Codigo.gs | head -1 | grep -o "[0-9]*")
+          MANUAL="Vuelta atrás a mano: Apps Script → Implementar → Gestionar implementaciones → lápiz de la implementación de los celulares → elige la versión anterior → Implementar."
+          # Nunca tumba el paso: si la vuelta atrás falla, lo dice y sigue, para que salgan los avisos que vienen después.
           volver() {
             if [ -n "$VERSION_ANTERIOR" ]; then
               echo "::warning::Se vuelve a publicar la versión $VERSION_ANTERIOR para que los celulares sigan marcando."
-              (cd vivo && clasp deploy --deploymentId "$DEPLOYMENT_ID" --versionNumber "$VERSION_ANTERIOR" --description "Vuelta atrás automática desde ${GITHUB_SHA::7}")
+              if (cd vivo && clasp deploy --deploymentId "$DEPLOYMENT_ID" --versionNumber "$VERSION_ANTERIOR" --description "Vuelta atrás automática desde ${GITHUB_SHA::7}"); then
+                echo "Vuelta atrás a la versión $VERSION_ANTERIOR hecha."
+              else
+                echo "::error::La vuelta atrás automática a la versión $VERSION_ANTERIOR FALLÓ. $MANUAL"
+              fi
             else
-              echo "::error::No se conoce la versión anterior: vuelve atrás a mano en Implementar → Gestionar implementaciones."
+              echo "::error::No se conoce la versión anterior: la vuelta atrás es manual. $MANUAL"
             fi
           }
           for i in 1 2 3 4 5 6; do
             r=$(curl -sL --max-time 40 "https://script.google.com/macros/s/$DEPLOYMENT_ID/exec?accion=ping" || true)
-            echo "Respuesta: $(echo "$r" | head -c 300)"
-            if echo "$r" | grep -q "\"version\":$esperada"; then echo "✔ Servidor en la versión $esperada"; exit 0; fi
+            # Sin tuberías: con páginas de más de 64 KB, «echo | grep -q» o «| head» pueden cortar con SIGPIPE.
+            echo "Respuesta: ${r:0:300}"
+            if grep -q "\"version\":$esperada" <<< "$r"; then echo "✔ Servidor en la versión $esperada"; exit 0; fi
             # Página de Google en vez de JSON: falta autorizar un permiso nuevo
-            if echo "$r" | grep -qiE 'authorization is required|se necesita autorizaci|requires authorization|needs your permission|<!DOCTYPE html'; then
+            if grep -qiE 'authorization is required|se necesita autorizaci|requires authorization|needs your permission|<!DOCTYPE html' <<< "$r"; then
               echo "::error::El servidor pide autorización (permiso nuevo sin autorizar). Nadie puede marcar con esta versión."
               volver
               echo "::error::Ejecuta autorizarConexiones en el editor de Apps Script (DESPLIEGUE.md, paso 9) y vuelve a lanzar este flujo."
