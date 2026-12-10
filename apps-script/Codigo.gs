@@ -56,7 +56,9 @@ var COLS = {
      posición. Ya pasó dos veces: con 'equipo' en Marcajes y con 'hora_fin' aquí. */
   per: ['ts_servidor','id','emp_id','nombre','tipo','fecha','hora','motivo',
         'estado','resuelto_por','resuelto_el','comentario','hora_fin',
-        'adjunto','visto_jefe','visto_jefe_por','visto_jefe_el','resuelto_usuario'],
+        'adjunto','visto_jefe','visto_jefe_por','visto_jefe_el','resuelto_usuario',
+        // desde qué celular se pidió «No pude marcar mi entrada», con ALERTA si no es el suyo
+        'constancia_celular'],
   /* Horario asignado a una persona para un día concreto. Manda sobre su turno:
      el equipo de ventas se reparte la jornada y cada quien cubre una franja
      distinta, así que el turno fijo no alcanza. */
@@ -206,7 +208,10 @@ function enrutar(p) {
     // pasó su hora de salida y no la marcó. Basta la clave de solo vista.
     case 'salidaspendientes': rol = rolDe(p);
                         return (rol === 'admin' || rol === 'vista') ? salidasPendientes(p) : NO_AUTORIZADO;
-    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 26, ultimoCalentar: ultimoCalentar(),
+    // 27: arreglos urgentes (la foto del certificado fuera del candado y la constancia
+    // del celular en «No pude marcar mi entrada»). Sube para que publicar-servidor.yml
+    // distinga el servidor nuevo del anterior.
+    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 27, ultimoCalentar: ultimoCalentar(),
                                  hora: ahoraISO().hora, fecha: ahoraISO().fecha };
     case 'arranque':    return arranque(rolDe(p), p);
     case 'identificar': return identificar(p);
@@ -320,7 +325,7 @@ function mios(p) {
   });
   var misPermisos = leerPermisos().filter(function (x) {
     return String(x.empId) === String(emp.id);
-  });
+  }).map(sinConstancia);
   // Y sus ausencias registradas: sin ellas, «Mis marcas» mostraría como falta
   // un día de vacaciones o de comisión.
   var misAusencias = leerAusencias().filter(function (x) {
@@ -1257,7 +1262,7 @@ function leerPermisosDeHoja() {
   var out;
   try { out = filas(HOJA.per, COLS.per); } catch (e) { return []; }
   return out.filter(function (f) { return f.id; }).map(function (f) {
-    return {
+    var o = {
       id: String(f.id), empId: String(f.emp_id), nombre: String(f.nombre || ''),
       tipo: String(f.tipo || ''), fecha: fechaTexto(f.fecha),
       hora: horaTexto(f.hora), horaFin: horaTexto(f.hora_fin),
@@ -1269,6 +1274,8 @@ function leerPermisosDeHoja() {
       vistoJefePor: String(f.visto_jefe_por || ''), vistoJefeEl: fechaTexto(f.visto_jefe_el),
       resueltoUsuario: String(f.resuelto_usuario || '')
     };
+    if (f.constancia_celular) o.constancia = String(f.constancia_celular);
+    return o;
   });
 }
 
@@ -1346,6 +1353,7 @@ function pedirPermiso(p) {
     });
     if (yaPedida) return { ok: false, error: 'Ya registraste tu llegada de hoy. Ahora puedes marcar tu salida.' };
   }
+  var constancia = tipo === 'ENTRADA_FALLIDA' ? constanciaCelular(emp, p) : '';
   if (tipo === 'JORNADA') {
     if (fecha > hoy) return { ok: false, error: 'Solo se puede registrar una jornada ya trabajada.' };
     var tope = new Date(new Date(hoy + 'T12:00:00').getTime() - 7 * 86400000);
@@ -1370,8 +1378,37 @@ function pedirPermiso(p) {
   if (p.adjuntoUrl && /^https:\/\/(drive|docs)\.google\.com\//.test(String(p.adjuntoUrl))) {
     adjuntoUrl = String(p.adjuntoUrl);
   }
-  if (esMedico && !adjuntoUrl && !p.adjunto) {
+  // Los días siguientes de un descanso médico cuya foto no se pudo guardar en el
+  // primero llegan sin foto (el celular no la vuelve a subir). Se aceptan solo si ya
+  // hay una solicitud pendiente de esa persona, con el mismo motivo y sin certificado.
+  var sinFotoAceptada = false;
+  if (esMedico && !adjuntoUrl && !p.adjunto && String(p.fotoFallida) === 'true') {
+    sinFotoAceptada = leerPermisosDeHoja().some(function (x) {
+      return String(x.empId) === emp.id && x.estado === 'PENDIENTE' && x.motivo === motivo && !x.adjunto;
+    });
+  }
+  if (esMedico && !adjuntoUrl && !p.adjunto && !sinFotoAceptada) {
     return { ok: false, motivo: 'sin_certificado', error: 'Adjunta la foto del certificado médico.' };
+  }
+
+  // La foto se guarda en Drive ANTES de tomar el candado: subirla tarda varios
+  // segundos y, mientras el candado está tomado, nadie puede marcar. Una foto mal
+  // hecha se rechaza como siempre; si lo que falla es Drive, la solicitud se
+  // registra igual, sin foto, y se avisa a la persona y a Administración.
+  var falloAdjunto = '';
+  if (p.adjunto && !adjuntoUrl) {
+    var fotoMala = fotoInvalida(String(p.adjunto));
+    if (fotoMala) return { ok: false, error: 'No se pudo guardar la foto: ' + fotoMala };
+    // Si ya hay una solicitud pendiente igual (doble toque, o reintento tras cortarse
+    // la espera) no se sube nada: dentro del candado se devuelve esa. Se lee la hoja
+    // directo, sin memoria, para no dejarle una copia vieja a la comprobación de dentro.
+    var yaPedidoAntes = leerPermisosDeHoja().some(function (x) {
+      return String(x.empId) === emp.id && x.fecha === fecha && x.tipo === tipo && x.estado === 'PENDIENTE';
+    });
+    if (!yaPedidoAntes) {
+      try { adjuntoUrl = guardarAdjunto(emp, fecha, String(p.adjunto)); }
+      catch (e) { falloAdjunto = (e && e.message ? e.message : String(e)) || 'sin detalle'; }
+    }
   }
 
   // Los correos se mandan DESPUÉS de soltar el candado: cada uno tarda alrededor de
@@ -1387,13 +1424,8 @@ function pedirPermiso(p) {
              x.tipo === tipo && x.estado === 'PENDIENTE';
     });
     if (yaHay.length) {
-      return { ok: true, duplicado: true, permiso: yaHay[0],
+      return { ok: true, duplicado: true, permiso: sinConstancia(yaHay[0]),
                aviso: 'Ya tienes una solicitud pendiente para ese día.' };
-    }
-
-    if (p.adjunto && !adjuntoUrl) {
-      try { adjuntoUrl = guardarAdjunto(emp, fecha, String(p.adjunto)); }
-      catch (e) { return { ok: false, error: 'No se pudo guardar la foto: ' + (e && e.message ? e.message : e) }; }
     }
 
     var h = asegurarColumnas(HOJA.per, COLS.per);
@@ -1403,14 +1435,18 @@ function pedirPermiso(p) {
       fecha: "'" + fecha, hora: "'" + horaTexto(p.hora || ''),
       hora_fin: "'" + horaTexto(p.horaFin || ''), motivo: motivo,
       estado: 'PENDIENTE', resuelto_por: '', resuelto_el: '', comentario: '',
-      adjunto: adjuntoUrl, visto_jefe: '', visto_jefe_por: '', visto_jefe_el: ''
+      adjunto: adjuntoUrl, visto_jefe: '', visto_jefe_por: '', visto_jefe_el: '',
+      constancia_celular: constancia || ''
     });
 
     // Un pedido de varios días llega como una solicitud por día: se avisa solo con la primera.
     if (String(p.sinCorreo) !== 'true') correos.push(avisarPorCorreo.bind(null, leerConfig(), 'Nueva solicitud de permiso',
+      (constancia && constancia.indexOf('ALERTA') === 0 ? constancia + '\n\n' : '') +
       emp.nombre + ' solicitó un permiso.\n\n' +
       'Tipo: ' + tipo + '\nFecha: ' + fecha + (p.hora ? '\nHora: ' + p.hora : '') + '\n' +
-      'Motivo: ' + motivo + '\n\n' +
+      'Motivo: ' + motivo + '\n' +
+      (falloAdjunto ? 'Certificado: no se pudo guardar la foto (' + falloAdjunto + '). Pídesela a la persona.\n' : '') +
+      (constancia ? 'Celular: ' + constancia + '\n' : '') + '\n' +
       'Apruébalo o recházalo en el panel, pestaña Permisos.'));
 
     // Y a su jefe de área, que es quien da el primer visto bueno.
@@ -1426,14 +1462,65 @@ function pedirPermiso(p) {
       if (olvidos >= 3) correos.push(avisarOlvidos.bind(null, emp, olvidos, mes, tipo === 'ENTRADA_OLVIDO' ? 'entrada' : 'salida'));
     }
 
-    return { ok: true, permiso: { id: id, empId: emp.id, nombre: emp.nombre, tipo: tipo,
+    var resp = { ok: true, permiso: { id: id, empId: emp.id, nombre: emp.nombre, tipo: tipo,
                                   fecha: fecha, motivo: motivo, estado: 'PENDIENTE',
                                   hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
                                   adjunto: adjuntoUrl } };
+    if (falloAdjunto) resp.avisoAdjunto = 'Tu solicitud quedó registrada, pero la foto del certificado no se pudo guardar. ' +
+                                          'Envíasela a Administración.';
+    return resp;
   } finally {
     lock.releaseLock();
     correos.forEach(function (enviar) { try { enviar(); } catch (e) { } });
   }
+}
+
+/** Copia del permiso sin la constancia del celular: es para Administración, no para el celular. */
+function sinConstancia(x) {
+  if (!x || !x.constancia) return x;
+  var c = {};
+  for (var k in x) if (x.hasOwnProperty(k) && k !== 'constancia') c[k] = x[k];
+  return c;
+}
+
+/* «No pude marcar mi entrada» se pide solo con el DNI y NO se bloquea: es la salida
+   de emergencia de quien cambió de celular o tiene mal el GPS. Queda constancia de
+   desde qué celular, equipo y ubicación (la que el celular ya tenía leída) se pidió.
+   ALERTA (arriba en el correo, en rojo en el panel) solo cuando de verdad lo es: el
+   celular está vinculado a OTRA persona, o no es el suyo con el control de celular
+   encendido. Una app sin actualizar (no manda el celular) va como AVISO. Solo lee. */
+function constanciaCelular(emp, p) {
+  var cel = String(p.deviceId || '').slice(0, 60);
+  var devs = {};
+  try { devs = leerDispositivos(); } catch (e) { devs = {}; }
+  var exigir = false;
+  try { exigir = String(leerConfig().exigirDispositivo) === 'true'; } catch (e) { exigir = false; }
+  var suyo = devs[emp.id] || '';
+  var dueno = '';
+  if (cel) for (var id in devs) if (devs.hasOwnProperty(id) && id !== emp.id && devs[id] === cel) dueno = id;
+  var desde;
+  if (!cel) desde = 'AVISO: app sin actualizar (no mandó el celular)';
+  else if (dueno) {
+    var nom = dueno;
+    try { leerPersonal().forEach(function (e) { if (e.id === dueno) nom = e.nombre; }); } catch (e) { }
+    desde = 'ALERTA: el celular está vinculado a ' + nom;
+  }
+  else if (cel === suyo) desde = 'Desde su celular vinculado';
+  else if (suyo) desde = exigir ? 'ALERTA: no es el celular vinculado de esta persona'
+                                : 'Desde un celular que no es el suyo (control de celular apagado)';
+  else desde = 'Desde un celular sin vincular';
+  // Nunca el identificador del celular: basta con de quién es (o que no es de nadie).
+  var partes = [desde];
+  if (p.equipo) partes.push('equipo: ' + String(p.equipo).slice(0, 80));
+  var hay = function (v) { return v !== undefined && v !== null && v !== '' && isFinite(Number(v)); };
+  // La distancia la declara el celular (el servidor no la recalcula): se dice así.
+  if (hay(p.dist)) {
+    partes.push('ubicación según el celular: a ' + Math.round(Number(p.dist)) + ' m de ' + (String(p.sedeNombre || '').slice(0, 40) || 'la sede') +
+                (hay(p.precision) ? ' (±' + Math.round(Number(p.precision)) + ' m)' : ''));
+  } else {
+    partes.push('ubicación: sin lectura' + (p.gpsEstado ? ' (' + String(p.gpsEstado).slice(0, 20) + ')' : ''));
+  }
+  return partes.join(' · ');
 }
 
 /**
@@ -1729,17 +1816,48 @@ function avisarAlColaborador(empId, decision, tipo, fecha, motivo, comentario, q
    ══════════════════════════════════════════════════════════════ */
 var CARPETA_CERT = 'Asistencia – Certificados médicos';
 
+/** Lo que se le puede decir a la persona si la foto no sirve, o '' si sirve. Sin tocar Drive. */
+function fotoInvalida(dataUrl) {
+  var m = String(dataUrl).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
+  if (!m) return 'El archivo debe ser una foto (JPG o PNG).';
+  if (Math.floor(m[2].length * 3 / 4) > 6 * 1024 * 1024) return 'La foto pesa demasiado.';
+  // Un base64 roto no es una falla de Drive: se rechaza como antes, sin registrar nada.
+  try { Utilities.base64Decode(m[2]); } catch (e) { return (e && e.message ? e.message : 'La foto no se pudo leer.'); }
+  return '';
+}
+
 function guardarAdjunto(emp, fecha, dataUrl) {
   var m = String(dataUrl).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
   if (!m) throw new Error('El archivo debe ser una foto (JPG o PNG).');
   var bytes = Utilities.base64Decode(m[2]);
   if (bytes.length > 6 * 1024 * 1024) throw new Error('La foto pesa demasiado.');
-  var carpetas = DriveApp.getFoldersByName(CARPETA_CERT);
-  var carpeta = carpetas.hasNext() ? carpetas.next() : DriveApp.createFolder(CARPETA_CERT);
+  var carpeta = carpetaCertificados();
   var ext = m[1] === 'image/png' ? 'png' : (m[1] === 'image/webp' ? 'webp' : 'jpg');
   var nombre = fecha + ' ' + emp.nombre + ' (' + emp.id + ').' + ext;
   var archivo = carpeta.createFile(Utilities.newBlob(bytes, m[1], nombre));
   return archivo.getUrl();
+}
+
+/* La carpeta de certificados. Su id queda guardado en las propiedades del script,
+   así que buscarla o crearla pasa una sola vez en la vida del sistema. Esa vez se
+   hace bajo un candado corto (solo buscar o crear la carpeta, nunca la subida):
+   sin él, dos certificados a la vez podían crear dos carpetas con el mismo nombre. */
+function carpetaCertificados() {
+  var props = PropertiesService.getScriptProperties();
+  var id = props.getProperty('carpetaCertificados');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) { /* la borraron: se busca otra vez */ } }
+  var lock = null;
+  try { lock = LockService.getDocumentLock(); } catch (e) { lock = null; }
+  if (!lock) lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var otra = props.getProperty('carpetaCertificados');
+    if (otra && otra !== id) { try { return DriveApp.getFolderById(otra); } catch (e) { } }
+    var carpetas = DriveApp.getFoldersByName(CARPETA_CERT);
+    var carpeta = carpetas.hasNext() ? carpetas.next() : DriveApp.createFolder(CARPETA_CERT);
+    try { props.setProperty('carpetaCertificados', carpeta.getId()); } catch (e) { }
+    return carpeta;
+  } finally { lock.releaseLock(); }
 }
 
 /** Ejecútala una vez desde el editor para conceder el permiso de Drive. */
@@ -2453,6 +2571,15 @@ function marcar(p) {
     // la gente abrió la app recién el 9 y las entradas del lunes 5 quedaron
     // registradas con la fecha y la hora del viernes.
     var diferido = (String(p.diferido) === 'true' || p.diferido === true) && !!p.fecha && !!p.hora;
+    // DECLARADO es solo lo que fue: la SALIDA de un día ya pasado que la persona
+    // declara después (la app actual ya no lo manda). Con cualquier otra cosa fijaba
+    // su propia hora y se saltaba el GPS, también en una entrada de hoy. Fuera de ese
+    // caso se registra como una marca normal: la regla de v27 (controlDiferidos),
+    // aquí sin interruptor.
+    if (p.origen === 'DECLARADO' &&
+        !(String(p.tipo || '').toUpperCase() === 'SALIDA' && !!p.fecha && String(p.fecha) < t.fecha)) {
+      p.origen = 'APP';
+    }
     var conFechaPropia = (p.origen === 'MANUAL' || p.origen === 'DECLARADO' || diferido);
     if (!conFechaPropia) { fecha = t.fecha; hora = t.hora; }
     if (conFechaPropia && fecha > t.fecha) { fecha = t.fecha; hora = t.hora; }   // nunca al futuro
