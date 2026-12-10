@@ -3602,9 +3602,12 @@ function idDispositivo(){
    la entrada se puede tocar igual: el pedido va al servidor, que es quien valida.
    Lo normal es que lo rechace y lo anote (así se miden los falsos «fuera de
    zona»); si él ve otra cosa (un tramo desde casa recién puesto, otra sede), lo
-   acepta. La persona ve el mismo aviso de siempre. Sin conexión no se encola. */
+   acepta. La persona ve el mismo aviso de siempre. Sin conexión no se encola.
+   Solo con registroBloqueos = true en Config (llega en la config del arranque):
+   apagado, que es lo de fábrica, el botón queda bloqueado como en producción 27. */
+let REG_BLOQ = false;
 function consultaServidor(){
-  return CFG.gpsModo === 'bloquear' && (GEO.estado === 'fuera' || GEO.estado === 'error') && !GEO.afinando && hayServidor();
+  return REG_BLOQ && CFG.gpsModo === 'bloquear' && (GEO.estado === 'fuera' || GEO.estado === 'error') && !GEO.afinando && hayServidor();
 }
 const avisoBloqueo = ()=> GEO.estado === 'error' ? 'Activa tu ubicación para poder marcar' : 'No se puede marcar fuera de la oficina';
 function datosLectura(){
@@ -3698,6 +3701,8 @@ async function sincronizarArranqueAhora(){
   if(typeof r.bloqueosFilas === 'number') BLOQ_FILAS = r.bloqueosFilas;
   if(r.cfg) CFG.tieneCorreoAlertas = !!r.cfg.tieneCorreoAlertas;
   if(r.cfg) leerControles(r.cfg);
+  // Registro de bloqueos: encendido solo con true, SI, sí o 1 (igual que el servidor)
+  if(r.cfg) REG_BLOQ = ['true','si','sí','1'].includes(String(r.cfg.registroBloqueos == null ? '' : r.cfg.registroBloqueos).trim().toLowerCase());
   if(r.cfg){
     // El servidor manda en las reglas del negocio; lo del equipo se queda local
     ['turnos','feriados','tolerancia','umbralGrave','lat','lng','radio','gpsModo','sabadosTrabajados','domingosTrabajados',
@@ -3894,7 +3899,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-10.1';
+const APP_VERSION = '2026-12-10.2';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -5112,10 +5117,20 @@ function entradaNocturna(empId, ms, fechaTurno){
 /* Mismo texto que CIERRE_NOCHE en Codigo.gs: marca la salida de anoche en la cola. */
 const CIERRE_NOCHE = 'cierra el tramo de la noche anterior';
 
+/* ¿El horario (o alguno de sus tramos programados) termina al día siguiente? */
+function cruzaMedianoche(h){
+  if(!h) return false;
+  if(h.in && h.out && toMin(h.in) > toMin(h.out)) return true;
+  return (h.tramos||[]).some(t=>t && t.entrada && t.salida && toMin(t.entrada) > toMin(t.salida));
+}
+
 function salidaDeAnoche(emp, ahora){
   ahora = ahora || new Date();
   const hoy = hoyISO(ahora), min = toMin(hhmm(ahora));
   if(marcajesDe(emp.id, hoy).some(m=>m.tipo==='ENTRADA' && toMin(m.hora) <= min)) return null;
+  // Llegada de hoy registrada por permiso, de esta hora o antes: la salida es de hoy.
+  const lleg = llegadaRegistrada(emp.id, hoy);
+  if(lleg && (!lleg.hora || toMin(lleg.hora) <= min)) return null;
   const ayer = diaISO(hoy, -1);
   const ms = marcajesDe(emp.id, ayer);
   const orden = ms.slice().sort((a,b)=>toMin(a.hora)-toMin(b.hora) || (a.ts||0)-(b.ts||0));
@@ -5123,8 +5138,10 @@ function salidaDeAnoche(emp, ahora){
   if(!ult || ult.tipo!=='ENTRADA') return null;
   if(entradaNocturna(emp.id, ms, hoy) === ult) return null;   // turno de madrugada: ya funciona
   const h = horarioDe(emp, ayer);
-  let fin = 1440;
-  if(h && h.out){ fin = toMin(h.out); if(h.in && toMin(h.in) > fin) fin += 1440; }
+  // Horario de ayer que cruza la medianoche (22:00 a 06:00): sigue como en la 27,
+  // la salida de esta mañana es de hoy.
+  if(cruzaMedianoche(h)) return null;
+  const fin = (h && h.out) ? toMin(h.out) : 1440;
   const c = CFG.cierreMargenMin;
   let margen = (c==='' || c==null || isNaN(Number(c))) ? 120 : Number(c);
   margen = Math.max(0, Math.min(margen, 360));
@@ -11449,7 +11466,7 @@ async function pintarBloqueos(cont, desde, hasta, empId){
     '<p class="hint" style="margin:0 0 12px">Cada vez que el servidor rechazó una entrada por la ubicación (fuera de zona o sin ubicación). '+
       '<b>Probable falla de lectura</b>: la precisión del GPS (±m) alcanzaba para que la persona estuviera dentro de la zona, o la lectura era aproximada o de hace más de 2 minutos; '+
       '<b>realmente lejos</b>: ni con esa duda llegaba. No se guardan coordenadas, solo la distancia y la precisión.</p>'+
-    (r.activo===false ? '<div class="alert alert-warn" style="text-align:left">El registro está apagado (<b>registroBloqueos</b> = false en la hoja Config): no se anotan bloqueos nuevos.</div>' : '')+
+    (r.activo===false ? '<div class="alert alert-warn" style="text-align:left">El registro está apagado (para encenderlo, <b>registroBloqueos</b> = true en la hoja Config): no se anotan bloqueos nuevos y el celular no deja tocar el botón fuera de la oficina.</div>' : '')+
     '<div class="alert '+(n.falla ? 'alert-warn' : 'alert-ok')+'" style="margin-bottom:16px;text-align:left">'+
       '<b>'+n.total+' bloqueo'+(n.total===1?'':'s')+'</b> en el periodo'+
       (n.falla ? ' · <b>'+n.falla+'</b> probable'+(n.falla===1?'':'s')+' falla'+(n.falla===1?'':'s')+' de lectura' : '')+

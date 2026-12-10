@@ -1072,7 +1072,7 @@ function arranque(rol, p) {
     // cuadra con el número de personas, el panel lo avisa.
     r.dispositivosFilas = filasDev.length;
     r.alertas = leerAlertas(60);
-    r.bloqueosFilas = contarBloqueos();
+    filasBloqueosParaPanel(cfg, r);
     r.permisos = leerPermisos();
     r.programacion = leerProgramacion();
     r.notasProg = leerNotasProg();
@@ -1099,7 +1099,7 @@ function arranque(rol, p) {
     r.dispositivos = dsp;
     r.dispositivosFilas = null;
     r.alertas = leerAlertas(60).filter(mio);
-    r.bloqueosFilas = contarBloqueos();
+    filasBloqueosParaPanel(cfg, r);
     r.permisos = leerPermisos().filter(mio);
     r.programacion = leerProgramacion().filter(mio);
     r.notasProg = [];
@@ -3571,15 +3571,25 @@ function marcar(p) {
    calcula el servidor, el radio es el de la sede en Config, y el celular agrega
    la precisión (±m), cuántos segundos tenía la lectura y si era la aproximada.
    No hay otra forma de escribir aquí: solo queda quien de verdad intentó marcar.
-   Solo informa: se apaga con registroBloqueos = false en Config. Un fallo aquí
+   Solo informa y viene APAGADO: se enciende con registroBloqueos = true en Config
+   (con él encendido, el celular en modo «bloquear» deja tocar el botón de la
+   entrada aunque vea «fuera» y el servidor valida y anota). Apagado, el celular y
+   el servidor se portan como en producción 27 y no se crea la hoja. Un fallo aquí
    nunca tumba un marcaje (todo va en try/catch y la respuesta no cambia).
    ══════════════════════════════════════════════════════════════ */
 var BLOQ_MAX = 40;            // filas por persona cada 6 horas, como mucho
 var BLOQ_EDAD_VIEJA = 120;    // segundos: una lectura más vieja no dice dónde estaba al marcar
 
 function registroBloqueosActivo(cfg) {
-  var v = String(cfg && cfg.registroBloqueos != null ? cfg.registroBloqueos : '').trim().toLowerCase();
-  return !(v === 'false' || v === 'no' || v === '0');
+  return controlActivo(cfg, 'registroBloqueos');      // encendido solo con true, SI, sí o 1
+}
+
+/* Filas de la hoja para el arranque del panel: solo con el registro encendido o si
+   la hoja ya tiene algo (lo anotado antes de apagarlo se sigue viendo). Apagado y
+   sin filas no viaja: el arranque queda igual que en la 27. */
+function filasBloqueosParaPanel(cfg, r) {
+  var n = contarBloqueos();
+  if (n > 0 || registroBloqueosActivo(cfg)) r.bloqueosFilas = n;
 }
 
 function numBloq(v, max) {
@@ -3899,7 +3909,7 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       'manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'casaDiasAnticipacion',
                       'casaJefe', 'casaTopeMes', 'correoGerencia', 'diferidoHorasMax', 'diferidoMinRevisar',
                       'llaveModo', 'llaveAprobadores',
-                      // registro de bloqueos de ubicación: ENCENDIDO salvo «false» (solo informa)
+                      // registro de bloqueos de ubicación: APAGADO salvo «true» (solo informa)
                       'registroBloqueos',
                       // Incidencias con evidencia (ver la sección INCIDENCIAS). Todas aquí,
                       // también las de etapas que todavía no actúan: así guardar
@@ -5166,7 +5176,9 @@ var CIERRE_NOCHE = 'cierra el tramo de la noche anterior';
    ventana anoche ya terminó en una salida (la cerró este mismo arreglo, una
    corrección aprobada o una salida a las 23:5x): es la misma salida que llega otra
    vez, por un segundo toque o desde la cola; null en cualquier otro caso. Condiciones:
-     - hoy no hay ninguna entrada suya anterior a esta salida;
+     - hoy no hay ninguna entrada suya anterior a esta salida, ni marcada ni
+       registrada por permiso;
+     - el horario de ayer no cruza la medianoche (ese turno sigue como en la 27);
      - lo último de ayer, por hora, es una entrada (o la salida que ya la cerró);
      - esa entrada no es la que abre un turno de madrugada de hoy (ese caso ya
        funciona y la salida va con la fecha de hoy);
@@ -5182,6 +5194,25 @@ function motivoDeFila(delCelular, motivoCierre, diferido) {
   if (traeCierre) delCelular = '';
   var propio = delCelular || (diferido ? 'Enviado con retraso: el celular no tenía conexión al marcar' : '');
   return [motivoCierre, propio].filter(function (x) { return x; }).join('. ');
+}
+
+/* ¿El horario (o alguno de sus tramos programados) empieza un día y termina el
+   siguiente? Entrada posterior a la salida: 22:00 a 06:00. */
+function cruzaMedianoche(h) {
+  if (!h) return false;
+  if (h.in && h.out && aMin(h.in) > aMin(h.out)) return true;
+  return (h.tramos || []).some(function (t) {
+    return t && t.entrada && t.salida && aMin(t.entrada) > aMin(t.salida);
+  });
+}
+
+/* ¿Hoy tiene una llegada registrada por permiso, no rechazada, de esta hora o antes?
+   Sin hora en el permiso, cuenta igual. */
+function llegadaPorPermisoHoy(emp, fecha, hora) {
+  return leerPermisos().some(function (x) {
+    return String(x.empId) === emp.id && (x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') &&
+           x.fecha === fecha && x.estado !== 'RECHAZADO' && (!x.hora || aMin(x.hora) <= aMin(hora));
+  });
 }
 
 function tramoNocturnoAbierto(emp, fecha, hora, todos, cfg, prog) {
@@ -5201,16 +5232,22 @@ function tramoNocturnoAbierto(emp, fecha, hora, todos, cfg, prog) {
   var ult = deAyer[deAyer.length - 1].m;
 
   var h = horarioDe(emp, ayer, cfg, prog);
-  var fin = 1440;
-  if (h && h.out) {
-    fin = aMin(h.out);
-    if (h.in && aMin(h.in) > fin) fin += 1440;      // horario que cruza la medianoche
-  }
+  // Horario de ayer que cruza la medianoche (22:00 a 06:00, por turno, por días
+  // propios o por un tramo programado): ese turno ya funcionaba en la 27 y la salida
+  // de esta mañana es de HOY. El tramo nocturno es solo para los horarios que
+  // terminan el mismo día (hasta las 23:59, o de 14:00 a 23:00 con salida a las 00:40).
+  if (cruzaMedianoche(h)) return null;
+  var fin = (h && h.out) ? aMin(h.out) : 1440;
   var margen = (cfg.cierreMargenMin === '' || cfg.cierreMargenMin === null ||
                 cfg.cierreMargenMin === undefined || isNaN(Number(cfg.cierreMargenMin)))
                ? 120 : Number(cfg.cierreMargenMin);
   margen = Math.max(0, Math.min(margen, 360));
   if (1440 + aMin(hora) > fin + margen) return null;
+
+  // Una llegada de hoy registrada por permiso («No pude marcar» u «Olvidé marcar mi
+  // entrada», pendiente o aprobada) vale como la entrada de hoy: la salida es de hoy,
+  // ni se lleva a anoche ni se toma por la salida de anoche repetida.
+  if (llegadaPorPermisoHoy(emp, fecha, hora)) return null;
 
   // Sin esto, la salida de las 00:02 que llega de la cola a media mañana caía en
   // hoy, antes de la entrada de la mañana, si anoche ya se había corregido.

@@ -9,6 +9,17 @@
 #   3. Sube el código y publica una versión nueva en la MISMA implementación:
 #      la dirección /exec no cambia y los celulares no notan nada.
 #   4. Comprueba con ?accion=ping que el servidor responda la versión nueva.
+#      Si en vez de JSON contesta la página «Se necesita autorización» (un permiso
+#      nuevo sin autorizar, p. ej. UrlFetchApp), vuelve a publicar la versión
+#      anterior en la misma implementación y falla con el paso a seguir.
+#
+# Permisos nuevos: Apps Script decide los permisos leyendo el código. Si el código
+# usa un servicio que el proyecto todavía no autorizó, la implementación deja de
+# responder a TODOS hasta que el dueño lo autorice en el editor. Por eso, si el
+# código usa UrlFetchApp, este flujo exige la variable del repositorio
+#   PERMISO_CONEXIONES_EXTERNAS = autorizado
+# (Settings → Secrets and variables → Actions → Variables), que se pone DESPUÉS de
+# ejecutar autorizarConexiones en el editor del proyecto (DESPLIEGUE.md, paso 9).
 #
 # Necesita dos secretos en GitHub (Settings → Secrets and variables → Actions):
 #   APPS_SCRIPT_ID  el ID del proyecto (Apps Script → Configuración del proyecto)
@@ -33,6 +44,7 @@ jobs:
     env:
       SCRIPT_ID: ${{ secrets.APPS_SCRIPT_ID }}
       CLASPRC: ${{ secrets.CLASPRC_JSON }}
+      PERMISO_CONEXIONES_EXTERNAS: ${{ vars.PERMISO_CONEXIONES_EXTERNAS }}
       # La implementación que usan los celulares (la parte de la dirección /exec)
       DEPLOYMENT_ID: AKfycbwhEPFegOrdzUYDZr0vh9y7Fg4uqL2ga_NNg1MmYA8UAPRlMVBCK_bbtRPme3MgM-ft
     steps:
@@ -47,6 +59,19 @@ jobs:
           if [ -z "$SCRIPT_ID" ] || [ -z "$CLASPRC" ]; then
             echo "::error::Faltan los secretos APPS_SCRIPT_ID o CLASPRC_JSON en GitHub."
             exit 1
+          fi
+
+      - name: Revisar permisos nuevos (antes de tocar nada)
+        run: |
+          # Solo se mira el código (sin comentarios de línea): es lo que lee Apps Script.
+          if sed 's://.*$::' apps-script/*.gs | grep -q 'UrlFetchApp'; then
+            if [ "$PERMISO_CONEXIONES_EXTERNAS" != "autorizado" ]; then
+              echo "::error::El código usa UrlFetchApp (permiso «conectarse a servicios externos»)."
+              echo "::error::Antes de publicar: en el editor de Apps Script ejecuta autorizarConexiones y acepta;"
+              echo "::error::luego crea la variable PERMISO_CONEXIONES_EXTERNAS=autorizado en GitHub y vuelve a lanzar este flujo."
+              exit 1
+            fi
+            echo "UrlFetchApp: permiso declarado como autorizado."
           fi
 
       - name: Instalar clasp
@@ -95,6 +120,13 @@ jobs:
       - name: Subir el código
         run: cd vivo && clasp push --force
 
+      - name: Anotar la versión que está publicada ahora (para volver atrás)
+        run: |
+          cd vivo
+          anterior=$(clasp deployments | grep "$DEPLOYMENT_ID" | grep -o '@[0-9]*' | tr -d '@' | head -1)
+          echo "Versión publicada antes de este cambio: ${anterior:-desconocida}"
+          echo "VERSION_ANTERIOR=$anterior" >> "$GITHUB_ENV"
+
       - name: Publicar versión nueva en la misma implementación
         run: |
           cd vivo
@@ -103,11 +135,27 @@ jobs:
       - name: Comprobar que el servidor responde la versión nueva
         run: |
           esperada=$(grep -o "version: [0-9]*" apps-script/Codigo.gs | head -1 | grep -o "[0-9]*")
+          volver() {
+            if [ -n "$VERSION_ANTERIOR" ]; then
+              echo "::warning::Se vuelve a publicar la versión $VERSION_ANTERIOR para que los celulares sigan marcando."
+              (cd vivo && clasp deploy --deploymentId "$DEPLOYMENT_ID" --versionNumber "$VERSION_ANTERIOR" --description "Vuelta atrás automática desde ${GITHUB_SHA::7}")
+            else
+              echo "::error::No se conoce la versión anterior: vuelve atrás a mano en Implementar → Gestionar implementaciones."
+            fi
+          }
           for i in 1 2 3 4 5 6; do
             r=$(curl -sL --max-time 40 "https://script.google.com/macros/s/$DEPLOYMENT_ID/exec?accion=ping" || true)
-            echo "Respuesta: $r"
+            echo "Respuesta: $(echo "$r" | head -c 300)"
             if echo "$r" | grep -q "\"version\":$esperada"; then echo "✔ Servidor en la versión $esperada"; exit 0; fi
+            # Página de Google en vez de JSON: falta autorizar un permiso nuevo
+            if echo "$r" | grep -qiE 'authorization is required|se necesita autorizaci|requires authorization|needs your permission|<!DOCTYPE html'; then
+              echo "::error::El servidor pide autorización (permiso nuevo sin autorizar). Nadie puede marcar con esta versión."
+              volver
+              echo "::error::Ejecuta autorizarConexiones en el editor de Apps Script (DESPLIEGUE.md, paso 9) y vuelve a lanzar este flujo."
+              exit 1
+            fi
             sleep 15
           done
           echo "::error::El servidor no respondió la versión $esperada."
+          volver
           exit 1
