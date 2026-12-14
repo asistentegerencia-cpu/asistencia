@@ -3899,7 +3899,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-10.2';
+const APP_VERSION = '2026-12-14.1';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -7797,7 +7797,7 @@ function pintarLlave(emp){
       : st.fallo
       ? '<b>Tu huella no funcionó en la última marca.</b><br>Si cambiaste de celular o borraste la llave, actívala de nuevo aquí. Si solo cancelaste, ignora este aviso.'
       : '<b>Marca con tu huella o tu rostro.</b><br>Actívala una vez en este celular: Administración la aprueba y desde entonces tus marcas quedan confirmadas. '+
-        'Tu huella no sale del teléfono.'+(oblig ? '<br>Sin huella activada tus marcas quedan <b>por revisar</b>.' : '');
+        'Tu huella no sale del teléfono. <b>Usa siempre tu huella o tu rostro, no el PIN</b>: el PIN lo puede saber otra persona.'+(oblig ? '<br>Sin huella activada tus marcas quedan <b>por revisar</b>.' : '');
     box.innerHTML = tarjeta(oblig && !st.fallo ? 'alert-warn' : 'alert-info', texto,
       '<button class="btn btn-sm" id="llaveActivar" style="flex:1">Activar huella</button>');
     const b = $('#llaveActivar'); if(b) b.onclick = ()=>llaveActivar(emp);
@@ -7867,7 +7867,7 @@ function llavePedirFirma(emp){
   base.promesa = pedido.then(c=>({llave:{ficha, credId:c.id, authenticatorData:llaveB64u(c.response.authenticatorData),
                                          clientDataJSON:llaveB64u(c.response.clientDataJSON), firma:llaveB64u(c.response.signature), fecha, hora}}),
                              e=>({llaveError: (e && e.name) || 'Error'}));
-  $('#mkBtnHint').textContent = 'Desbloquea con tu huella, rostro o PIN';
+  $('#mkBtnHint').textContent = 'Usa tu huella o tu rostro, no el PIN';
   return base;
 }
 /* La marca no sale: se cierra la ventana de la huella si sigue abierta */
