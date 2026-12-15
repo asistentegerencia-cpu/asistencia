@@ -292,6 +292,11 @@ function enrutar(p) {
     case 'llaveopciones': return llaveOpcionesAlta(p);
     case 'llavealta':   return llaveAlta(p);
     case 'mios':        return mios(p);
+    // Punto fijo de recepción: las pide el equipo con su secreto (activar, con su código)
+    case 'kioscoactivar': return kioscoActivar(p);
+    case 'kioscoestado':  return kioscoEstado(p);
+    case 'kioscopersona': return kioscoConsultar(p);
+    case 'kioscomarcar':  return kioscoMarcar(p);
     case 'permiso':     return pedirPermiso(p);
     // Jefes de área: se identifican con su DNI y su PIN en cada pedido
     case 'jefepermisos': return jefePermisos(p);
@@ -352,6 +357,12 @@ function enrutar(p) {
                         if (!rol || rol === 'servicio') return NO_AUTORIZADO;
                         return listarBloqueos(p, rol === 'area' ? ambitoDe(p) : null);
     case 'guardarusuario': return rolDe(p) === 'admin' ? guardarUsuario(p)    : NO_AUTORIZADO;
+    // Punto fijo de recepción: equipos, permiso de emergencia y fotos
+    case 'kioscos':     return rolDe(p) === 'admin' ? kioscoLista()           : NO_AUTORIZADO;
+    case 'kioscoalta':  return rolDe(p) === 'admin' ? kioscoAlta(p)           : NO_AUTORIZADO;
+    case 'kioscobaja':  return rolDe(p) === 'admin' ? kioscoBaja(p)           : NO_AUTORIZADO;
+    case 'kioscoemergencia': return rolDe(p) === 'admin' ? kioscoEmergencia(p) : NO_AUTORIZADO;
+    case 'kioscofoto':  return rolDe(p) === 'admin' ? kioscoFoto(p)           : NO_AUTORIZADO;
 
     default:            return { ok: false, error: 'Acción desconocida: ' + accion };
   }
@@ -792,7 +803,7 @@ var MEMO_SEG = 900;   // quince minutos: lo escrito desde la app la borra al ins
                       // «calentar» (cada 10 min, desde GitHub) la renueva antes de que venza
 var MEMO_ = {};                  // dentro de una misma ejecución, para no repetir
 var MEMO_ESCRIBE_ = false;       // esta ejecución escribe: no deja nada en la memoria compartida
-var MEMO_CLAVES = ['memo_cfg', 'memo_emp', 'memo_pro', 'memo_per', 'memo_jef', 'memo_usu', 'memo_aus', 'memo_not'];
+var MEMO_CLAVES = ['memo_cfg', 'memo_emp', 'memo_pro', 'memo_per', 'memo_jef', 'memo_usu', 'memo_aus', 'memo_not', 'memo_kio'];
 
 function memo(clave, calcular) {
   if (MEMO_.hasOwnProperty(clave)) return MEMO_[clave];
@@ -1056,6 +1067,8 @@ function arranque(rol, p) {
     hora: ahoraISO().hora,
     cfg: publica
   };
+  // Punto fijo: en qué sedes hay equipo y si hoy se permite el celular. Apagado, no viaja.
+  if (controlActivo(cfg, 'controlKiosco')) r.kiosco = kioscoParaApp_();
 
   if (rol === 'admin' || rol === 'vista') {
     r.emp = leerPersonal();
@@ -3060,7 +3073,11 @@ function resolverCelular(p) {
    MARCAJE — el servidor decide la hora y el estado, nunca el celular
    ══════════════════════════════════════════════════════════════ */
 
-function marcar(p) {
+/* kio: solo lo pasa kioscoMarcar(), después de comprobar el secreto del equipo de
+   recepción ({sede, codigo, foto, fotoId}). Un pedido de fuera no puede traerlo:
+   enrutar llama a marcar(p) con un solo argumento. */
+function marcar(p, kio) {
+  if (!kio) p.origen = origenSinKiosco_(p.origen);
   // ── FUERA DEL CANDADO ──────────────────────────────────────────────────────
   // Todo esto solo lee. Tenerlo dentro obligaba a cada persona a esperar a que la
   // anterior terminara SEIS consultas a la hoja, y con el equipo entrando a la
@@ -3104,16 +3121,20 @@ function marcar(p) {
       return { ok: false, motivo: 'no_autorizado',
                error: 'El registro manual solo lo puede hacer administración.' };
     }
+    // --- Punto fijo de recepción ---
+    // Con controlKiosco apagado devuelve null. Va antes del celular y del GPS.
+    var reglaKio = (kio || manualAdmin) ? null : kioscoRegla_(emp, p, cfg);
+    if (reglaKio && reglaKio.rechazo) return reglaKio.rechazo;
     // --- Huella (llave de acceso) ---
     // Con llaveModo apagado devuelve null y nada de lo que sigue cambia. Va antes del
     // celular y del GPS: una firma inválida no debe dejar ningún celular vinculado.
     // manualAdmin ya pasó la comprobación de rol de arriba: solo ESA marca no pide huella.
-    var llave = llaveParaMarca(p, emp, cfg, manualAdmin);
+    var llave = kio ? null : llaveParaMarca(p, emp, cfg, manualAdmin);
     if (llave && llave.rechazar) return llave.rechazo;
 
     // v27 (controlCelulares, solo con exigirDispositivo): celular ajeno rechazado
     // siempre, celular nuevo registrado POR_REVISAR. Apagado, el bloque de siempre.
-    var ctlCel = !manualAdmin && String(cfg.exigirDispositivo) === 'true' && controlActivo(cfg, 'controlCelulares');
+    var ctlCel = !manualAdmin && !kio && String(cfg.exigirDispositivo) === 'true' && controlActivo(cfg, 'controlCelulares');
     var diferidoPedido = (String(p.diferido) === 'true' || p.diferido === true) && !!p.fecha && !!p.hora;
     var marcadoEn = diferidoPedido ? String(p.fecha) + ' ' + String(p.hora) : '';
     var celularNuevo = null;
@@ -3126,7 +3147,7 @@ function marcar(p) {
       if (rc.rechazo) return rc.rechazo;
       celularNuevo = rc.nuevo || null;
     }
-    if (!manualAdmin && String(cfg.exigirDispositivo) === 'true' && !ctlCel) {
+    if (!manualAdmin && !kio && String(cfg.exigirDispositivo) === 'true' && !ctlCel) {
       var deviceId = String(p.deviceId || '');
       if (!deviceId) {
         return { ok: false, motivo: 'sin_dispositivo',
@@ -3185,8 +3206,8 @@ function marcar(p) {
 
     // La hoja se prepara antes de leerla (marTodos) y de hacer cola. Las columnas
     // v27 solo se agregan si algún control que las usa está encendido.
-    var usaColsV27 = ctlCel || ctlManual || controlActivo(cfg, 'controlDiferidos');
-    var hMar = asegurarColumnas(HOJA.mar, llave ? colsLlaveMar() : usaColsV27 ? colsV27('mar') : COLS.mar);
+    var usaColsV27 = ctlCel || ctlManual || controlActivo(cfg, 'controlDiferidos') || !!(reglaKio && reglaKio.codigo);
+    var hMar = asegurarColumnas(HOJA.mar, kio ? colsKioscoMar() : llave ? colsLlaveMar() : usaColsV27 ? colsV27('mar') : COLS.mar);
 
     // --- Un mismo celular marcando por varias personas el mismo día ---
     // Es la señal más clara de que alguien está marcando por un compañero.
@@ -3325,9 +3346,12 @@ function marcar(p) {
     if (llave && llave.codigo) revision.push(llave.codigo);
     if (celularNuevo) revision.push('CELULAR_NUEVO');
     if (celularNuevo && celularNuevo.compartidoCon) revision.push('CELULAR_COMPARTIDO');
+    if (reglaKio && reglaKio.codigo) revision.push(reglaKio.codigo);
+    if (kio && kio.codigo) revision.push(kio.codigo);
     // Se mide contra la sede más cercana de las que le corresponden a la persona
     // (oficina, fundo o cualquiera). Sin sedes adicionales, es la oficina de siempre.
-    var ubic = ubicacionEnSedes(emp, cfg, p.lat, p.lng);
+    // El equipo de recepción no se mueve: su sede es la del alta.
+    var ubic = kio ? { sede: kio.sede, sedeNombre: '', dist: null, dentro: true } : ubicacionEnSedes(emp, cfg, p.lat, p.lng);
     var dist = ubic.dist === null ? '' : ubic.dist;
     var fueraZona = (dist !== '') ? !ubic.dentro : false;
 
@@ -3353,7 +3377,7 @@ function marcar(p) {
     // La SALIDA no se bloquea por ubicación: quien ya salió y olvidó marcar la
     // declaraba de memoria al día siguiente. Mejor la hora real desde la calle,
     // con su distancia a la vista, que una hora inventada. Queda como fuera de zona.
-    var vaAValidarGps = tipo === 'ENTRADA' &&
+    var vaAValidarGps = tipo === 'ENTRADA' && !kio &&
                         !manualAdmin && p.origen !== 'DECLARADO' && !remotoProgramado &&
                         String(cfg.gpsModo) === 'bloquear' &&
                         String(emp.modalidad || 'PRESENCIAL') === 'PRESENCIAL';
@@ -3389,6 +3413,11 @@ function marcar(p) {
     }
 
     var id = 'M' + new Date().getTime() + Math.floor(Math.random() * 900 + 100);
+    // Día con permiso de emergencia: la marca dice quién permitió el celular y por qué
+    if (reglaKio && reglaKio.nota) {
+      p.motivo = [String(p.motivo || '') || (diferido ? 'Enviado con retraso: el celular no tenía conexión al marcar' : ''),
+                  reglaKio.nota].filter(function (x) { return x; }).join('. ');
+    }
 
     // ── DESDE AQUÍ SÍ, CON CANDADO ────────────────────────────────────────────
     // Comprobar que no haya marcado ya y escribir tienen que ser una sola cosa:
@@ -3513,7 +3542,7 @@ function marcar(p) {
 
     // La programación del día manda sobre el turno: sin esto, alguien programado
     // de 6 a 12 un domingo saldría con una tardanza enorme contra su turno normal.
-    anexar(hMar, HOJA.mar, COLS.mar, llaveAnotar(llave, {
+    var fila = llaveAnotar(llave, {
       ts_servidor: new Date(), id: id, cid: cid, emp_id: emp.id, dni: "'" + (emp.dni || ''),
       nombre: emp.nombre, area: emp.area, proyecto: emp.proyecto,
       fecha: fecha, hora: hora, tipo: tipo, origen: p.origen || 'APP', estado: ev.estado,
@@ -3532,7 +3561,9 @@ function marcar(p) {
       autor_usuario: autorManual ? autorManual.usuario : '',
       revision: revision.length ? 'POR_REVISAR' : '', revision_motivo: revision.join(','),
       retraso_min: retrasoMin
-    }));
+    });
+    if (kio) { fila.foto = kio.foto; fila.foto_id = kio.fotoId ? "'" + kio.fotoId : ''; }
+    anexar(hMar, HOJA.mar, COLS.mar, fila);
     if (celularNuevo) {
       guardarCelularNuevo(emp, celularNuevo);
       despues = avisarCelularNuevo.bind(null, emp, celularNuevo, p, cfg);
@@ -3790,6 +3821,7 @@ function filaAObjeto(m) {
   if (m.revision) { o.revision = String(m.revision); o.revisionMotivo = String(m.revision_motivo || ''); }
   if (m.retraso_min !== '' && m.retraso_min != null) o.retrasoMin = Number(m.retraso_min);
   if (m.llave) { o.llave = String(m.llave); o.llaveDetalle = String(m.llave_detalle || ''); }
+  if (m.foto) o.foto = String(m.foto);          // equipo de recepción: si hay foto, nunca cuál
   return o;
 }
 
@@ -3889,6 +3921,9 @@ function guardarConfig(p) {
     // Huella encendida: el disparador que reverifica las marcas SIN_COMPROBAR. Si
     // falla (permiso), no importa: también se instala a mano (llaveInstalarDisparador).
     if (llaveModo(leerConfigDeHoja()) !== 'apagado') { try { llaveInstalarDisparador(); } catch (e) { } }
+    if (pares.some(function (x) { return x[0] === 'controlKiosco' && controlActivo({ controlKiosco: x[1] }, 'controlKiosco'); })) {
+      kioscoTrasConfig_(controlActivo(previo, 'controlKiosco'));
+    }
     return { ok: true, config: pares.length, feriados: nFer };
   } finally { lock.releaseLock(); }
 }
@@ -3909,6 +3944,8 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       'manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'casaDiasAnticipacion',
                       'casaJefe', 'casaTopeMes', 'correoGerencia', 'diferidoHorasMax', 'diferidoMinRevisar',
                       'llaveModo', 'llaveAprobadores',
+                      // Punto fijo de recepción (ver la sección KIOSCO, al final)
+                      'controlKiosco',
                       // registro de bloqueos de ubicación: APAGADO salvo «true» (solo informa)
                       'registroBloqueos',
                       // Incidencias con evidencia (ver la sección INCIDENCIAS). Todas aquí,
@@ -4907,7 +4944,11 @@ var TEXTO_REVISION = {
   LLAVE_PENDIENTE: 'su huella espera aprobación',
   LLAVE_SIN_COMPROBAR: 'no se pudo comprobar la huella (se reintenta sola)',
   LLAVE_INVALIDA: 'la huella no corresponde',
-  LLAVE_REVOCADA: 'marcó con una huella que Administración ya retiró'
+  LLAVE_REVOCADA: 'marcó con una huella que Administración ya retiró',
+  KIOSCO_SIN_FOTO: 'el equipo de recepción no pudo tomar la foto',
+  KIOSCO_FOTO_FALLO: 'la foto del equipo de recepción no se pudo guardar',
+  KIOSCO_FOTO_OSCURA: 'la foto salió oscura o tapada',
+  KIOSCO_DIFERIDO: 'entrada desde el celular enviada con retraso, cuando tocaba el equipo de recepción'
 };
 
 function textoRevision(rev, retrasoMin) {
@@ -5026,7 +5067,7 @@ function reporteManuales(p, amb) {
   var r = reporte(p, amb);
   var porUsuario = {};
   leerUsuarios().forEach(function (u) { porUsuario[u.usuario] = u; });
-  var out = r.marcajes.filter(function (m) { return m.origen !== 'APP' || !!m.revision; }).map(function (m) {
+  var out = r.marcajes.filter(function (m) { return (m.origen !== 'APP' && m.origen !== 'KIOSCO') || !!m.revision; }).map(function (m) {
     var emp = { id: m.empId, nombre: m.nombre };
     var autor = m.autorUsuario ? porUsuario[m.autorUsuario] : null;
     m.sinAutor = (m.origen === 'MANUAL' || m.origen === 'CORREGIDO') && !m.registradoPor && !m.autorUsuario;
@@ -5039,7 +5080,7 @@ function reporteManuales(p, amb) {
   });
   var resumen = {};
   out.forEach(function (m) {
-    if (m.origen === 'APP') return;
+    if (m.origen === 'APP' || m.origen === 'KIOSCO') return;
     var k = m.autorUsuario || m.registradoPor || '(sin autor)';
     var x = resumen[k] = resumen[k] || { autor: k, total: 0, autorregistros: 0, homeOffice: 0 };
     x.total++;
@@ -6571,4 +6612,618 @@ function llaveLlamar_(ruta, cuerpo, forzar) {
     } catch (e) { }
   }
   return fallo ? { caido: true, error: fallo } : (res || { caido: true, error: 'respuesta vacía' });
+}
+
+/* ══════════════════════════════════════════════════════════════
+   PUNTO FIJO DE MARCAJE EN RECEPCIÓN («KIOSCO»)
+   Un equipo de la empresa en la entrada: la persona escribe su DNI, el equipo le
+   toma una foto en ese momento y marca su entrada o su salida.
+
+   Interruptor `controlKiosco` (Config), APAGADO de fábrica. Apagado: no se crea
+   ninguna hoja, columna ni carpeta, ningún equipo puede marcar y el celular
+   funciona como siempre. Lo único que se puede hacer apagado es dejar listo el
+   equipo (alta desde el panel), para que el día que se encienda ya esté andando.
+
+   Cómo se reconoce al equipo: Administración lo da de alta y recibe un código de
+   un solo uso (15 minutos). El equipo cambia ese código por un secreto largo, que
+   queda solo en él. Aquí se guarda su huella (SHA-256), nunca el secreto: ni
+   leyendo la hoja se puede fabricar una marca de kiosco. Dar de baja el equipo lo
+   corta al instante. Una marca con origen KIOSCO escrita por cualquier otro pedido
+   se registra como una marca normal de celular (ver marcar()).
+
+   La hora es siempre la del servidor. El equipo no guarda marcas para después: si
+   no hay conexión lo dice en pantalla y no registra nada, porque una hora puesta
+   por el aparato se podría inventar. Para eso está «permitir celulares hoy».
+
+   La foto va a una carpeta privada de Drive aparte, se sube ANTES del candado y,
+   si Drive falla, la marca se guarda igual y queda POR_REVISAR. No se compara la
+   cara con nada: la mira una persona de Administración si hay una duda. Se borra
+   sola a los KIOSCO_DIAS_FOTO días (disparador diario kioscoBorrarFotos).
+
+   Con el interruptor encendido y un equipo activo en su sede, la ENTRADA en oficina
+   ya no se marca desde el celular (motivo usa_kiosco). Siguen con el celular: las
+   salidas, quien no es PRESENCIAL, quien tiene un tramo desde casa, «Trabajar desde
+   casa» aprobado o una comisión de servicio, y las sedes sin equipo.
+
+   Permisos de Google: usa los que el proyecto ya tenía (Drive, disparadores,
+   propiedades, correo). No agrega ninguno.
+
+   Va al final de Codigo.gs por lo mismo que la huella: el flujo de publicación
+   solo reemplaza archivos que ya existen en el proyecto.
+   ══════════════════════════════════════════════════════════════ */
+
+var KIOSCO_HOJA = 'Kioscos';
+/* REGLA de siempre: una columna nueva va al final. */
+var KIOSCO_COLS = ['id','nombre','sede','estado','codigo_hash','codigo_vence','secreto_hash',
+                   'creado','creado_por','activado','equipo','baja_el','baja_por'];
+/* Se agregan al final de Marcajes, detrás de las de la huella, con la primera marca del equipo.
+     foto    → OK | SIN_FOTO (el equipo no la tomó) | FALLO (Drive no la guardó)
+     foto_id → el archivo en Drive; nunca sale del servidor */
+var KIOSCO_COLS_MAR = ['foto','foto_id'];
+function colsKioscoMar() { return colsLlaveMar().concat(KIOSCO_COLS_MAR); }
+
+var KIOSCO_MIN_CODIGO = 15;          // minutos que vale el código de alta
+var KIOSCO_MAX_FALLOS = 10;          // códigos equivocados en 15 min: se deja de probar
+var KIOSCO_MIN_RECIEN = 10;          // tras marcar, el equipo no ofrece otra marca por 10 min
+var KIOSCO_DIAS_FOTO = 90;           // días que se conservan las fotos
+var KIOSCO_MAX_FOTO = 1500000;       // caracteres de la foto en texto (la del equipo ronda los 60 mil)
+var KIOSCO_ALFABETO = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';   // 32, sin las que se confunden (I, O, 0, 1)
+var KIOSCO_NO = { ok: false, motivo: 'kiosco_no_autorizado',
+                  error: 'Este equipo no está dado de alta. Avisa a Administración.' };
+var KIOSCO_APAGADO = { ok: false, motivo: 'kiosco_apagado',
+                       error: 'El marcaje en este equipo todavía no está encendido. Marca desde tu celular.' };
+var KIOSCO_SIN_PERSONA = { ok: false, motivo: 'no_encontrado',
+                           error: 'No encontramos ese DNI. Revísalo o avisa a Administración.' };
+
+/* ───────────── El equipo ───────────── */
+
+function kioscoHuella_(tipo, texto) {
+  return llaveB64u_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, 'kiosco|' + tipo + '|' + texto));
+}
+
+/** Las filas de Kioscos con su número de fila. Si la hoja no existe, no la crea. */
+function kioscoFilas_() {
+  if (!libro().getSheetByName(KIOSCO_HOJA)) return [];
+  return filas(KIOSCO_HOJA, KIOSCO_COLS).map(function (k, i) { k._fila = i + 2; return k; })
+    .filter(function (k) { return k.id !== '' && k.id != null; });
+}
+
+function kioscoEscribir_(fila, campos) {
+  var h = hoja(KIOSCO_HOJA, KIOSCO_COLS), cab = cabDe(KIOSCO_HOJA, KIOSCO_COLS);
+  for (var k in campos) {
+    if (!campos.hasOwnProperty(k)) continue;
+    var c = cab.indexOf(k);
+    if (c < 0) throw new Error('A la hoja ' + KIOSCO_HOJA + ' le falta la columna ' + k);
+    h.getRange(fila, c + 1).setValue(campos[k] === '' ? '' : "'" + campos[k]);
+  }
+}
+
+/** Equipos activos: [{id, sede}]. En la memoria compartida (sin huellas ni nombres). */
+function kioscosActivos_() {
+  return memo('memo_kio', function () {
+    return kioscoFilas_().filter(function (k) { return String(k.estado) === 'ACTIVO'; })
+      .map(function (k) { return { id: String(k.id), sede: String(k.sede || 'PRINCIPAL') }; });
+  });
+}
+
+/**
+ * ¿El pedido viene de un equipo dado de alta? Devuelve su fila o null. Lee la hoja
+ * (no la memoria): una baja corta al equipo en el pedido siguiente.
+ */
+function kioscoDe_(p) {
+  var id = String(p.kiosco || ''), secreto = String(p.secreto || '');
+  if (!id || !/^[0-9a-f]{64}$/.test(secreto)) return null;
+  var h = kioscoHuella_('secreto', id + '|' + secreto), suyo = null;
+  kioscoFilas_().forEach(function (k) {
+    if (String(k.id) === id && String(k.estado) === 'ACTIVO' && String(k.secreto_hash) &&
+        llaveIguales_(String(k.secreto_hash), h)) suyo = k;
+  });
+  if (suyo) kioscoVisto_(id);
+  return suyo;
+}
+
+/* Último contacto del equipo, para que el panel muestre si está vivo. Cada 5 min como mucho. */
+function kioscoVisto_(id) {
+  try {
+    var pr = PropertiesService.getScriptProperties(), k = 'KIOSCO_VISTO_' + id, ahora = new Date().getTime();
+    if (ahora - (Number(pr.getProperty(k)) || 0) > 5 * 60000) pr.setProperty(k, String(ahora));
+  } catch (e) { }
+}
+
+function kioscoSede_(cfg, sede) {
+  var s = sedesDe({ sede: 'TODAS' }, cfg).filter(function (x) { return x.id === sede; })[0];
+  return s ? s.nombre : sede;
+}
+
+/* ───────────── Administración: alta, baja, emergencia, lista ───────────── */
+
+/** Da de alta un equipo: devuelve el código de un solo uso que se escribe en él. */
+function kioscoAlta(p) {
+  olvidar();
+  var cfg = leerConfig(), x = quienPide(p);
+  var nombre = String(p.nombre || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+  var sede = String(p.sede || 'PRINCIPAL');
+  if (nombre.length < 3) return { ok: false, error: 'Ponle un nombre al equipo, por ejemplo «Recepción».' };
+  if (!sedesDe({ sede: 'TODAS' }, cfg).some(function (s) { return s.id === sede; })) {
+    return { ok: false, error: 'Esa sede no existe en Configuración.' };
+  }
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var ahora = new Date().getTime(), todos = kioscoFilas_();
+    if (todos.some(function (k) { return String(k.estado) === 'ACTIVO' && String(k.nombre).toLowerCase() === nombre.toLowerCase(); })) {
+      return { ok: false, error: 'Ya hay un equipo activo con ese nombre. Dale de baja primero o usa otro nombre.' };
+    }
+    // Un solo código vigente a la vez: pedir otro anula el que no se usó
+    todos.forEach(function (k) {
+      if (String(k.estado) === 'PENDIENTE') kioscoEscribir_(k._fila, { estado: 'VENCIDO', codigo_hash: '' });
+    });
+    var h = asegurarColumnas(KIOSCO_HOJA, KIOSCO_COLS);
+    var id = 'K' + ahora.toString(36) + Utilities.getUuid().replace(/-/g, '').slice(0, 6);
+    var codigo = kioscoCodigo_(), t = ahoraISO();
+    anexar(h, KIOSCO_HOJA, KIOSCO_COLS, {
+      id: "'" + id, nombre: "'" + nombre, sede: "'" + sede, estado: 'PENDIENTE',
+      codigo_hash: "'" + kioscoHuella_('codigo', codigo), codigo_vence: ahora + KIOSCO_MIN_CODIGO * 60000,
+      secreto_hash: '', creado: "'" + t.fecha + ' ' + t.hora, creado_por: "'" + firmaDe(x),
+      activado: '', equipo: '', baja_el: '', baja_por: ''
+    });
+    registrarAlerta('KIOSCO DADO DE ALTA', null, firmaDe(x) + ' pidió el código para el equipo «' + nombre + '» (' +
+                    kioscoSede_(cfg, sede) + '). Vale ' + KIOSCO_MIN_CODIGO + ' minutos.', {}, '');
+    return { ok: true, id: id, nombre: nombre, codigo: codigo.slice(0, 4) + '-' + codigo.slice(4), minutos: KIOSCO_MIN_CODIGO };
+  } finally { lock.releaseLock(); }
+}
+
+/* Ocho letras al azar (40 bits). Salen de getUuid, que es criptográfico, y no de
+   Math.random; se saltan los dígitos del UUID que son fijos (versión y variante). */
+function kioscoCodigo_() {
+  var u = Utilities.getUuid().replace(/-/g, ''), hex = u.slice(0, 12) + u.slice(20, 32), out = '';
+  for (var i = 0; i < 8; i++) out += KIOSCO_ALFABETO.charAt(parseInt(hex.substr(i * 2, 2), 16) % 32);
+  return out;
+}
+
+function kioscoBaja(p) {
+  olvidar();
+  var x = quienPide(p), id = String(p.id || '');
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var k = kioscoFilas_().filter(function (f) { return String(f.id) === id; })[0];
+    if (!k) return { ok: false, error: 'No se encontró ese equipo.' };
+    if (String(k.estado) === 'BAJA') return { ok: true, yaEstaba: true };
+    var t = ahoraISO();
+    kioscoEscribir_(k._fila, { estado: 'BAJA', codigo_hash: '', secreto_hash: '', baja_el: t.fecha + ' ' + t.hora, baja_por: firmaDe(x) });
+    registrarAlerta('KIOSCO DADO DE BAJA', null, firmaDe(x) + ' dio de baja el equipo «' + k.nombre + '». Ya no puede marcar.', {}, '');
+    try { PropertiesService.getScriptProperties().deleteProperty('KIOSCO_VISTO_' + id); } catch (e) { }
+    return { ok: true };
+  } finally { lock.releaseLock(); }
+}
+
+/** Salida de emergencia: hoy se puede marcar la entrada desde el celular. Vence sola al acabar el día. */
+function kioscoEmergencia(p) {
+  var x = quienPide(p), cfg = leerConfig(), t = ahoraISO();
+  if (!controlActivo(cfg, 'controlKiosco')) {
+    return { ok: false, error: 'El punto fijo está apagado: los celulares ya pueden marcar.' };
+  }
+  var abrir = String(p.permitir) === 'true' || p.permitir === true;
+  var motivo = String(p.motivo || '').trim().replace(/\s+/g, ' ').slice(0, 200);
+  if (abrir && motivo.length < 5) return { ok: false, error: 'Escribe en pocas palabras qué pasó con el equipo.' };
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var dias = kioscoLibres_();
+    if (abrir) dias[t.fecha] = { por: firmaDe(x), hora: t.hora, motivo: motivo };
+    else if (!dias[t.fecha] || dias[t.fecha].hasta) return { ok: true, yaEstaba: true, libre: null };
+    // Cerrarlo no borra quién lo abrió, y lo marcado hasta esta hora sigue valiendo
+    else dias[t.fecha].hasta = t.hora;
+    var corte = diaDespues(t.fecha, -20);
+    Object.keys(dias).forEach(function (f) { if (f < corte) delete dias[f]; });
+    PropertiesService.getScriptProperties().setProperty('KIOSCO_LIBRE', JSON.stringify(dias));
+  } finally { lock.releaseLock(); }
+  var txt = abrir ? firmaDe(x) + ' permitió marcar la entrada desde el celular por hoy, ' + t.fecha + ', a las ' + t.hora + '. Motivo: ' + motivo
+                  : firmaDe(x) + ' volvió a exigir el equipo de recepción a las ' + t.hora + ' del ' + t.fecha + '.';
+  var envio = avisarPorCorreo(cfg, abrir ? 'Hoy se permite marcar la entrada desde el celular' : 'La entrada vuelve al equipo de recepción',
+    txt + (abrir ? '\n\nEl permiso vence solo al terminar el día. La ubicación se sigue exigiendo como siempre.' : ''));
+  registrarAlerta(abrir ? 'KIOSCO · CELULARES PERMITIDOS' : 'KIOSCO · CELULARES CERRADOS', null, txt, {}, envio);
+  return { ok: true, libre: kioscoLibreHoy_() };
+}
+
+function kioscoLibres_() {
+  try { return JSON.parse(PropertiesService.getScriptProperties().getProperty('KIOSCO_LIBRE') || '{}') || {}; }
+  catch (e) { return {}; }
+}
+/** El permiso de emergencia que valía a esa fecha y hora, o null. */
+function kioscoLibreEn_(fecha, hora) {
+  var d = kioscoLibres_()[fecha];
+  return d && (!d.hasta || aMin(hora) < aMin(d.hasta)) ? d : null;
+}
+function kioscoLibreHoy_() { var t = ahoraISO(); return kioscoLibreEn_(t.fecha, t.hora); }
+
+/** Lo que el arranque le cuenta a la app: sedes con equipo y si hoy se permite el celular. */
+function kioscoParaApp_() {
+  var sedes = {};
+  kioscosActivos_().forEach(function (k) { sedes[k.sede] = true; });
+  return { sedes: Object.keys(sedes), libre: !!kioscoLibreHoy_() };
+}
+
+function kioscoLista() {
+  var cfg = leerConfig(), props = {};
+  try { props = PropertiesService.getScriptProperties().getProperties(); } catch (e) { props = {}; }
+  var ahora = new Date().getTime();
+  var out = kioscoFilas_().map(function (k) {
+    var est = String(k.estado || '');
+    if (est === 'PENDIENTE' && Number(k.codigo_vence) < ahora) est = 'VENCIDO';
+    var v = Number(props['KIOSCO_VISTO_' + k.id]) || 0;
+    return { id: String(k.id), nombre: String(k.nombre || ''), sede: String(k.sede || 'PRINCIPAL'),
+             sedeNombre: kioscoSede_(cfg, String(k.sede || 'PRINCIPAL')), estado: est,
+             creado: fechaHoraTexto(k.creado), creadoPor: String(k.creado_por || ''), activado: fechaHoraTexto(k.activado),
+             equipo: String(k.equipo || ''), bajaEl: fechaHoraTexto(k.baja_el), bajaPor: String(k.baja_por || ''),
+             visto: v ? Utilities.formatDate(new Date(v), TZ, 'yyyy-MM-dd HH:mm') : '',
+             vistoMin: v ? Math.max(0, Math.round((ahora - v) / 60000)) : null };
+  });
+  var purga = null;
+  try { purga = JSON.parse(props.KIOSCO_PURGA || 'null'); } catch (e) { purga = null; }
+  return { ok: true, kioscos: out, libre: kioscoLibreHoy_(), disparador: kioscoHayDisparador_(), purga: purga, dias: KIOSCO_DIAS_FOTO };
+}
+
+/* ───────────── El equipo: activación, estado, persona y marca ───────────── */
+
+/** El equipo cambia el código por su secreto. Es la única vez que el secreto sale del servidor. */
+function kioscoActivar(p) {
+  var codigo = String(p.codigo || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  var cache = CacheService.getScriptCache(), fallos = Number(cache.get('kiosco_fallos')) || 0;
+  if (fallos >= KIOSCO_MAX_FALLOS) {
+    return { ok: false, motivo: 'codigo', error: 'Demasiados intentos. Espera 15 minutos y pide un código nuevo.' };
+  }
+  olvidar();
+  var h = kioscoHuella_('codigo', codigo), equipo = String(p.equipo || '').slice(0, 120), k = null, secreto = '';
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var ahora = new Date().getTime();
+    if (codigo.length === 8) k = kioscoFilas_().filter(function (f) {
+      return String(f.estado) === 'PENDIENTE' && Number(f.codigo_vence) >= ahora && llaveIguales_(String(f.codigo_hash), h);
+    })[0] || null;
+    if (!k) {
+      cache.put('kiosco_fallos', String(fallos + 1), 900);
+      return { ok: false, motivo: 'codigo', error: 'Ese código no vale o ya venció. Pide uno nuevo en el panel.' };
+    }
+    secreto = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '').toLowerCase();
+    var t = ahoraISO();
+    kioscoEscribir_(k._fila, { estado: 'ACTIVO', codigo_hash: '', secreto_hash: kioscoHuella_('secreto', k.id + '|' + secreto),
+                               activado: t.fecha + ' ' + t.hora, equipo: equipo });
+  } finally { lock.releaseLock(); }
+  cache.remove('kiosco_fallos');
+  registrarAlerta('KIOSCO ACTIVADO', null, 'El equipo «' + k.nombre + '» quedó listo para marcar. Lo dio de alta ' + k.creado_por + '.',
+                  { equipo: equipo }, '');
+  // La carpeta y el disparador se preparan aquí para que la primera marca no espere
+  try { kioscoCarpeta_(); } catch (e) { }
+  try { kioscoInstalarDisparador(); } catch (e) { }
+  kioscoVisto_(String(k.id));
+  return { ok: true, id: String(k.id), secreto: secreto, nombre: String(k.nombre) };
+}
+
+/** Para el reloj de la pantalla y para saber si el equipo puede marcar. */
+function kioscoEstado(p) {
+  var k = kioscoDe_(p);
+  if (!k) return KIOSCO_NO;
+  var cfg = leerConfig();
+  return { ok: true, nombre: String(k.nombre), empresa: String(cfg.empresa || ''), encendido: controlActivo(cfg, 'controlKiosco'),
+           ahora: new Date().getTime() };
+}
+
+/* Solo por documento completo, nunca por código interno, teléfono o correo. */
+function kioscoPersona_(p) {
+  var d = String(p.dni || '');
+  if (!/^\d{8,9}$/.test(d)) return null;
+  // Un DNI que empieza con 0 y se escribió a mano en la hoja queda con 7 dígitos
+  var e = leerPersonal().filter(function (x) { return x.activo && x.dni && (x.dni.length === 7 ? '0' + x.dni : x.dni) === d; });
+  return e.length === 1 ? e[0] : null;
+}
+
+/** Nombre corto y qué le toca. Nada más: ni horas, ni cargo, ni área. */
+function kioscoConsultar(p) {
+  if (!kioscoDe_(p)) return KIOSCO_NO;
+  var cfg = leerConfig();
+  if (!controlActivo(cfg, 'controlKiosco')) return KIOSCO_APAGADO;
+  var emp = kioscoPersona_(p);
+  if (!emp) return KIOSCO_SIN_PERSONA;
+  return { ok: true, nombre: nombreCorto(emp.nombre), toca: kioscoToca_(emp, cfg, filasUltimas(HOJA.mar, COLS.mar, 400)) };
+}
+
+/**
+ * Qué le toca marcar a esta persona ahora: ENTRADA, SALIDA, COMPLETA (ya terminó
+ * el día) o RECIEN (acaba de marcar: sin esto, un segundo toque por costumbre
+ * registraría una salida a las 9:01). Son las mismas reglas con las que marcar()
+ * acepta o rechaza; aquí se adelantan para poner el botón correcto.
+ */
+function kioscoToca_(emp, cfg, todos) {
+  var t = ahoraISO(), hoy = t.fecha, ayer = diaDespues(hoy, -1), prog = leerProgramacion();
+  var ahora = new Date().getTime(), suyas = [];
+  todos.forEach(function (m, i) {
+    if (String(m.emp_id) !== emp.id) return;
+    suyas.push({ m: m, i: i, f: fechaTexto(m.fecha), h: horaTexto(m.hora), tipo: String(m.tipo) });
+  });
+  suyas.sort(function (a, b) { return a.f < b.f ? -1 : a.f > b.f ? 1 : (aMin(a.h) - aMin(b.h) || a.i - b.i); });
+
+  // Recién marcó: cuenta también la hora de la marca, no solo cuándo se escribió (una
+  // marca vieja que sale ahora de la cola de su celular no frena la entrada de hoy).
+  var ventana = KIOSCO_MIN_RECIEN * 60000;
+  var recien = suyas.some(function (x) {
+    var o = String(x.m.origen || 'APP');
+    if (o !== 'APP' && o !== 'KIOSCO') return false;
+    var escrita = ahora - new Date(x.m.ts_servidor).getTime();
+    if (!(escrita >= 0 && escrita < ventana)) return false;
+    return Math.abs(ahora - llaveMsLima_(x.f, x.h)) < ventana + 60000 || String(x.m.motivo || '').indexOf(CIERRE_NOCHE) >= 0;
+  });
+  if (recien) return 'RECIEN';
+
+  var noche = tramoNocturnoAbierto(emp, hoy, t.hora, todos, cfg, prog);
+  if (noche && noche.fecha) return 'SALIDA';
+
+  var delDia = [], conNocturna = false;
+  suyas.forEach(function (x) {
+    if (x.f !== hoy) return;
+    if (x.tipo === 'ENTRADA' && esEntradaNocturna(emp, hoy, x.h, cfg, prog)) conNocturna = true;
+    else delDia.push(x);
+  });
+  var ult = delDia[delDia.length - 1];
+  if (ult && ult.tipo === 'ENTRADA') return 'SALIDA';
+  if (esEntradaNocturna(emp, hoy, t.hora, cfg, prog)) return conNocturna ? 'COMPLETA' : 'ENTRADA';
+
+  if (!ult) {
+    // Turno que entró anoche (desde las 21:00) y sale hoy, hasta 4 horas después de su fin
+    var deAyer = suyas.filter(function (x) { return x.f === ayer; }), u = deAyer[deAyer.length - 1];
+    if (u && u.tipo === 'ENTRADA' && aMin(u.h) >= 21 * 60) {
+      var madrugada = esEntradaNocturna(emp, ayer, u.h, cfg, prog);
+      var h = horarioDe(emp, madrugada ? hoy : ayer, cfg, prog);
+      if (h && h.out && (madrugada || cruzaMedianoche(h)) && aMin(t.hora) <= aMin(h.out) + 240) return 'SALIDA';
+    }
+    return llegadaPorPermisoHoy(emp, hoy, t.hora) ? 'SALIDA' : 'ENTRADA';
+  }
+  // Lo último fue una salida: ¿queda otro tramo? (la misma regla de marcar)
+  var sig = segmentoEn(prog, emp.id, hoy, t.hora, true);
+  if (sig && aMin(t.hora) > aMin(ult.h) && aMin(sig.entrada) >= aMin(ult.h) - 60) return 'ENTRADA';
+  return 'COMPLETA';
+}
+
+/** La marca del equipo. Única puerta por la que marcar() recibe su segundo argumento. */
+function kioscoMarcar(p) {
+  var k = kioscoDe_(p);
+  if (!k) return KIOSCO_NO;
+  var cfg = leerConfig();
+  if (!controlActivo(cfg, 'controlKiosco')) return KIOSCO_APAGADO;
+  var emp = kioscoPersona_(p);
+  if (!emp) return KIOSCO_SIN_PERSONA;
+  var tipo = String(p.tipo || '').toUpperCase(), cid = String(p.cid || '');
+  var mal = { ok: false, motivo: 'pedido', error: 'No se pudo registrar. Vuelve a empezar.' };
+  if ((tipo !== 'ENTRADA' && tipo !== 'SALIDA') || !/^K[A-Za-z0-9]{10,40}$/.test(cid)) return mal;
+
+  var corto = nombreCorto(emp.nombre), todos = filasUltimas(HOJA.mar, COLS.mar, 400);
+  // El mismo toque que llega otra vez porque se perdió la respuesta: ya está guardado
+  for (var i = todos.length - 1; i >= 0; i--) {
+    if (String(todos[i].cid) !== cid) continue;
+    if (String(todos[i].emp_id) !== emp.id) return mal;
+    return { ok: true, duplicado: true, nombre: corto, tipo: String(todos[i].tipo),
+             hora: Utilities.formatDate(new Date(todos[i].ts_servidor), TZ, 'HH:mm') };
+  }
+  var toca = kioscoToca_(emp, cfg, todos);
+  if (toca !== tipo) return { ok: false, motivo: 'no_toca', toca: toca, nombre: corto, error: 'Tu marca ya cambió. Vuelve a escribir tu DNI.' };
+
+  // Fuera del candado: subir una foto tarda uno o dos segundos
+  var foto = kioscoGuardarFoto_(p.foto, emp, tipo, ahoraISO(), cfg);
+  var codigo = foto.estado === 'FALLO' ? 'KIOSCO_FOTO_FALLO' : foto.estado === 'SIN_FOTO' ? 'KIOSCO_SIN_FOTO'
+             : (String(p.oscura) === 'true' || p.oscura === true) ? 'KIOSCO_FOTO_OSCURA' : '';
+  var r = null, t = ahoraISO();
+  try {
+    r = marcar({ id: emp.id, tipo: tipo, cid: cid, gps: 'kiosco', origen: 'KIOSCO', equipo: 'Equipo fijo · ' + k.nombre },
+               { sede: String(k.sede || 'PRINCIPAL'), codigo: codigo, foto: foto.estado, fotoId: foto.id || '' });
+  } finally {
+    // No se registró (o ya estaba): la foto no tiene a qué marca pertenecer
+    if (foto.id && !(r && r.ok && !r.duplicado)) kioscoTirarFoto_(foto.id);
+  }
+  if (!r.ok) return { ok: false, motivo: r.motivo || 'error', error: r.error || 'No se pudo registrar.' };
+  return { ok: true, duplicado: !!r.duplicado, nombre: corto, tipo: String(r.marcaje.tipo),
+           hora: r.duplicado ? r.marcaje.hora : t.hora, revisar: !!codigo };
+}
+
+/* ───────────── Al marcar desde el celular ───────────── */
+
+/* El origen de un pedido que no viene del equipo. KIOSCO escrito a mano (con cualquier
+   mayúscula, tilde o espacio) o cualquier cosa que no sea una palabra simple (una
+   fórmula de la hoja que termine mostrando KIOSCO) pasa a ser una marca de celular. */
+function origenSinKiosco_(o) {
+  if (o === undefined || o === null || o === '') return o;
+  var s = sinTildes(String(o)).toUpperCase();
+  return (!/^[A-Z_]+$/.test(s) || s.replace(/_/g, '') === 'KIOSCO') ? 'APP' : o;
+}
+
+/**
+ * ¿La entrada de esta persona va en el equipo de recepción? Se llama en marcar()
+ * antes del celular y del GPS, para que un intento rechazado no vincule celulares
+ * ni mande avisos. Devuelve null (sigue como siempre), {rechazo}, {codigo} (motivo
+ * de revisión) o {nota} (día con permiso de emergencia).
+ */
+function kioscoRegla_(emp, p, cfg) {
+  if (!controlActivo(cfg, 'controlKiosco') || String(p.tipo || '').toUpperCase() === 'SALIDA') return null;
+  if (!kioscoDebe_(emp, cfg, p)) return null;
+
+  // La misma fecha y hora con las que marcar() la va a registrar
+  var t = ahoraISO(), fecha = t.fecha, hora = t.hora;
+  var diferido = (String(p.diferido) === 'true' || p.diferido === true) && !!p.fecha && !!p.hora;
+  if (diferido && String(p.fecha) <= t.fecha && String(p.fecha) >= diaDespues(t.fecha, -15)) {
+    fecha = String(p.fecha); hora = String(p.hora).slice(0, 5);
+  }
+  if (kioscoExento_(emp, fecha, hora, leerProgramacion())) return null;
+
+  var libre = kioscoLibreEn_(fecha, hora);
+  if (libre) return { nota: 'Celular permitido por ' + libre.por + ' (equipo de recepción: ' + libre.motivo + ')' };
+  if (diferido) {
+    // De antes de que empezara la regla: es una marca de las de siempre
+    var desde = '';
+    try { desde = PropertiesService.getScriptProperties().getProperty('KIOSCO_DESDE') || ''; } catch (e) { desde = ''; }
+    if (desde && fecha + ' ' + hora < desde) return null;
+    // Una marca de la cola nunca se pierde (principio de v27): se guarda por revisar
+    return { codigo: 'KIOSCO_DIFERIDO' };
+  }
+  // La programación viene de la memoria: antes de rechazar se relee la hoja, por si
+  // la jefatura acaba de ponerle un tramo desde casa (lo mismo que con el GPS).
+  try { if (kioscoExento_(emp, fecha, hora, leerProgramacionDeHoja())) return null; } catch (e) { }
+  return { rechazo: { ok: false, motivo: 'usa_kiosco',
+                      error: 'Tu entrada se marca en el equipo de recepción. Si el equipo no funciona, avisa a Administración.' } };
+}
+
+/* Presencial y con un equipo activo en su sede. Sin equipos activos no se exige a nadie. */
+function kioscoDebe_(emp, cfg, p) {
+  if (String(emp.modalidad || 'PRESENCIAL') !== 'PRESENCIAL') return false;
+  var con = kioscosActivos_().map(function (k) { return k.sede; });
+  if (!con.length) return false;
+  var suyas = sedesDe(emp, cfg).map(function (s) { return s.id; });
+  var conEquipo = suyas.filter(function (s) { return con.indexOf(s) >= 0; });
+  if (!conEquipo.length) return false;
+  if (conEquipo.length === suyas.length) return true;
+  // Va a varias sedes y alguna no tiene equipo: decide dónde está (la más cercana)
+  var u = ubicacionEnSedes(emp, cfg, p.lat, p.lng);
+  return !u.sede || con.indexOf(u.sede) >= 0;
+}
+
+function kioscoExento_(emp, fecha, hora, prog) {
+  var tramo = segmentoEn(prog, emp.id, fecha, hora, true);
+  if (tramo && tramo.modalidad === 'REMOTO') return true;
+  if (permisoAprobado(emp.id, fecha, 'CASA')) return true;
+  return leerAusencias().some(function (a) {
+    return String(a.empId) === emp.id && a.tipo === 'COMISION' && a.desde <= fecha && a.hasta >= fecha;
+  });
+}
+
+/* Al guardar Configuración con el interruptor encendido: desde cuándo rige la regla
+   (antes = ya estaba encendido) y el borrado diario de las fotos. */
+function kioscoTrasConfig_(antes) {
+  var t = ahoraISO();
+  if (!antes) { try { PropertiesService.getScriptProperties().setProperty('KIOSCO_DESDE', t.fecha + ' ' + t.hora); } catch (e) { } }
+  try { kioscoInstalarDisparador(); } catch (e) { }
+}
+
+/* ───────────── Las fotos ───────────── */
+
+/** {estado: OK | SIN_FOTO | FALLO, id}. Nunca lanza: una foto no puede tumbar una marca. */
+function kioscoGuardarFoto_(dataUrl, emp, tipo, t, cfg) {
+  var s = String(dataUrl || ''), pre = 'data:image/jpeg;base64,';
+  if (!s || s.length > KIOSCO_MAX_FOTO || s.indexOf(pre) !== 0) return { estado: 'SIN_FOTO' };
+  var bytes = null;
+  try { bytes = Utilities.base64Decode(s.slice(pre.length)); } catch (e) { bytes = null; }
+  // Los primeros bytes de todo JPEG (en Apps Script los bytes van de -128 a 127)
+  if (!bytes || bytes.length < 500 || (bytes[0] & 255) !== 255 || (bytes[1] & 255) !== 216) return { estado: 'SIN_FOTO' };
+  try {
+    // Sin nombre ni DNI en el archivo: solo el código interno de la persona
+    var nombre = t.fecha + ' ' + t.hora.replace(':', '') + ' ' + emp.id + ' ' + tipo + '.jpg';
+    var f = kioscoCarpetaDia_(t.fecha).createFile(Utilities.newBlob(bytes, 'image/jpeg', nombre));
+    return { estado: 'OK', id: f.getId() };
+  } catch (e) {
+    kioscoAvisoFoto_(cfg, emp, String((e && e.message) || e).slice(0, 160));
+    return { estado: 'FALLO' };
+  }
+}
+
+/* Un solo aviso por hora: si Drive cae a las 9 fallan todas las fotos a la vez. */
+function kioscoAvisoFoto_(cfg, emp, error) {
+  try {
+    var c = CacheService.getScriptCache();
+    if (c.get('kiosco_foto_aviso')) return;
+    c.put('kiosco_foto_aviso', '1', 3600);
+    var envio = avisarPorCorreo(cfg, 'Las fotos del equipo de recepción no se están guardando',
+      'Google Drive no guardó la foto de una marca. Las marcas SÍ se registran y quedan por revisar.\n\nDetalle: ' + error);
+    registrarAlerta('KIOSCO · FOTO SIN GUARDAR', emp, 'Drive no guardó la foto (' + error + '). La marca se registró por revisar.', {}, envio);
+  } catch (e) { }
+}
+
+function kioscoTirarFoto_(id) { try { DriveApp.getFileById(id).setTrashed(true); } catch (e) { } }
+
+/* La carpeta raíz. Se recuerda por su id y NO se busca por nombre: la copia de
+   prueba puede vivir en la misma cuenta, y por el nombre escribiría en la otra. */
+function kioscoCarpeta_() {
+  var pr = PropertiesService.getScriptProperties(), id = pr.getProperty('KIOSCO_CARPETA');
+  if (id) { try { var c = DriveApp.getFolderById(id); if (!c.isTrashed()) return c; } catch (e) { /* la borraron */ } }
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var otra = pr.getProperty('KIOSCO_CARPETA');
+    if (otra && otra !== id) return DriveApp.getFolderById(otra);
+    var nueva = DriveApp.createFolder('Asistencia · Fotos del equipo de recepción (' + libro().getName() + ')');
+    if (!kioscoPrivada_(nueva)) { try { nueva.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.EDIT); } catch (e) { } }
+    if (!kioscoPrivada_(nueva)) { nueva.setTrashed(true); throw new Error('la carpeta de fotos no quedó privada'); }
+    pr.setProperty('KIOSCO_CARPETA', nueva.getId());
+    return nueva;
+  } finally { lock.releaseLock(); }
+}
+function kioscoPrivada_(c) { return String(c.getSharingAccess()) === String(DriveApp.Access.PRIVATE); }
+
+/* Una subcarpeta por día: borrar un día es una sola operación. Si dos marcas a la
+   vez crean dos del mismo día no pasa nada, el borrado las recorre todas. */
+function kioscoCarpetaDia_(fecha) {
+  var raiz = kioscoCarpeta_(), pr = PropertiesService.getScriptProperties(), d = null;
+  try { d = JSON.parse(pr.getProperty('KIOSCO_DIA') || 'null'); } catch (e) { d = null; }
+  if (d && d.fecha === fecha && d.raiz === raiz.getId()) {
+    try { var c = DriveApp.getFolderById(d.id); if (!c.isTrashed()) return c; } catch (e) { }
+  }
+  var ya = raiz.getFoldersByName(fecha), dia = ya.hasNext() ? ya.next() : raiz.createFolder(fecha);
+  pr.setProperty('KIOSCO_DIA', JSON.stringify({ fecha: fecha, id: dia.getId(), raiz: raiz.getId() }));
+  return dia;
+}
+
+/** Administración pide ver la foto de una marca: por el id de la marca, nunca por el del archivo. */
+function kioscoFoto(p) {
+  var id = String(p.id || ''), m = marcasRecientes(6000).filas.filter(function (x) { return String(x.id) === id; })[0];
+  if (!id || !m || String(m.origen) !== 'KIOSCO') return { ok: false, error: 'Esa marca no es del equipo de recepción.' };
+  if (!m.foto_id) return { ok: false, motivo: 'sin_foto', error: 'Esta marca se guardó sin foto.' };
+  try {
+    var f = DriveApp.getFileById(String(m.foto_id));
+    if (f.isTrashed() || fechaTexto(m.fecha) < diaDespues(ahoraISO().fecha, -KIOSCO_DIAS_FOTO)) throw new Error('borrada');
+    return { ok: true, foto: 'data:image/jpeg;base64,' + Utilities.base64Encode(f.getBlob().getBytes()) };
+  } catch (e) {
+    return { ok: false, motivo: 'sin_foto', error: 'La foto ya no está: se borran a los ' + KIOSCO_DIAS_FOTO + ' días.' };
+  }
+}
+
+function kioscoHayDisparador_() {
+  try { return ScriptApp.getProjectTriggers().some(function (t) { return t.getHandlerFunction() === 'kioscoBorrarFotos'; }); }
+  catch (e) { return false; }
+}
+/** Se instala solo al activar un equipo o encender el interruptor; también se puede ejecutar a mano. */
+function kioscoInstalarDisparador() {
+  if (kioscoHayDisparador_()) return { ok: true, creado: false };
+  ScriptApp.newTrigger('kioscoBorrarFotos').timeBased().everyDays(1).atHour(3).create();
+  return { ok: true, creado: true };
+}
+
+/**
+ * Cada madrugada: a la papelera los días con más de KIOSCO_DIAS_FOTO (Google vacía
+ * la papelera a los 30 días). Funciona también con el interruptor apagado: lo ya
+ * tomado se tiene que borrar igual. De paso comprueba que nadie compartió la carpeta.
+ */
+function kioscoBorrarFotos() {
+  var pr = PropertiesService.getScriptProperties(), id = pr.getProperty('KIOSCO_CARPETA');
+  if (!id) return { ok: true, borrados: 0 };
+  var t = ahoraISO(), corte = diaDespues(t.fecha, -KIOSCO_DIAS_FOTO), n = 0, problema = '', t0 = new Date().getTime();
+  try {
+    var raiz = DriveApp.getFolderById(id), viejas = [], dias = raiz.getFolders();
+    while (dias.hasNext()) {
+      var d = dias.next(), f = String(d.getName());
+      if (/^\d{4}-\d{2}-\d{2}$/.test(f) && f < corte && !d.isTrashed()) viejas.push(d);
+    }
+    for (var i = 0; i < viejas.length; i++) {
+      if (new Date().getTime() - t0 > 240000) break;      // sigue mañana: Apps Script corta a los 6 min
+      viejas[i].setTrashed(true); n++;
+    }
+    if (!kioscoPrivada_(raiz) || raiz.getEditors().length || raiz.getViewers().length) {
+      problema = 'La carpeta de fotos está compartida con alguien. Debe ser privada: quita el acceso en Google Drive.';
+    }
+  } catch (e) {
+    problema = 'No se pudieron borrar las fotos de más de ' + KIOSCO_DIAS_FOTO + ' días: ' + String((e && e.message) || e).slice(0, 160);
+  }
+  pr.setProperty('KIOSCO_PURGA', JSON.stringify({ el: t.fecha + ' ' + t.hora, dias: n, problema: problema }));
+  if (problema) {
+    var envio = avisarPorCorreo(leerConfig(), 'Revisar las fotos del equipo de recepción', problema);
+    registrarAlerta('KIOSCO · FOTOS', null, problema, {}, envio);
+  }
+  return { ok: !problema, borrados: n, problema: problema };
 }
