@@ -14,8 +14,10 @@
 // tocarlas abre la app. Si no carga (sin internet al instalar), la app sigue igual.
 try { importScripts('https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.sw.js'); } catch (e) { }
 
-var CACHE = 'asistencia-v1';
-var ARCHIVOS = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
+// v2: al estrenarse borra la anterior, donde cada comprobación de versión había ido
+// dejando una copia entera de la app.
+var CACHE = 'asistencia-v2';
+var ARCHIVOS = ['./index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', function (e) {
   e.waitUntil(
@@ -44,6 +46,11 @@ self.addEventListener('fetch', function (e) {
   if (url.indexOf('script.google.com') >= 0 || url.indexOf('googleusercontent.com') >= 0) return;
   if (url.indexOf('onesignal.com') >= 0) return;
   if (e.request.method !== 'GET') return;
+  // La comprobación de versión nueva no deja copia. No basta con mirar 'no-store': no siempre llega hasta aquí
+  var pagina = e.request.mode === 'navigate';
+  if (e.request.cache === 'no-store' || (!pagina && /[?&]v=\d+$/.test(url))) return;
+  // La app es una sola página: una sola copia, aunque se abra con ?v= o ?appId= en la dirección
+  var clave = pagina ? './index.html' : e.request;
 
   // Para la app: primero la red, y si falla, lo guardado.
   // Así una versión nueva llega sola en cuanto haya internet.
@@ -52,14 +59,13 @@ self.addEventListener('fetch', function (e) {
       .then(function (r) {
         if (r && r.status === 200 && r.type === 'basic') {
           var copia = r.clone();
-          caches.open(CACHE).then(function (c) { c.put(e.request, copia); });
+          caches.open(CACHE).then(function (c) { c.put(clave, copia); });
         }
         return r;
       })
       .catch(function () {
-        return caches.match(e.request).then(function (c) {
-          return c || caches.match('./index.html');
-        });
+        // A un archivo suelto (xlsx.js) que no está guardado no se le contesta con la página
+        return caches.match(clave).then(function (c) { return c || Response.error(); });
       })
   );
 });
