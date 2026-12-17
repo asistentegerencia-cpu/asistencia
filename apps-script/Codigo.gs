@@ -280,7 +280,8 @@ function enrutar(p) {
     // 30: el tren de mejoras (salida pasada la medianoche, controles de marcas del
     // paquete 27, GPS, panel, huella, incidencias) sobre los arreglos urgentes que
     // se publicaron como 27. 28 y 29 ya se usaron en el servidor de prueba.
-    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 30, ultimoCalentar: ultimoCalentar(),
+    // 31: permiso «Gestión externa» (controlGestion, apagado de fábrica).
+    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 31, ultimoCalentar: ultimoCalentar(),
                                  hora: ahoraISO().hora, fecha: ahoraISO().fecha };
     case 'arranque':    rol = rolDe(p);
                         return arranque(rol === 'servicio' ? '' : rol, p);
@@ -1447,7 +1448,7 @@ function guardarProgramacion(p) {
    ══════════════════════════════════════════════════════════════ */
 
 var TIPOS_PERMISO = ['TARDANZA', 'SALIDA_ANTES', 'DIA', 'CASA', 'JORNADA', 'SALIDA_OLVIDO', 'ENTRADA_FALLIDA',
-                     'ENTRADA_OLVIDO'];
+                     'ENTRADA_OLVIDO', 'GESTION'];
 
 function leerPermisosDeHoja() {
   var out;
@@ -1468,6 +1469,8 @@ function leerPermisosDeHoja() {
     // v27: solo si se pidió sin la anticipación exigida (las filas viejas no lo traen)
     if (String(f.sin_aviso || '').toUpperCase() === 'SI') { o.sinAviso = true; o.diasAviso = Number(f.dias_aviso) || 0; }
     if (f.constancia_celular) o.constancia = String(f.constancia_celular);
+    // Gestión externa pedida por adelantado: no escribe marca, habilita la de ese día
+    if (o.tipo === 'GESTION' && gestionAdelantada(f.ts_servidor, o.fecha, o.hora)) o.porMarcar = true;
     // Incidencias: solo los campos compactos y solo en las filas que los tienen. La
     // ubicación, el celular y la evidencia no entran aquí: esto va a la memoria
     // compartida (100 KB) y a «mios», que abre con solo el DNI.
@@ -1505,7 +1508,9 @@ function pedirPermiso(p) {
   if (!emp.activo) return { ok: false, motivo: 'inactivo', error: 'Ese colaborador ya no está activo.' };
 
   var tipo = String(p.tipo || '').toUpperCase();
-  if (TIPOS_PERMISO.indexOf(tipo) < 0) return { ok: false, error: 'Tipo de permiso no válido.' };
+  if (TIPOS_PERMISO.indexOf(tipo) < 0 || (tipo === 'GESTION' && !controlActivo(leerConfig(), 'controlGestion'))) {
+    return { ok: false, error: 'Tipo de permiso no válido.' };
+  }
 
   var fecha = fechaTexto(p.fecha || '');
   var hoy = ahoraISO().fecha;
@@ -1525,7 +1530,7 @@ function pedirPermiso(p) {
     }
   }
   var haciaAtras = (tipo === 'JORNADA' || tipo === 'SALIDA_OLVIDO' || tipo === 'ENTRADA_FALLIDA' ||
-                    tipo === 'ENTRADA_OLVIDO');
+                    tipo === 'ENTRADA_OLVIDO' || tipo === 'GESTION');
   if (!haciaAtras && !esMedico && fecha < hoy) {
     return { ok: false, motivo: 'fecha_pasada',
              error: 'No se puede pedir un permiso para un día que ya pasó. Habla con Administración.' };
@@ -1558,7 +1563,13 @@ function pedirPermiso(p) {
     });
     if (yaPedida) return { ok: false, error: 'Ya registraste tu llegada de hoy. Ahora puedes marcar tu salida.' };
   }
-  var constancia = tipo === 'ENTRADA_FALLIDA' ? constanciaCelular(emp, p) : '';
+  // Gestión externa (controlGestion): hora, lugar y motivo se validan juntos
+  var gestion = tipo === 'GESTION' ? validarGestion(emp, fecha, p, hoy) : null;
+  if (gestion && gestion.error) return { ok: false, motivo: gestion.motivo || '', error: gestion.error };
+  if (gestion) { p.hora = gestion.hora; p.horaFin = ''; p.motivo = gestion.texto; }
+  var constancia = tipo === 'ENTRADA_FALLIDA' ? constanciaCelular(emp, p) : gestion ? constanciaGestion(emp, p) : '';
+  // La ubicación de una gestión se ve solo en el panel: a los correos va solo de quién es el celular
+  var constanciaCorreo = gestion ? constancia.split(' · ')[0] : constancia;
   if (tipo === 'JORNADA') {
     if (fecha > hoy) return { ok: false, error: 'Solo se puede registrar una jornada ya trabajada.' };
     var tope = new Date(new Date(hoy + 'T12:00:00').getTime() - 7 * 86400000);
@@ -1647,7 +1658,7 @@ function pedirPermiso(p) {
     // duplicados de quien toca el botón dos veces y administración no sabe cuál resolver.
     // (Incidencias: con la hoja recién leída. La memoria se leyó antes del candado
     // y no ve lo que otro pedido escribió mientras este esperaba.)
-    var perLock = inc ? leerPermisosDeHoja() : null;
+    var perLock = (inc || gestion) ? leerPermisosDeHoja() : null;
     var yaHay = (perLock || leerPermisos()).filter(function (x) {
       return String(x.empId) === emp.id && x.fecha === fecha &&
              x.tipo === tipo && x.estado === 'PENDIENTE';
@@ -1655,6 +1666,14 @@ function pedirPermiso(p) {
     if (yaHay.length) {
       return { ok: true, duplicado: true, permiso: sinConstancia(yaHay[0]),
                aviso: 'Ya tienes una solicitud pendiente para ese día.' };
+    }
+    if (gestion && gestion.porMarcar) {
+      var yaAprobada = perLock.filter(function (x) {
+        return String(x.empId) === emp.id && x.tipo === 'GESTION' && x.fecha === fecha && x.hora === gestion.hora &&
+               x.porMarcar && x.estado === 'APROBADO';
+      })[0];
+      if (yaAprobada) return { ok: true, duplicado: true, permiso: sinConstancia(yaAprobada),
+                               aviso: 'Ya tienes aprobada esa gestión: ese día marca tu entrada desde donde estés.' };
     }
     if (inc && tipo === 'ENTRADA_FALLIDA' && perLock.some(function (x) {
       return String(x.empId) === emp.id && x.tipo === 'ENTRADA_FALLIDA' && x.fecha === fecha && x.estado !== 'RECHAZADO';
@@ -1671,7 +1690,8 @@ function pedirPermiso(p) {
     var envCopia = conCopia ? envioCopia(plan) : null;
     var id = 'P' + new Date().getTime() + Math.floor(Math.random() * 900 + 100);
     anexar(h, HOJA.per, COLS.per, mezclar(colsDeInc, {
-      ts_servidor: new Date(), id: id, emp_id: emp.id, nombre: emp.nombre, tipo: tipo,
+      // En una gestión, el momento del pedido decide si se adelantó (gestionAdelantada)
+      ts_servidor: gestion ? gestion.pedida : new Date(), id: id, emp_id: emp.id, nombre: emp.nombre, tipo: tipo,
       fecha: "'" + fecha, hora: "'" + horaTexto(p.hora || ''),
       hora_fin: "'" + horaTexto(p.horaFin || ''), motivo: motivo,
       estado: 'PENDIENTE', resuelto_por: '', resuelto_el: '', comentario: '',
@@ -1690,14 +1710,14 @@ function pedirPermiso(p) {
           llegada: llegada.fecha + ' ' + llegada.hora, motivo: motivo,
           senales: senalesIncidencia(inc, casa), tope: inc ? inc.topeTexto : '',
           topeQue: inc ? inc.topeQue : '',
-          constancia: constancia, falloAdjunto: falloAdjunto,
+          constancia: constanciaCorreo, falloAdjunto: falloAdjunto,
           estadoTexto: inc && inc.previa
             ? 'Requiere aprobación previa (' + inc.motivos.join(', ') + '): ' +
               (tipo === 'ENTRADA_FALLIDA' ? 'la llegada no cuenta hasta que se apruebe.' : 'no tiene efecto hasta que se apruebe.')
             : inc && inc.memorandum === 'CORRESPONDE' ? 'Corresponde memorándum: ' + inc.n + ' olvidos de salida ' + inc.periodo +
               ' (días ' + listaDias(inc.dias) + ').'
             : inc && inc.memorandum === 'NO_APLICA' ? 'Pasó el tope de olvidos de salida, pero no está en planilla: el memorándum no aplica.'
-            : '' });
+            : gestion ? gestion.efecto : '' });
         if (res.cambio) anotarPermiso(id, { copias: res.texto });
         if (/^falló/.test(res.texto)) {
           registrarAlerta('COPIA DE SOLICITUD FALLÓ', emp, 'La copia de la solicitud del ' + fecha + ' no llegó a todos: ' +
@@ -1715,16 +1735,19 @@ function pedirPermiso(p) {
 
     // Un pedido de varios días llega como una solicitud por día: se avisa solo con la primera.
     if (String(p.sinCorreo) !== 'true') correos.push(avisarPorCorreo.bind(null, leerConfig(), 'Nueva solicitud de permiso',
-      (constancia && constancia.indexOf('ALERTA') === 0 ? constancia + '\n\n' : '') +
+      (constanciaCorreo && constanciaCorreo.indexOf('ALERTA') === 0 ? constanciaCorreo + '\n\n' : '') +
       emp.nombre + ' solicitó un permiso.\n\n' +
-      'Tipo: ' + tipo + '\nFecha: ' + fecha + (p.hora ? '\nHora: ' + p.hora : '') + '\n' +
-      'Motivo: ' + motivo + '\n' +
+      'Tipo: ' + (gestion ? 'Gestión externa' : tipo) + '\nFecha: ' + fecha + (p.hora ? '\nHora: ' + p.hora : '') + '\n' +
+      'Motivo: ' + (gestion ? textoSeguro(motivo) : motivo) + '\n' +
+      (gestion ? gestion.efecto + '\n' : '') +
       (falloAdjunto ? 'Certificado: no se pudo guardar la foto (' + falloAdjunto + '). Pídesela a la persona.\n' : '') +
-      (constancia ? 'Celular: ' + constancia + '\n' : '') + '\n' +
+      (constanciaCorreo ? 'Celular: ' + constanciaCorreo + '\n' : '') + '\n' +
       'Apruébalo o recházalo en el panel, pestaña Permisos.'));
 
     // Y a su jefe de área, que es quien da el primer visto bueno.
-    if (String(p.sinCorreo) !== 'true') correos.push(avisarJefes.bind(null, emp, tipo, fecha, motivo));
+    if (String(p.sinCorreo) !== 'true') correos.push(gestion
+      ? avisarJefes.bind(null, emp, 'Gestión externa', fecha, textoSeguro(motivo))
+      : avisarJefes.bind(null, emp, tipo, fecha, motivo));
     }
 
     // Incidencias (B6): pasado el tope de olvidos de salida, correo aparte de
@@ -1756,6 +1779,7 @@ function pedirPermiso(p) {
                     fecha: fecha, motivo: motivo, estado: 'PENDIENTE',
                     hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
                     adjunto: adjuntoUrl };
+    if (gestion && gestion.porMarcar) permiso.porMarcar = true;
     if (inc) {
       if (inc.memorandum) permiso.memorandum = inc.memorandum;
       // Los mismos campos compactos que leerPermisos (nunca ubicación ni celular)
@@ -1768,7 +1792,8 @@ function pedirPermiso(p) {
     var resp = { ok: true, permiso: permiso,
                  aviso: inc && inc.previa ? avisoPrevia(inc, tipo, horaTexto(p.hora || ''))
                       : inc && inc.codigo === 'OLVIDO_SALIDA' ? avisoOlvidoSalida(inc)
-                      : casa && casa.sinAviso ? casa.aviso : undefined };
+                      : casa && casa.sinAviso ? casa.aviso
+                      : gestion ? gestion.aviso : undefined };
     if (falloAdjunto) resp.avisoAdjunto = 'Tu solicitud quedó registrada, pero la foto del certificado no se pudo guardar. ' +
                                           'Envíasela a Administración.';
     return resp;
@@ -1833,7 +1858,7 @@ function constanciaCelular(emp, p) {
  * distinga de un marcaje hecho por la persona en el momento. No se pisa lo que
  * ya exista: si ese día ya tenía entrada, se respeta la que hay.
  */
-function registrarJornada(empId, fecha, entrada, salida, motivo, quien, notaFija, usuario) {
+function registrarJornada(empId, fecha, entrada, salida, motivo, quien, notaFija, usuario, origen) {
   if (!empId || !fecha || (!entrada && !salida)) return 0;
   var emps = leerPersonal();
   var emp = null;
@@ -1885,7 +1910,7 @@ function registrarJornada(empId, fecha, entrada, salida, motivo, quien, notaFija
       id: 'M' + new Date().getTime() + Math.floor(Math.random() * 900 + 100),
       cid: '', emp_id: emp.id, dni: "'" + (emp.dni || ''), nombre: emp.nombre,
       area: emp.area, proyecto: emp.proyecto, fecha: "'" + fecha, hora: "'" + hora,
-      tipo: tipo, origen: 'MANUAL', estado: ev.estado,
+      tipo: tipo, origen: origen || 'MANUAL', estado: ev.estado,
       tardanza: ev.tardanza || 0, anticipada: ev.anticipada || 0,
       lat: '', lng: '', dist: '', fuera_zona: 'NO', gps: '',
       motivo: nota, registrado_por: quien, dispositivo: '', equipo: '',
@@ -1903,7 +1928,7 @@ function registrarJornada(empId, fecha, entrada, salida, motivo, quien, notaFija
 function entradasDelDia(empId, fecha) {
   var h = hoja(HOJA.mar, COLS.mar);
   var total = h.getLastRow();
-  if (total < 2) return { h: h, cab: cabDe(HOJA.mar, COLS.mar), filas: [] };
+  if (total < 2) return { h: h, cab: cabDe(HOJA.mar, COLS.mar), filas: [], salidas: [] };
   var ancho = anchoSeguro(h, COLS.mar.length);
   var cab = h.getRange(1, 1, 1, ancho).getValues()[0];
   var desde = Math.max(2, total - 2000 + 1);
@@ -1951,7 +1976,7 @@ function validarEntradaOlvido(emp, fecha, hora, hoy) {
  * se sepa qué se corrigió. Si no hay, se escribe una entrada nueva. El origen
  * queda CORREGIDO, así el reporte la distingue de una marcada en el momento.
  */
-function corregirEntrada(empId, fecha, hora, motivo, quien, usuario) {
+function corregirEntrada(empId, fecha, hora, motivo, quien, usuario, gestion) {
   if (!empId || !fecha || !hora) return 0;
   if (usuario) asegurarColumnas(HOJA.mar, colsV27('mar'));
   var d = entradasDelDia(empId, fecha);
@@ -1969,8 +1994,8 @@ function corregirEntrada(empId, fecha, hora, motivo, quien, usuario) {
   poner('hora', "'" + hora);
   poner('estado', ev.estado);
   poner('tardanza', ev.tardanza || 0);
-  poner('origen', 'CORREGIDO');
-  poner('motivo', 'Entrada olvidada (marcó ' + f.hora + '), corrección aprobada' + obs);
+  poner('origen', gestion ? 'GESTION' : 'CORREGIDO');
+  poner('motivo', gestion ? notaGestion(motivo, f.hora) : 'Entrada olvidada (marcó ' + f.hora + '), corrección aprobada' + obs);
   poner('registrado_por', quien);
   if (usuario) poner('autor_usuario', usuario);
   return 1;
@@ -2080,6 +2105,12 @@ function resolverPermiso(p) {
           { id: String(datos[i][cEmp]), nombre: String(datos[i][cNom] || '') },
           String(datos[i][cab.indexOf('visto_jefe')] || ''));
         if (bloqueo) return { ok: false, motivo: 'no_autorizado', error: bloqueo };
+        var tipoP = String(datos[i][cTipo]);
+        // Gestión externa: una segunda aprobación (doble toque, o dos paneles a la vez)
+        // no vuelve a escribir la marca ni a mandar el correo
+        if (tipoP === 'GESTION' && decision === 'APROBADO' && String(datos[i][cEstado]) === 'APROBADO') {
+          return { ok: true, id: id, estado: decision, marcajesCreados: 0, yaAprobado: true, aviso: 'Ya estaba aprobada.' };
+        }
         h.getRange(i + 1, cEstado + 1).setValue(decision);
         h.getRange(i + 1, cPor + 1).setValue(String(p.resueltoPor || 'Administración'));
         h.getRange(i + 1, cEl + 1).setValue("'" + ahoraISO().fecha);
@@ -2116,15 +2147,25 @@ function resolverPermiso(p) {
             '', horaTexto(datos[i][cHora]),
             String(datos[i][cMot] || ''), String(p.resueltoPor || 'Administración'), '', usu);
         }
+        // La gestión externa: si la hora ya había pasado al pedirla se escribe la entrada;
+        // si se pidió por adelantado, no: ese día la marca la persona desde donde esté
+        var ges = null;
+        if (decision === 'APROBADO' && tipoP === 'GESTION') {
+          ges = aprobarGestion(String(datos[i][cEmp]), fechaTexto(datos[i][cFecha]), horaTexto(datos[i][cHora]),
+            String(datos[i][cMot] || ''), String(p.resueltoPor || 'Administración'), usu, datos[i][cab.indexOf('ts_servidor')]);
+          creados = ges.creados;
+        }
         // La persona se entera por correo de la respuesta, con el comentario.
         // Un pedido de varios días se resuelve día por día: el panel pide el aviso solo una vez.
         var avisado = '';
         if (String(p.sinCorreo) !== 'true') {
           avisado = avisarAlColaborador(String(datos[i][cEmp]), decision, String(datos[i][cTipo]),
             fechaTexto(datos[i][cFecha]), String(datos[i][cMot] || ''), String(p.comentario || ''),
-            String(p.resueltoPor || 'Administración'));
+            String(p.resueltoPor || 'Administración'), ges ? ges.paraLaPersona : '');
         }
-        return { ok: true, id: id, estado: decision, marcajesCreados: creados, avisado: avisado };
+        var resp = { ok: true, id: id, estado: decision, marcajesCreados: creados, avisado: avisado };
+        if (ges) resp.aviso = ges.aviso;
+        return resp;
       }
     }
     return { ok: false, error: 'No se encontró ese permiso.' };
@@ -2132,15 +2173,19 @@ function resolverPermiso(p) {
 }
 
 /** Correo al colaborador con la respuesta a su permiso. Nunca interrumpe nada si falla. */
-function avisarAlColaborador(empId, decision, tipo, fecha, motivo, comentario, quien) {
+function avisarAlColaborador(empId, decision, tipo, fecha, motivo, comentario, quien, nota) {
   var emp = null, emps = leerPersonal();
   for (var i = 0; i < emps.length; i++) if (emps[i].id === String(empId)) emp = emps[i];
   if (!emp || !emp.email || emp.email.indexOf('@') < 0) return 'sin correo';
   var NOMBRES = { TARDANZA: 'Llegar tarde', SALIDA_ANTES: 'Salir antes', DIA: 'Día de permiso',
                   CASA: 'Trabajar desde casa', JORNADA: 'Trabajé y no marqué',
                   SALIDA_OLVIDO: 'Olvidé marcar mi salida', ENTRADA_FALLIDA: 'No pude marcar mi entrada',
-                  ENTRADA_OLVIDO: 'Olvidé marcar mi entrada' };
+                  ENTRADA_OLVIDO: 'Olvidé marcar mi entrada', GESTION: 'Gestión externa' };
   var que = NOMBRES[tipo] || tipo;
+  if (tipo === 'GESTION') {
+    que = (motivo.match(/^\[([^\]]+)\]/) || [])[1] || que;        // con el lugar
+    motivo = textoSeguro(motivo);
+  }
   if (motivo.indexOf('[Vacaciones]') === 0) que = 'Vacaciones';
   if (motivo.indexOf('[Descanso médico]') === 0) que = 'Descanso médico';
   try {
@@ -2150,6 +2195,7 @@ function avisarAlColaborador(empId, decision, tipo, fecha, motivo, comentario, q
       body: 'Hola ' + emp.nombre.split(' ')[0] + ',\n\n' +
             'Tu solicitud de «' + que + '» para el ' + fecha + ' fue ' +
             (decision === 'APROBADO' ? 'APROBADA' : 'RECHAZADA') + ' por ' + quien + '.\n' +
+            (nota ? '\n' + nota + '\n' : '') +
             (comentario ? '\nComentario: ' + comentario + '\n' : '') +
             '\nMotivo que indicaste: ' + motivo.replace(/^\[[^\]]+\]\s*/, '') + '\n\n' +
             '—\nAviso automático del control de asistencia.'
@@ -2512,6 +2558,11 @@ function jefePermisos(p) {
   var hace30 = diaDespues(hoy, -30);
   var mios = leerPermisos().filter(function (x) {
     return x.empId !== a.emp.id && a.jefe.areas.indexOf(areaDe[x.empId]) >= 0;
+  }).map(function (x) {
+    if (x.tipo !== 'GESTION') return x;
+    var y = sinConstancia(x);                                   // su ubicación se ve solo en el panel
+    if (/^ALERTA/.test(x.constancia || '')) y.otroCelular = true;   // pero que no la pidió desde el suyo, sí
+    return y;
   });
   return {
     ok: true, jefe: { nombre: a.emp.nombre, areas: a.jefe.areas },
@@ -3266,6 +3317,7 @@ function marcar(p) {
         !(String(p.tipo || '').toUpperCase() === 'SALIDA' && !!p.fecha && String(p.fecha) < t.fecha)) {
       p.origen = 'APP';
     }
+    if (p.origen === 'GESTION') p.origen = 'APP';                 // ese origen solo lo escribe el servidor al aprobar
     var conFechaPropia = (p.origen === 'MANUAL' || p.origen === 'DECLARADO' || diferido);
     if (!conFechaPropia) { fecha = t.fecha; hora = t.hora; }
     if (conFechaPropia && fecha > t.fecha) {                                        // nunca al futuro
@@ -3373,7 +3425,21 @@ function marcar(p) {
         vaAValidarGps = false;
       }
     }
-    if (vaAValidarGps && !permisoCasa) {
+    // Gestión externa aprobada por adelantado (controlGestion): abre esa entrada desde
+    // donde esté. Se guarda igual la ubicación y la distancia. Apagado, siempre null.
+    // Una marca de la cola (sin señal) trae la hora del celular: si es de más tarde que
+    // ahora vale la de llegada, y siempre queda por revisar, porque aquí no hay ubicación
+    // de la oficina que la respalde.
+    var horaGes = diferido && fecha === t.fecha && aMin(String(hora).slice(0, 5)) > aMin(t.hora) + 2 ? t.hora : hora;
+    var gestion = vaAValidarGps && !permisoCasa && (sinCoords || fueraZona)
+      ? gestionParaMarcar(cfg, emp, fecha, horaGes, marTodos()) : null;
+    if (gestion && diferido) {
+      if (horaGes !== hora) { hora = horaGes; ev = evaluarEntrada(emp, fecha, hora, cfg, prog); }
+      if (retrasoMin === '') retrasoMin = minutosDeRetraso(fecha, hora, t);
+      revision.push('DIFERIDO_GESTION');
+      hMar = asegurarColumnas(HOJA.mar, llave ? colsLlaveMar() : colsV27('mar'));
+    }
+    if (vaAValidarGps && !permisoCasa && !gestion) {
       if (sinCoords) {
         registrarBloqueoServidor(emp, cfg, p, 'sin_ubicacion', tipo, null, diferido);
         return { ok: false, motivo: 'sin_ubicacion',
@@ -3485,7 +3551,7 @@ function marcar(p) {
       // Quien registró su llegada porque no pudo marcarla puede marcar la salida
       // aunque todavía nadie la haya aprobado.
       if (!tieneEntrada) tieneEntrada = leerPermisos().some(function (x) {
-        return String(x.empId) === emp.id && (x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') &&
+        return String(x.empId) === emp.id && esLlegadaPorPermiso(x) &&
                x.fecha === fecha && x.estado !== 'RECHAZADO';
       });
       if (!tieneEntrada) return { ok: false, error: 'No hay una entrada registrada hoy.', motivo: 'sin_entrada' };
@@ -3522,10 +3588,10 @@ function marcar(p) {
       dist: dist, fuera_zona: fueraZona ? 'SI' : 'NO', gps: p.gps || '',
       // El texto del cierre de la noche (motivoDeFila) va también en la marca que
       // queda por revisar: sin él, un segundo toque de esa salida no se reconocería.
-      motivo: autorManual ? autorManual.motivo
+      motivo: conGestion(gestion, autorManual ? autorManual.motivo
             : revision.length ? (function (base) { return (base ? base + ' · ' : '') + textoRevision(revision, retrasoMin); })
                                 (motivoDeFila(String(p.motivo || ''), motivoCierre, false))
-            : motivoDeFila(String(p.motivo || ''), motivoCierre, diferido),
+            : motivoDeFila(String(p.motivo || ''), motivoCierre, diferido)),
       registrado_por: autorManual ? autorManual.nombre : (p.registradoPor || ''),
       dispositivo: p.deviceId || '', equipo: p.equipo || '',
       sede: ubic.sede || '',
@@ -3903,6 +3969,7 @@ function guardarConfig(p) {
      controlCasa       · trabajo desde casa con anticipación, aprobado por lista
      controlDiferidos  · marcas enviadas con retraso: las sospechosas, por revisar
      servicioN8n       · el usuario de servicio de n8n (rol 'servicio')
+     controlGestion    · permiso «Gestión externa» (notaría, banco, trámite): ver su sección
    ══════════════════════════════════════════════════════════════ */
 
 var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'controlDiferidos', 'servicioN8n',
@@ -3918,10 +3985,12 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       'incidenciaVentana', 'incidenciaCuentaRechazadas', 'incidenciaDistMax', 'olvidoSalidaTope',
                       'memorandumModo', 'copiaSolicitudes', 'copiaTipos', 'copiaJefe', 'copiaAlertas', 'evidenciaExigida',
                       'evidenciaPlazoH', 'evidenciaLectores', 'evidenciaDias', 'casaAvisoModo',
-                      'casaHorasAnticipacion', 'tramoMargenMin'];
+                      'casaHorasAnticipacion', 'tramoMargenMin',
+                      // Permiso «Gestión externa» y quién lo aprueba (vacía: quien aprueba permisos)
+                      'controlGestion', 'gestionAprobadores'];
 // Las que nombran usuarios o correos: no viajan a los celulares
 var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia', 'llaveAprobadores',
-                               'copiaSolicitudes', 'evidenciaLectores'];
+                               'copiaSolicitudes', 'evidenciaLectores', 'gestionAprobadores'];
 
 function controlActivo(cfg, k) {
   var v = String(cfg && cfg[k] != null ? cfg[k] : '').trim().toLowerCase();
@@ -4117,15 +4186,24 @@ function tieneJefe(emp) {
 function controlResolver(cfg, p, tipo, decision, emp, vistoJefe) {
   var ctlMan = controlActivo(cfg, 'controlManuales') && TIPOS_CON_MARCA.indexOf(tipo) >= 0 && decision === 'APROBADO';
   var ctlCasa = controlActivo(cfg, 'controlCasa') && tipo === 'CASA';
-  var vinculo = decision === 'APROBADO' && algunControl(cfg);
-  if (!ctlMan && !ctlCasa && !vinculo) return '';
+  var ctlGes = controlActivo(cfg, 'controlGestion') && tipo === 'GESTION';
+  var vinculo = decision === 'APROBADO' && (algunControl(cfg) || ctlGes);
+  if (!ctlMan && !ctlCasa && !ctlGes && !vinculo) return '';
   var x = quienPide(p);
   if (!x) return 'Para resolver este permiso entra al panel con tu usuario.';
   if (vinculo && !x.empId) return MSG_SIN_VINCULO;
-  if (!ctlMan && !ctlCasa) return mismaPersona(x, emp) ? 'No puedes resolver tu propio permiso. Lo tiene que resolver otra persona.' : '';
+  if (!ctlMan && !ctlCasa && !ctlGes) return mismaPersona(x, emp) ? 'No puedes resolver tu propio permiso. Lo tiene que resolver otra persona.' : '';
   if (mismaPersona(x, emp)) return 'No puedes resolver tu propio permiso. Lo tiene que resolver otra persona.';
   if (ctlMan && !autorizadoPorLista(cfg, 'manualUsuarios', x, emp, esAdministrador)) {
     return 'Aprobar este permiso escribe marcas en la asistencia, y eso solo lo hace quien carga las marcas manuales.';
+  }
+  if (ctlGes) {
+    // Sin lista (ver listaDeGestion), los mismos que hoy aprueban permisos (la jefatura, solo los
+    // de su gente: eso lo mira puedeResolver). Con lista, la jefatura todavía puede rechazar.
+    var jefeRechazaG = decision === 'RECHAZADO' && x.rol === 'area';
+    if (!jefeRechazaG && !autorizadoPorLista(cfg, listaDeGestion(cfg), x, emp, function (q) { return apruebaPorRol(q) || q.rol === 'area'; })) {
+      return 'La gestión externa la resuelve quien indica Configuración.';
+    }
   }
   if (ctlCasa) {
     // Con el circuito de siempre (casaJefe vacío o 'visto') el jefe de área puede rechazar
@@ -4146,7 +4224,8 @@ function controlResolver(cfg, p, tipo, decision, emp, vistoJefe) {
 function puedeResolverPorLista(p) {
   var cfg = leerConfig();
   var ctlCasa = controlActivo(cfg, 'controlCasa'), ctlMan = controlActivo(cfg, 'controlManuales');
-  if (!ctlCasa && !ctlMan) return false;
+  var ctlGes = controlActivo(cfg, 'controlGestion');
+  if (!ctlCasa && !ctlMan && !ctlGes) return false;
   var x = usuarioDe(p);
   if (!x || x.rol === 'servicio' || !x.empId) return false;
   var id = String(p.id || '');
@@ -4156,7 +4235,175 @@ function puedeResolverPorLista(p) {
   var nadie = function () { return false; };
   if (ctlCasa && per.tipo === 'CASA') return autorizadoPorLista(cfg, 'casaAprobadores', x, emp, nadie);
   if (ctlMan && TIPOS_CON_MARCA.indexOf(per.tipo) >= 0) return autorizadoPorLista(cfg, 'manualUsuarios', x, emp, nadie);
+  if (ctlGes && per.tipo === 'GESTION') return autorizadoPorLista(cfg, listaDeGestion(cfg), x, emp, nadie);
   return false;
+}
+
+/* ══════════════════════════════════════════════════════════════
+   GESTIÓN EXTERNA (interruptor controlGestion, apagado de fábrica)
+   Quien empieza el día en una notaría, un banco o un trámite por encargo del
+   trabajo. Pide el permiso con el día, la hora en que empieza, el lugar y el motivo.
+     · La hora ya pasó al pedirlo (hoy, o hasta 7 días atrás): al aprobarlo se
+       escribe su ENTRADA a esa hora, con origen GESTION.
+     · Pedido por adelantado: aprobarlo no escribe nada; abre UNA entrada ese día,
+       desde una hora antes de la indicada, sin el límite de distancia. La hora la
+       pone el servidor y se guarda dónde estaba.
+   No es trabajo desde casa, ni olvido, ni gasta del tope de incidencias. La tardanza
+   se mide como siempre. Cuál de los dos casos es sale de comparar la hora pedida con
+   ts_servidor (el momento del pedido), así la hoja no necesita columnas nuevas.
+   La ubicación del pedido va en constancia_celular: se ve en el panel, nunca en correos.
+   Apagado: el tipo se rechaza como uno desconocido y ninguna aprobada abre marcas.
+   ══════════════════════════════════════════════════════════════ */
+
+var GESTION_MARGEN_MIN = 60;
+
+/* ¿La hora pedida era posterior al momento del pedido? */
+function gestionAdelantada(ts, fecha, hora) {
+  if (Object.prototype.toString.call(ts) !== '[object Date]' || isNaN(ts.getTime())) return false;
+  return fecha + ' ' + hora > Utilities.formatDate(ts, TZ, 'yyyy-MM-dd HH:mm');
+}
+
+/* Solo texto de una línea, sin corchetes (separan el lugar del motivo). */
+function limpioGestion(v, largo) {
+  return String(v == null ? '' : v).replace(/[\[\]]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, largo).trim();
+}
+
+/* {error, motivo} o {hora, texto, porMarcar, pedida, aviso, efecto}. */
+function validarGestion(emp, fecha, p, hoy) {
+  var hora = horaTexto(p.hora || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return { error: 'Indica el día de la gestión.' };
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(hora)) return { error: 'Indica a qué hora empieza tu gestión.' };
+  var lugar = limpioGestion(p.lugar, 60), detalle = limpioGestion(p.motivo, 200);
+  if (lugar.length < 3) return { error: 'Escribe el lugar de la gestión.' };
+  if (detalle.length < 4) return { error: 'Escribe el motivo de la gestión.' };
+  var ahora = new Date(), porMarcar = gestionAdelantada(ahora, fecha, hora);
+  var out = { hora: hora, porMarcar: porMarcar, pedida: ahora, texto: '[Gestión externa: ' + lugar + '] ' + detalle };
+  // Ya tiene una entrada de antes, abierta, y no le queda otro tramo: no hace falta
+  // ningún permiso, porque la salida se marca desde donde esté
+  if (fecha === hoy) {
+    var d = entradasDelDia(emp.id, fecha);
+    if (d.filas.length && d.salidas.length < d.filas.length && aMin(hora) >= aMin(d.filas[0].hora) &&
+        !tieneTramoPosterior(emp, fecha, ahoraISO().hora, leerConfig())) {
+      return { motivo: 'ya_marco', error: 'Ya marcaste tu entrada hoy a las ' + d.filas[0].hora +
+               '. No necesitas este permiso: puedes marcar tu salida desde donde estés.' };
+    }
+  }
+  if (porMarcar) {
+    if (fecha > diaDespues(hoy, 60)) return { error: 'Una gestión se puede pedir hasta con 60 días de anticipación.' };
+    out.aviso = 'Si lo aprueban, marca tu entrada desde donde estés, a partir de las ' + horaGestion(hora) + '.';
+    out.efecto = 'Al aprobarlo no se escribe ninguna marca: ese día marca su entrada desde donde esté.';
+    return out;
+  }
+  var e = validarEntradaOlvido(emp, fecha, hora, hoy);
+  if (e && e.motivo !== 'usar_jornada') return { motivo: e.motivo || '', error: e.error };
+  out.aviso = 'Al aprobarlo se registra tu entrada a las ' + hora + '. ' +
+              (fecha === hoy ? 'Al terminar, marca tu salida desde donde estés.'
+                             : 'Si ese día no marcaste tu salida, pídela con «Olvidé marcar mi salida» cuando lo aprueben.');
+  out.efecto = 'Al aprobarlo se registra su entrada a las ' + hora + '.';
+  return out;
+}
+
+/* Desde qué hora puede marcar: una hora antes de la indicada. */
+function horaGestion(hora) {
+  var m = Math.max(0, aMin(hora) - GESTION_MARGEN_MIN);
+  return ('0' + Math.floor(m / 60)).slice(-2) + ':' + ('0' + (m % 60)).slice(-2);
+}
+
+/* De quién es el celular y dónde estaba al pedirla. La distancia la calcula el servidor. */
+function constanciaGestion(emp, p) {
+  var partes = constanciaCelular(emp, { deviceId: p.deviceId, equipo: p.equipo }).split(' · ').slice(0, -1);
+  var lat = numeroLectura(p.lat), lng = numeroLectura(p.lng), prec = numeroLectura(p.precision);
+  if (lat === null || lng === null || !isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    partes.push('SIN UBICACIÓN al pedirla');
+  } else {
+    var u = ubicacionEnSedes(emp, leerConfig(), lat, lng);
+    partes.push('ubicación al pedirla: ' + lat.toFixed(5) + ', ' + lng.toFixed(5) +
+                (prec !== null && isFinite(prec) && prec >= 0 ? ' (±' + Math.round(prec) + ' m)' : '') +
+                (u.dist === null ? '' : ', a ' + u.dist + ' m de ' + (u.sedeNombre || 'la sede')));
+  }
+  return partes.join(' · ');
+}
+
+/* El motivo de la entrada que escribe una gestión aprobada. */
+function notaGestion(motivo, marco) {
+  return (motivo || '[Gestión externa]') + ' · hora declarada y aprobada' + (marco ? ' (había marcado ' + marco + ')' : '');
+}
+
+/* El motivo de la entrada que la persona marcó con su gestión aprobada. */
+function conGestion(gestion, texto) {
+  return gestion ? [gestion.motivo, texto].filter(function (x) { return x; }).join(' · ') : texto;
+}
+
+/**
+ * Lo que pasa al aprobar una gestión, dentro del candado de resolverPermiso.
+ * {creados, aviso (para quien aprueba), paraLaPersona (para su correo)}
+ */
+function aprobarGestion(empId, fecha, hora, motivo, quien, usuario, ts) {
+  if (gestionAdelantada(ts, fecha, hora)) {
+    var desde = horaGestion(hora), ah = ahoraISO();
+    var encendido = controlActivo(leerConfig(), 'controlGestion');
+    var tarde = fecha + ' ' + hora < ah.fecha + ' ' + ah.hora && !entradasDelDia(empId, fecha).filas.length;
+    return { creados: 0,
+             aviso: !encendido ? 'Gestión externa está apagada en Configuración: esta aprobación no habilita la marca.'
+                  : tarde ? 'La hora de la gestión ya pasó y no tiene entrada. Si ya había empezado, que la pida de nuevo con su hora real.'
+                  : 'No se escribió ninguna marca: ese día marca su entrada desde donde esté, a partir de las ' + desde + '.',
+             paraLaPersona: encendido && fecha >= ah.fecha ? 'Abre la app y marca tu entrada desde donde estés, a partir de las ' + desde + ' del ' + fecha + '.' : '' };
+  }
+  // Sin la fecha del pedido (hoja editada a mano) una gestión futura parece ya pasada:
+  // nunca se escribe una entrada de una hora que todavía no llega.
+  var aho = ahoraISO();
+  if (fecha + ' ' + hora > aho.fecha + ' ' + aho.hora) {
+    return { creados: 0, paraLaPersona: '',
+             aviso: 'No se escribió la entrada: esa hora todavía no llega y no se pudo leer cuándo la pidió. Recházala y que la pida de nuevo.' };
+  }
+  var d = entradasDelDia(empId, fecha), creados = 0;
+  // Se validó al pedirla, pero el día pudo cambiar mientras esperaba
+  var chocaSalida = (d.salidas || []).some(function (x) { return aMin(hora) >= aMin(x); });
+  if (!chocaSalida && !d.filas.length) {
+    creados = registrarJornada(empId, fecha, hora, '', motivo, quien, notaGestion(motivo, ''), usuario, 'GESTION');
+  } else if (!chocaSalida && aMin(hora) < aMin(d.filas[0].hora)) {
+    creados = corregirEntrada(empId, fecha, hora, motivo, quien, usuario, true);
+  }
+  return { creados: creados,
+           aviso: creados ? 'Se registró su entrada a las ' + hora + '.'
+                : 'No se escribió la entrada: ese día ya tiene una anterior, o una salida antes de las ' + hora + '. Revísalo en Hoy.',
+           paraLaPersona: creados ? 'Tu entrada quedó registrada a las ' + hora + '. ' +
+                                     (fecha === ahoraISO().fecha ? 'Al terminar, marca tu salida.'
+                                      : 'Si ese día no marcaste tu salida, pídela con «Olvidé marcar mi salida».') : '' };
+}
+
+/* La gestión adelantada y aprobada que permite ESTA entrada, o null. Una sola entrada
+   por permiso: si ya hay una desde que se abrió, la siguiente vuelve a la regla de siempre.
+   Se lee la hoja, no la memoria (hasta 15 min vieja): lo recién aprobado abre enseguida y
+   lo recién rechazado cierra enseguida. Solo ocurre cuando la marca se iba a rechazar. */
+function gestionParaMarcar(cfg, emp, fecha, hora, marcas) {
+  if (!controlActivo(cfg, 'controlGestion')) return null;
+  var sirve = function (x) {
+    if (x.tipo !== 'GESTION' || !x.porMarcar || x.estado !== 'APROBADO' || String(x.empId) !== emp.id || x.fecha !== fecha) return false;
+    var desde = aMin(x.hora) - GESTION_MARGEN_MIN;
+    return aMin(hora) >= desde && !marcas.some(function (m) {
+      return String(m.emp_id) === emp.id && String(m.tipo) === 'ENTRADA' && fechaTexto(m.fecha) === fecha &&
+             aMin(horaTexto(m.hora)) >= desde;
+    });
+  };
+  return leerPermisosDeHoja().filter(sirve)[0] || null;
+}
+
+/* Un permiso que da por llegada a la persona aunque todavía nadie lo apruebe: con él
+   puede marcar su salida. La gestión adelantada no: todavía tiene que marcar su entrada. */
+function esLlegadaPorPermiso(x) {
+  if (x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') return true;
+  if (x.tipo !== 'GESTION' || x.porMarcar) return false;
+  // La gestión admite días pasados. Sin aprobar vale solo el mismo día, para poder marcar
+  // la salida: si valiera después, bastaría con pedirla para borrar una falta.
+  return x.estado === 'APROBADO' || x.fecha === ahoraISO().fecha;
+}
+
+/* Con qué lista se aprueba: la propia; si está vacía y las marcas manuales tienen dueño,
+   la de ellas (aprobar una gestión escribe marcas). Sin ninguna, quien aprueba permisos. */
+function listaDeGestion(cfg) {
+  return !listaUsuarios(cfg.gestionAprobadores).length && controlActivo(cfg, 'controlManuales') &&
+         listaUsuarios(cfg.manualUsuarios).length ? 'manualUsuarios' : 'gestionAprobadores';
 }
 
 /* ── Trabajo desde casa (controlCasa) ── */
@@ -4409,6 +4656,7 @@ function reglaUbicacionInc(emp, cfg, p, fecha, hora) {
   var tramo = segmentoEn(leerProgramacion(), emp.id, fecha, hora, true);
   if (tramo && tramo.modalidad === 'REMOTO') return out;
   if (permisoAprobado(emp.id, fecha, 'CASA')) return out;
+  if (controlActivo(cfg, 'controlGestion') && permisoAprobado(emp.id, fecha, 'GESTION')) return out;
   if (lat === null || lng === null) { out.motivo = 'SIN_UBICACION'; return out; }
   if (!cfg.lat) return out;                                   // sin sede configurada no hay con qué comparar
   var max = numeroCfg(cfg, 'incidenciaDistMax', 300, false);
@@ -4685,7 +4933,7 @@ function avisoPrevia(inc, tipo, hora) {
 var INC_COPIA_TIPOS = 'ENTRADA_FALLIDA,SALIDA_OLVIDO,ENTRADA_OLVIDO,JORNADA,CASA';
 var NOMBRE_SOLICITUD = { TARDANZA: 'Llegar tarde', SALIDA_ANTES: 'Salir antes', DIA: 'Día de permiso',
   CASA: 'Trabajar desde casa', JORNADA: 'Trabajé y no marqué', SALIDA_OLVIDO: 'Olvidé marcar mi salida',
-  ENTRADA_FALLIDA: 'No pude marcar mi entrada', ENTRADA_OLVIDO: 'Olvidé marcar mi entrada' };
+  ENTRADA_FALLIDA: 'No pude marcar mi entrada', ENTRADA_OLVIDO: 'Olvidé marcar mi entrada', GESTION: 'Gestión externa' };
 var CUOTA_RESERVA = 10;   // correos que se guardan para las alertas de seguridad del día
 
 function correoValido(x) {
@@ -4895,6 +5143,7 @@ var TEXTO_REVISION = {
   DIFERIDO_FUTURO: 'la hora del celular iba adelantada, vale la hora de llegada',
   DIFERIDO_VIEJO: 'llegó con más de 15 días de retraso, vale la hora de llegada',
   DIFERIDO_ILEGIBLE: 'no se pudo leer la hora del celular',
+  DIFERIDO_GESTION: 'entrada de una gestión externa enviada sin señal, vale la hora del celular',
   DECLARADO_TARDE: 'salida declarada con {h} h de retraso',
   DECLARADO_VIEJO: 'salida declarada de hace más de 15 días',
   CELULAR_COMPARTIDO: 'ese celular ya marcó hoy por otra persona',
@@ -5210,7 +5459,7 @@ function cruzaMedianoche(h) {
    Sin hora en el permiso, cuenta igual. */
 function llegadaPorPermisoHoy(emp, fecha, hora) {
   return leerPermisos().some(function (x) {
-    return String(x.empId) === emp.id && (x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') &&
+    return String(x.empId) === emp.id && esLlegadaPorPermiso(x) &&
            x.fecha === fecha && x.estado !== 'RECHAZADO' && (!x.hora || aMin(x.hora) <= aMin(hora));
   });
 }
@@ -5416,7 +5665,7 @@ function resumenSemana(p) {
   var permisos = leerPermisos(), aprob = {}, llegada = {}, pendientes = [];
   permisos.forEach(function (x) {
     if (x.estado === 'APROBADO') aprob[x.empId + '|' + x.fecha + '|' + x.tipo] = x;
-    if ((x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') && x.estado !== 'RECHAZADO' &&
+    if (esLlegadaPorPermiso(x) && x.estado !== 'RECHAZADO' &&
         (!x.requierePrevia || x.estado === 'APROBADO')) llegada[x.empId + '|' + x.fecha] = x;
     if (x.estado === 'PENDIENTE') pendientes.push(x);
   });
@@ -5608,7 +5857,7 @@ function resumenDia(p) {
   // Solo existe en filas escritas con controlIncidencias encendido.
   var llegadaDe = function (id, f, conPrevia) {
     return buscar(id, f, function (x) {
-      return (x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') && x.estado !== 'RECHAZADO' &&
+      return esLlegadaPorPermiso(x) && x.estado !== 'RECHAZADO' &&
              (conPrevia || !x.requierePrevia || x.estado === 'APROBADO');
     });
   };
@@ -5620,7 +5869,7 @@ function resumenDia(p) {
   var tol = Number(cfg.tolerancia) || 0;
 
   var presentes = 0, programados = 0, minutos = 0;
-  var faltan = [], tardes = [], llegadas = [], previas = [], conPermiso = [], sinSalidaAyer = [];
+  var faltan = [], tardes = [], llegadas = [], previas = [], conPermiso = [], sinSalidaAyer = [], gestiones = [];
   emps.forEach(function (emp) {
     var n = nombreCorto(emp.nombre);
 
@@ -5646,6 +5895,7 @@ function resumenDia(p) {
     if (lleg) {
       presentes++;
       if (lleg.tipo === 'ENTRADA_FALLIDA' && lleg.estado === 'PENDIENTE') llegadas.push({ n: n, d: lleg.hora || '' });
+      if (lleg.tipo === 'GESTION' && lleg.estado === 'PENDIENTE') gestiones.push({ n: n, d: (lleg.hora || '') + ' · por aprobar' });
       return;
     }
     var previa = !j.entrada ? llegadaDe(emp.id, hoy, true) : null;
@@ -5657,6 +5907,12 @@ function resumenDia(p) {
         tardes.push({ n: n, d: ev.tardanza + ' min', min: ev.tardanza });
         minutos += ev.tardanza;
       }
+      return;
+    }
+    // Gestión aprobada por adelantado: hasta su hora no le falta marcar
+    var gesHoy = buscar(emp.id, hoy, function (x) { return x.tipo === 'GESTION' && x.porMarcar && x.estado === 'APROBADO'; });
+    if (gesHoy && controlActivo(cfg, 'controlGestion') && ahoraMin <= aMin(gesHoy.hora) + tol) {
+      gestiones.push({ n: n, d: gesHoy.hora + ' · aún no marca' });
       return;
     }
     if (ahoraMin > aMin(hor.in) + tol) faltan.push({ n: n, d: 'entra ' + hor.in });
@@ -5692,6 +5948,7 @@ function resumenDia(p) {
       { titulo: 'Llegaron tarde', items: tardes.map(function (x) { return { n: x.n, d: x.d }; }) },
       { titulo: 'Llegada registrada sin poder marcar (por aprobar)', items: llegadas },
       { titulo: 'Llegada registrada, espera aprobación previa (no cuenta)', items: previas },
+      { titulo: 'En gestión externa', items: gestiones },
       { titulo: 'Con permiso, comisión o ausencia', items: conPermiso },
       { titulo: 'Ayer no marcaron salida', items: sinSalidaAyer }
     ].filter(function (s) { return s.items.length; }),
@@ -5741,7 +5998,7 @@ function destinatariosResumen(cfg, personal) {
 function fechaCortaSrv(f) { return f.slice(8, 10) + '/' + f.slice(5, 7); }
 var NOMBRE_PERMISO = { TARDANZA: 'llegar tarde', SALIDA_ANTES: 'salir antes', DIA: 'día de permiso',
   CASA: 'desde casa', JORNADA: 'trabajé y no marqué', SALIDA_OLVIDO: 'olvidó la salida',
-  ENTRADA_FALLIDA: 'no pudo marcar', ENTRADA_OLVIDO: 'olvidó la entrada' };
+  ENTRADA_FALLIDA: 'no pudo marcar', ENTRADA_OLVIDO: 'olvidó la entrada', GESTION: 'gestión externa' };
 function nombreCorto(n) {
   return String(n || '').toLowerCase().split(' ').slice(0, 2)
     .map(function (w) { return w.charAt(0).toUpperCase() + w.slice(1); }).join(' ');

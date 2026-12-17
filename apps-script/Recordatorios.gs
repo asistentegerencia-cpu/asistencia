@@ -128,7 +128,7 @@ function avisarEntradasPendientes(){
   const libre = {};
   recSal_leerTabla(ctx.ss.getSheetByName('Permisos'), 600).forEach(x => {
     if(recSal_fechaISO(x.fecha, ctx.tz) !== hoy || String(x.estado) === 'RECHAZADO') return;
-    if(['DIA','TARDANZA','JORNADA'].indexOf(String(x.tipo)) >= 0) libre[String(x.emp_id)] = true;
+    if(['DIA','TARDANZA','JORNADA','GESTION'].indexOf(String(x.tipo)) >= 0) libre[String(x.emp_id)] = true;
   });
   recSal_leerTabla(ctx.ss.getSheetByName('Ausencias')).forEach(a => {
     const d = recSal_fechaISO(a.desde, ctx.tz), h = recSal_fechaISO(a.hasta, ctx.tz) || d;
