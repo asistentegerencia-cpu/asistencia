@@ -3169,7 +3169,9 @@ const ETIQUETA_PERMISO = {
    corregir sin haber marcado (pendiente o aprobada). */
 function llegadaRegistrada(empId, fechaISO){
   return PERMISOS.find(x=>x.empId===empId && (x.tipo==='ENTRADA_FALLIDA' || x.tipo==='ENTRADA_OLVIDO' || gestionDeclarada(x)) &&
-                          x.fecha===fechaISO && x.estado!=='RECHAZADO') || null;
+                          x.fecha===fechaISO && x.estado!=='RECHAZADO' &&
+                          // Igual que el servidor: sin aprobar, una gestión de un día pasado no borra la falta
+                          (x.tipo!=='GESTION' || x.estado==='APROBADO' || fechaISO===hoyISO())) || null;
 }
 /* Gestión externa con la hora ya pasada al pedirla: vale como llegada registrada.
    La pedida por adelantado (porMarcar, lo dice el servidor) no: falta marcarla. */
@@ -3848,6 +3850,7 @@ const RAZON_REVISION = {
   DIFERIDO_FUTURO:'La hora del celular iba adelantada; vale la hora de llegada',
   DIFERIDO_VIEJO:'Llegó con más de 15 días de retraso; vale la hora de llegada',
   DIFERIDO_ILEGIBLE:'No se pudo leer la hora del celular',
+  DIFERIDO_GESTION:'Entrada de una gestión externa enviada sin señal; vale la hora del celular',
   DECLARADO_TARDE:'Salida declarada con muchas horas de retraso',
   MOTIVO_FUERA_DE_LISTA:'Marca manual con un motivo fuera de la lista',
   MOTIVO_SIN_DETALLE:'Marca manual «Otro» sin detalle suficiente',
@@ -4089,7 +4092,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-17.3';
+const APP_VERSION = '2026-12-17.4';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -6246,6 +6249,7 @@ function panelJefe(emp){
           '<b>'+esc(p.nombre)+'</b> · '+esc(t.nombre)+'<br>'+
           '<span style="font-size:12.5px">'+esc(rango(g))+(p.hora?' · '+esc(p.hora)+(p.horaFin?'–'+esc(p.horaFin):''):'')+'</span><br>'+
           '<span style="font-size:13px">'+esc(motivoSinMarca(p))+'</span>'+
+          (p.otroCelular ? '<br><b style="font-size:12.5px;color:var(--danger)">Se pidió desde un celular que no es el suyo. Confírmalo con la persona.</b>' : '')+
           (p.adjunto ? '<br><a href="'+esc(p.adjunto)+'" target="_blank" rel="noopener">'+ico('clip')+' Ver certificado</a>' : '')+
           '<div style="display:flex;gap:8px;margin-top:10px">'+
             '<button class="btn btn-sm" data-jv="'+i+'" style="flex:1">Visto bueno</button>'+
@@ -7473,8 +7477,9 @@ async function marcar(){
   // mañana y marca al irse. Registrada así, su día queda como 8 horas de tardanza
   // y sin jornada. Se le pregunta antes, y si fue un olvido se le lleva al permiso
   // "Trabajé y no marqué", que revisa administración.
-  // (Con su gestión externa aprobada no se pregunta: ya se sabe por qué llega a esa hora.)
-  if(tipo==='ENTRADA' && !gestionHabilita(emp.id, fecha, hora)){
+  // (Cerca de la hora de su gestión aprobada no se pregunta: ya se sabe por qué llega a esa hora.)
+  const gesAhora = tipo==='ENTRADA' ? gestionHabilita(emp.id, fecha, hora) : null;
+  if(tipo==='ENTRADA' && !(gesAhora && toMin(hora) <= toMin(gesAhora.hora) + 120)){
     const olvido = await confirmarEntradaTardia(emp, fecha, hora);
     if(olvido === 'cancelar') return renderMark();
     if(olvido === 'jornada'){ renderMark(); return solicitarPermiso(emp, 'JORNADA'); }
@@ -11461,7 +11466,7 @@ function pendientesControles(){
   if(ROL !== 'admin') return out;
   if(ctlOn('controlCelulares')) out.celulares = celularesPorAprobar();
   out.llaves = llavesPorAprobar();
-  if(ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales') || llaveOblig())
+  if(ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales') || ctlOn('controlGestion') || llaveOblig())
     out.revisar = MAR.filter(m=>m.revision==='POR_REVISAR').length;
   return out;
 }
@@ -11469,7 +11474,7 @@ function pendientesControles(){
 /* Las sub pestañas de Reportes según los interruptores y el rol */
 function subsReportes(){
   const s = [['res','Resumen'],['col','Colaboradores'],['mar','Marcajes'],['aus','Ausencias y permisos'],['sup','Suplantación']];
-  if(ROL === 'admin' && (ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales') || llaveOblig())) s.push(['rev','Por revisar']);
+  if(ROL === 'admin' && (ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales') || ctlOn('controlGestion') || llaveOblig())) s.push(['rev','Por revisar']);
   if(ctlOn('controlManuales')) s.push(['man','Marcas manuales']);
   // Aparece en cuanto la ubicación bloqueó a alguien al menos una vez
   if(BLOQ_FILAS > 0 || REP_SUB === 'blq') s.push(['blq','Bloqueos de ubicación']);
@@ -12047,7 +12052,7 @@ async function tabControles(b){
         'Pide día, hora, lugar y motivo. Si la hora ya pasó, al aprobarlo se registra su entrada a esa hora; si lo pide antes, ese día la persona marca '+
         'desde donde esté, a partir de una hora antes. Cuenta como día asistido, no como trabajo desde casa ni como incidencia, y la tardanza se mide igual que siempre.</p>'+
       sw('controlGestion')+
-      txt('gestionAprobadores', 'Usuarios que la aprueban', 'barbara', 'Separados por coma. Vacío: los mismos que hoy aprueban permisos. Nadie aprueba la suya.')+
+      txt('gestionAprobadores', 'Usuarios que la aprueban', 'barbara', 'Separados por coma. Vacío: quienes cargan marcas manuales, si esa lista está puesta; si no, quienes aprueban permisos. Nadie aprueba la suya.')+
     '</div>'+
 
     '<div class="cfg" style="grid-column:1/-1"><h3>Marcas enviadas tarde'+estado('controlDiferidos')+'</h3>'+
