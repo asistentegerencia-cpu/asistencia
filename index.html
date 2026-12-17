@@ -509,6 +509,34 @@ input.dOn:checked::after{left:19px}
 #pkSaldo{background:var(--navy-100);color:var(--navy-dark);border-radius:16px;padding:10px 14px}
 .note a.btn{color:#fff;text-decoration:none;width:100%}
 @media(max-width:820px){ .tcards .tc-only{display:inline} .tcards div.tc-only{display:block} .tcards .tc-no{display:none} }
+/* --- punto fijo de recepción (?kiosco=1) --- */
+#appKiosco{min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;background:var(--bg);user-select:none;-webkit-user-select:none}
+.kio-top{background:var(--navy-dark);color:#fff;padding:18px 24px;border-radius:0 0 28px 28px;display:flex;align-items:center;justify-content:space-between;gap:14px}
+.kio-top small{display:block;color:#c9d3e3;font-size:14px;margin-top:4px}
+.kio-reloj{text-align:right}
+.kio-reloj b{display:block;font-size:40px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums}
+#kioRed{margin:14px auto 0;max-width:560px;width:calc(100% - 36px)}
+#kioCuerpo{flex:1;width:100%;max-width:560px;margin:0 auto;padding:20px 18px 24px;display:flex;flex-direction:column;justify-content:center;text-align:center}
+#kioCuerpo h1{font-size:32px;margin-bottom:4px}
+.kio-lead{font-size:19px;line-height:1.45;color:var(--gray-700);margin:0 0 16px}
+.kio-dni{min-height:62px;font-size:40px;font-weight:800;letter-spacing:.14em;line-height:62px;border-radius:20px;background:#fff;border:2px solid var(--gray-400);margin-bottom:14px;font-variant-numeric:tabular-nums}
+.kio-teclado{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.kio-tecla{min-height:72px;border-radius:22px;background:#fff;border:2px solid var(--gray-400);font-size:30px;font-weight:800;color:var(--text);touch-action:manipulation}
+.kio-tecla:active{background:var(--navy-100)}
+.kio-tecla.kio-sec{background:var(--outside)}
+.kio-tecla.kio-ok{background:var(--navy);border-color:var(--navy);color:#fff}
+.kio-tecla:disabled{opacity:.35}
+.kio-espera{padding:10px;font-weight:700;color:var(--gray-700)}
+.kio-pie{font-size:13.5px;line-height:1.5;color:var(--gray-700);margin:16px 0 0}
+.kio-cam{width:100%;max-width:340px;aspect-ratio:4/3;margin:6px auto 14px;border-radius:28px;overflow:hidden;background:var(--navy-dark);position:relative}
+.kio-cam video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1);display:block}
+.kio-cam.sin::after{content:"Sin cámara: puedes marcar igual, Administración lo revisará";position:absolute;inset:0;display:grid;place-items:center;padding:20px;color:#fff;font-weight:700}
+.kio-btn{margin-top:14px}
+.kio-codigo{font-size:32px;font-weight:800;letter-spacing:.12em;font-variant-numeric:tabular-nums}
+.kio-hora{font-size:64px;font-weight:800;line-height:1.1;margin:4px 0;font-variant-numeric:tabular-nums}
+.kio-tick{width:96px;height:96px;margin:0 auto 16px;border-radius:50%;background:var(--ok);color:#fff;display:grid;place-items:center;font-size:52px}
+.kio-tick.mal{background:var(--danger)}
+@media(max-height:740px){ .kio-tecla{min-height:58px} .kio-cam{max-width:260px} .kio-top{padding:12px 20px} #kioCuerpo{padding-top:12px} }
 </style>
 </head>
 <body>
@@ -621,6 +649,16 @@ function ico(n, extra){
       <div class="note" style="padding-top:18px"><a href="#" id="lnkBack" class="btn">Volver</a></div>
     </div>
   </div>
+</div>
+
+<!-- ==================== PUNTO FIJO DE RECEPCIÓN ==================== -->
+<div id="appKiosco" class="hidden">
+  <div class="kio-top">
+    <div><div class="logo-chip"><img id="kioLogo" alt=""></div><small id="kioNombre"></small></div>
+    <div class="kio-reloj"><b id="kioHora">--:--</b><small id="kioFecha"></small></div>
+  </div>
+  <div id="kioRed" class="alert alert-bad hidden" role="alert"><b>Sin conexión.</b> Por ahora no se puede marcar en este equipo. Avisa a Administración.</div>
+  <div id="kioCuerpo"></div>
 </div>
 
 <!-- ==================== PANEL ADMIN ==================== -->
@@ -3280,6 +3318,11 @@ const K = {cfg:'ca_cfg', emp:'ca_emp', mar:'ca_mar', dev:'ca_dev', lock:'ca_lock
 const load = (k,d)=>{ try{ const v=localStorage.getItem(k); return v?JSON.parse(v):d; }catch(e){ return d; } };
 const save = (k,v)=>{ try{ localStorage.setItem(k,JSON.stringify(v)); }catch(e){ toast('No se pudo guardar'); } };
 
+/* Este equipo es el punto fijo de recepción: se abrió con ?kiosco=1 o ya está dado de
+   alta (así el ícono instalado también lo abre). Con #admin manda el panel. */
+const K_KIOSCO = 'ca_kiosco';
+const MODO_KIOSCO = location.hash !== '#admin' && (/[?&]kiosco=1(&|$)/.test(location.search) || !!load(K_KIOSCO, null));
+
 let CFG = Object.assign({}, DEF_CFG, load(K.cfg,{}));
 if(!CFG.turnos || !CFG.turnos.length) CFG.turnos = DEF_CFG.turnos;
 let EMP = load(K.emp, null);
@@ -3450,7 +3493,7 @@ let USUARIO = null;                    // {usuario, nombre} si entró con su usu
    «reciente» reutiliza uno que terminó hace menos de ese tiempo. Nunca se
    reutiliza un pedido que salió antes de la última escritura de este equipo:
    cualquier acción que no esté en LECTURAS_API cuenta como escritura. */
-const LECTURAS_API = ['arranque','reporte','ping','entrar','identificar','mios','manuales','usuarios','celulares','bloqueos'];
+const LECTURAS_API = ['arranque','reporte','ping','entrar','identificar','mios','manuales','usuarios','celulares','bloqueos','kioscos','kioscofoto'];
 let ESCRITURAS = 0;               // cuántas escrituras salieron de este equipo (no la hora: dos pueden empatar)
 const EN_CURSO = {};
 function pedidoCompartido(clave, reciente, fn){
@@ -3672,9 +3715,9 @@ function datosLectura(){
    la conexión, cada dos minutos y al abrir el panel. */
 let colaEnCurso = false;
 const RECHAZOS_DEFINITIVOS = ['no_encontrado','inactivo','no_autorizado','otro_dispositivo',
-                              'sin_dispositivo','sin_ubicacion','fuera_zona','sin_entrada','llave_invalida'];
+                              'sin_dispositivo','sin_ubicacion','fuera_zona','sin_entrada','llave_invalida','usa_kiosco'];
 async function enviarCola(){
-  if(colaEnCurso || !hayServidor() || !COLA.length) return;
+  if(MODO_KIOSCO || colaEnCurso || !hayServidor() || !COLA.length) return;
   colaEnCurso = true;
   try{
     for(const item of COLA.slice()){
@@ -3752,7 +3795,7 @@ async function sincronizarArranqueAhora(){
   if(typeof r.bloqueosFilas === 'number') BLOQ_FILAS = r.bloqueosFilas;
   if(r.cfg) CFG.tieneCorreoAlertas = !!r.cfg.tieneCorreoAlertas;
   // Lo que salió antes de terminar un guardado puede traer la configuración de antes: esa parte no se aplica
-  if(r.cfg && ctlN === CTL_ESCR) leerControles(r.cfg);
+  if(r.cfg && ctlN === CTL_ESCR){ leerControles(r.cfg); guardarKioApp(r.kiosco); }
   // Registro de bloqueos: encendido solo con true, SI, sí o 1 (igual que el servidor)
   if(r.cfg) REG_BLOQ = ['true','si','sí','1'].includes(String(r.cfg.registroBloqueos == null ? '' : r.cfg.registroBloqueos).trim().toLowerCase());
   if(r.cfg && cfgN === CFG_ESCR){
@@ -3780,6 +3823,10 @@ function limpiarFueraDeArea(){
   ALERTAS = ALERTAS.filter(a=>ids.has(a.empId));
 }
 
+/* La marcó la propia persona en el momento: en la app o en el equipo de recepción */
+const deApp = m=> !m.origen || m.origen==='APP' || m.origen==='KIOSCO';
+const tagKiosco = m=> m.origen==='KIOSCO' ? '<span class="tag tag-neutral" style="font-size:9px">RECEPCIÓN</span>' : '';
+
 /* ---- Controles de marcas (servidor v27) ----
    Cada control tiene su interruptor en la hoja Config y viene apagado. El panel
    los lee del arranque y solo muestra lo nuevo con su interruptor encendido: con
@@ -3795,7 +3842,9 @@ const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlD
   'incidenciasDesde','incidenciaTopeMes','incidenciaTopeCodigos','incidenciaVentana','incidenciaCuentaRechazadas','incidenciaDistMax',
   'olvidoSalidaTope','memorandumModo',
   // Permiso «Gestión externa»: el interruptor y quién lo aprueba (vacía: quien aprueba permisos)
-  'controlGestion','gestionAprobadores'];
+  'controlGestion','gestionAprobadores',
+  // Punto fijo de recepción
+  'controlKiosco'];
 /* «Desde el cuarto…» */
 const ORDINAL_INC = ['', 'primero', 'segundo', 'tercero', 'cuarto', 'quinto', 'sexto', 'séptimo', 'octavo', 'noveno', 'décimo'];
 /* Incidencias: qué solicitudes pueden llevar copia (tipo del servidor) y las que la llevan si no se elige nada */
@@ -3868,7 +3917,11 @@ const RAZON_REVISION = {
   LLAVE_PENDIENTE:'Su huella espera aprobación',
   LLAVE_SIN_COMPROBAR:'No se pudo comprobar la huella (se reintenta sola cada 15 min)',
   LLAVE_INVALIDA:'La huella no corresponde a esa persona o a esa marca',
-  LLAVE_REVOCADA:'Marcó con una huella que Administración ya retiró'
+  LLAVE_REVOCADA:'Marcó con una huella que Administración ya retiró',
+  KIOSCO_SIN_FOTO:'Marcó en recepción sin foto (la cámara no respondió)',
+  KIOSCO_FOTO_FALLO:'La foto de recepción no se pudo guardar en Drive',
+  KIOSCO_FOTO_OSCURA:'La foto de recepción salió oscura o tapada',
+  KIOSCO_DIFERIDO:'Entrada desde su celular, enviada con retraso: le tocaba el equipo de recepción'
 };
 function razonesRevision(m){
   return String(m.revisionMotivo||'').split(',').filter(Boolean).map(c=>RAZON_REVISION[c] || c);
@@ -3876,7 +3929,49 @@ function razonesRevision(m){
 /* Alertas que no son señales de suplantación: avisos de los controles */
 const ALERTAS_INFORMATIVAS = ['CELULAR NUEVO POR APROBAR','CELULAR APROBADO','CELULAR RECHAZADO','CELULAR LIBERADO',
                               'MARCAS BORRADAS','CASA SIN AVISO','HUELLA NUEVA POR APROBAR','HUELLA APROBADA',
-                              'HUELLA RECHAZADA','HUELLA REVOCADA','HUELLA EXENTA','HUELLA SIN EXENCIÓN','HUELLA REEMPLAZADA'];
+                              'HUELLA RECHAZADA','HUELLA REVOCADA','HUELLA EXENTA','HUELLA SIN EXENCIÓN','HUELLA REEMPLAZADA',
+                              'KIOSCO DADO DE ALTA','KIOSCO ACTIVADO','KIOSCO DADO DE BAJA','KIOSCO · CELULARES PERMITIDOS',
+                              'KIOSCO · CELULARES CERRADOS','KIOSCO · FOTO SIN GUARDAR','KIOSCO · FOTOS'];
+
+/* ---- Punto fijo de recepción (controlKiosco): lo que sabe este celular ----
+   El arranque trae {sedes:[con equipo activo], libre} solo con el interruptor
+   encendido. Se guarda para decidir también sin señal; el permiso de emergencia
+   («libre») vale únicamente el día en que se leyó. Manda siempre el servidor: si
+   este celular no está al día, él rechaza o acepta igual. */
+const K_KIO_APP = 'ca_kioapp';
+let KIO_APP = load(K_KIO_APP, null);
+function guardarKioApp(k){
+  const s = k && Array.isArray(k.sedes) ? {sedes:k.sedes, libre:!!k.libre, fecha:hoyISO()} : null;
+  if(!s && !KIO_APP) return;
+  KIO_APP = s;
+  if(s) save(K_KIO_APP, s); else localStorage.removeItem(K_KIO_APP);
+}
+const kioLibreHoy = ()=> !!(KIO_APP && KIO_APP.libre && KIO_APP.fecha === hoyISO());
+/* ¿La entrada de esta persona va en el equipo de recepción? La misma regla del servidor. */
+function kioscoExige(emp){
+  if(!KIO_APP || !KIO_APP.sedes.length || kioLibreHoy() || CFG.modoRecepcion || !hayServidor()) return false;
+  const hoy = hoyISO();
+  if(!debiaEstarEnOficina(emp, hoy, hhmm())) return false;
+  if(AUS.some(a=>a.empId===emp.id && a.tipo==='COMISION' && a.desde<=hoy && a.hasta>=hoy)) return false;
+  const suyas = sedesDe(emp).map(s=>s.id), con = suyas.filter(s=>KIO_APP.sedes.includes(s));
+  if(!con.length) return false;
+  if(con.length === suyas.length) return true;
+  // Va a varias sedes y alguna no tiene equipo: depende de dónde está
+  return !!GEO.sede && GEO.estado !== 'pendiente' && con.includes(GEO.sede);
+}
+function avisoKiosco(emp, al){
+  al.insertAdjacentHTML('beforeend', '<div class="alert alert-info" id="kioAviso" style="text-align:left"><b>Tu entrada se marca en el equipo de recepción.</b> '+
+    'Escribe ahí tu DNI y mira a la cámara. Tu salida la puedes marcar ahí o aquí.<br>Si el equipo no funciona, avisa a Administración y luego toca «Volver a comprobar».</div>'+
+    '<button class="btn btn-line" id="kioOtra" style="margin-bottom:14px">Volver a comprobar</button>');
+  const x = al.querySelector('#kioOtra');
+  x.onclick = async ()=>{
+    x.disabled = true; x.textContent = 'Comprobando…';
+    let ok = false;
+    try{ ok = await sincronizarArranque(); await sincronizarMios(emp, null, null, true); }catch(e){}
+    if(!ok) toast('Sin conexión con el servidor: no se pudo comprobar');
+    if(DEV && DEV.empId===emp.id && !$('#viewMark').classList.contains('hidden')) renderMark();
+  };
+}
 
 /* ---- Enviar al servidor lo que se edita en el panel ----
    Sin esto, el padrón y la configuración se guardan solo en este navegador y la
@@ -4102,7 +4197,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-17.6';
+const APP_VERSION = '2026-12-18.1';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -4164,6 +4259,7 @@ async function hayVersionNueva(){
 }
 function momentoSeguroParaRecargar(){
   if(hayOcupados()) return false;                        // un botón espera respuesta del servidor
+  if(MODO_KIOSCO) return KIO.pantalla==='inicio' && !KIO.dni && !KIO.ocupado;     // nadie está marcando
   if(document.querySelector('.modal')) return false;
   const ae = document.activeElement;
   if(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return false;
@@ -4182,7 +4278,7 @@ async function revisarApp(){
     try{ sessionStorage.setItem('ca_recargaPara', APP_NUEVA); }catch(e){}
     toast('Hay una versión nueva de la app: actualizando…');
     // Con la versión en la dirección, el navegador no puede servir la copia vieja
-    const destino = location.pathname + '?v=' + encodeURIComponent(APP_NUEVA) + location.hash;
+    const destino = location.pathname + '?v=' + encodeURIComponent(APP_NUEVA) + (MODO_KIOSCO ? '&kiosco=1' : '') + location.hash;
     setTimeout(()=>location.replace(destino), 1200);
   }
 }
@@ -4706,7 +4802,7 @@ function datosReportePersona(emp, desde, hasta, ahora){
     if(d.clase==='EXENTO' || d.clase==='SIN_SISTEMA') return;
     if(d.clase==='NO_LABORABLE' && !pares.length) return;      // domingo o feriado sin marcas
     // Lo marcado, tramo por tramo. ✎ = no salió del botón de la app (corregida o registrada a mano).
-    const h = m=>m ? m.hora+(m.origen && m.origen!=='APP' ? '✎' : '') : '—';
+    const h = m=>m ? m.hora+(deApp(m) ? '' : '✎') : '—';
     const marcas = pares.map(x=>h(x.entrada)+' → '+h(x.salida)).join(' · ');
     let obs = '', mal = false;
     if(d.clase==='FALTA'){ obs = 'Falta'; mal = true; }
@@ -6528,6 +6624,7 @@ function diagnosticoMarcaje(emp){
       consejo: (m==='otro_dispositivo'||m==='sin_dispositivo') ? 'Tu asistencia está amarrada a otro celular o a otro navegador. Abre la app desde el ícono instalado (no desde un enlace de WhatsApp). Si ya lo hiciste, pide a Administración que libere tu celular.'
              : m==='fuera_zona' ? 'El sistema te ubicó fuera de tu sede. Acércate a la entrada y vuelve a intentar.'
              : m==='sin_ubicacion' ? 'No llegó tu ubicación. Actívala y vuelve a intentar.'
+             : m==='usa_kiosco' ? 'Tu entrada se marca en el equipo de recepción. Si no funciona, avisa a Administración.'
              : m==='sin_entrada' ? 'No hay una entrada registrada hoy. Si te olvidaste de marcarla, pide el permiso "Trabajé y no marqué".'
              : 'Escríbele a soporte con este diagnóstico.'});
   }
@@ -7141,6 +7238,15 @@ function pintarBoton(emp){
     al.innerHTML = '<div class="alert alert-warn">Hoy no figura como día laborable en tu turno. Si marcas, quedará registrado como día adicional.</div>';
   }
 
+  // Con el punto fijo encendido, la entrada en oficina va en el equipo de recepción
+  if(!esSalida && kioscoExige(emp)){
+    btn.disabled = true; btn.className = 'markbtn mb-wait';
+    if(icn) icn.innerHTML = ico('pin');
+    lab.textContent = 'MARCA EN RECEPCIÓN';
+    hint.textContent = 'Escribe tu DNI en el equipo de la empresa';
+    return avisoKiosco(emp, al);
+  }
+
   if(GEO.estado==='pendiente'){
     btn.disabled=true; btn.className='markbtn mb-wait';
     if(icn) icn.innerHTML = '<span class="spin"></span>';
@@ -7621,7 +7727,7 @@ async function marcar(){
         // que la hora registrada ya no era la de verdad.
         const RECHAZOS = ['no_encontrado','inactivo','no_autorizado','otro_dispositivo',
                           'sin_dispositivo','sin_ubicacion','fuera_zona','sin_entrada',
-                          'celular_compartido','llave_invalida'];
+                          'celular_compartido','llave_invalida','usa_kiosco'];
         if(RECHAZOS.indexOf(r.motivo) < 0){
           throw new Error('servidor ocupado');   // lo recoge el catch y lo encola
         }
@@ -7640,6 +7746,13 @@ async function marcar(){
                 '2. Si ya la abriste desde el ícono y sale este mensaje, pide a <b>Administración</b> que libere tu celular.</div>'
               : '')+
             '</div>';
+          return;
+        }
+        if(r.motivo==='usa_kiosco'){
+          // Este celular no estaba al día: se trae la regla y la pantalla queda explicada
+          await sincronizarArranque().catch(()=>{});
+          renderMark();
+          if(!$('#kioAviso')) avisoKiosco(emp, $('#mkAlert'));
           return;
         }
         if(r.motivo==='llave_invalida'){
@@ -7910,7 +8023,7 @@ if('serviceWorker' in navigator && location.protocol==='https:'){
     // lee de ahí. Registrarlo como «sw.js» a secas pisaba el que dejaba OneSignal y
     // las notificaciones llegaban al celular pero no se mostraban.
     navigator.serviceWorker.register('sw.js?appId=' + ONESIGNAL_APP_ID).catch(()=>{ /* sin él la app funciona igual */ });
-    cargarPush();
+    if(!MODO_KIOSCO) cargarPush();
   });
 }
 
@@ -8300,8 +8413,279 @@ function llaveAlDia(){
 document.addEventListener('visibilitychange', llaveAlDia);
 setInterval(llaveAlDia, 60000);
 
+/* ---------- 7z. PUNTO FIJO DE RECEPCIÓN (modo kiosco) ----------
+   La misma web abierta con ?kiosco=1 en el equipo de la entrada (o en cualquier
+   dirección, una vez dado de alta). Pantalla aparte: DNI, foto, confirmación y
+   vuelta sola al inicio. Reglas de esta pantalla:
+     · la hora es la del servidor; sin conexión no se marca nada ni se guarda para
+       después (una hora puesta por el aparato no valdría);
+     · el secreto del equipo viaja solo por POST, nunca en una dirección;
+     · no guarda en el equipo nada de la persona: al volver al inicio se olvida todo;
+     · la cámara se enciende al identificarse y se apaga al terminar. */
+const KIO = {pantalla:'', dni:'', nombre:'', tipo:'', cid:'', foto:null, oscuras:0, desfase:null, sinRed:false, encendido:true,
+             nombreEquipo:'', ocupado:false, reloj:null, latido:null, stream:null, vuelta:0, despierto:null};
+const kioCred = ()=>load(K_KIOSCO, null);
+const KIO_FALLO = {ok:false, red:true, error:'No hay conexión con el servidor.'};
+
+/* Un pedido del equipo. Nunca lanza: sin red devuelve {red:true}. */
+async function kioPedir(accion, datos, ms){
+  const c = kioCred() || {};
+  try{
+    const r = await api(accion, Object.assign({kiosco:c.id||'', secreto:c.secreto||''}, datos||{}), {timeout: ms||20000, soloPost:true});
+    kioRed(true);
+    if(r && r.motivo==='kiosco_no_autorizado') kioActivar('Este equipo no está dado de alta o Administración le dio de baja. Para usarlo, pide un código nuevo.');
+    if(r && r.motivo==='kiosco_apagado'){ KIO.encendido = false; kioInicio(); }
+    return r || KIO_FALLO;
+  }catch(e){ kioRed(false); return KIO_FALLO; }
+}
+function kioRed(hay){
+  KIO.sinRed = !hay;
+  const x = $('#kioRed'); if(x) x.classList.toggle('hidden', hay);
+  if(KIO.pantalla==='inicio') kioPintarDni();
+}
+
+function kioIniciar(){
+  document.title = 'Asistencia · Recepción';
+  $('#appMarcaje').classList.add('hidden');
+  $('#appAdmin').classList.add('hidden');
+  $('#appKiosco').classList.remove('hidden');
+  $('#kioLogo').src = LOGO; $('#kioLogo').alt = CFG.empresa || '';
+  KIO.reloj = setInterval(kioReloj, 1000); kioReloj();
+  document.addEventListener('keydown', kioTecla);
+  document.addEventListener('contextmenu', e=>e.preventDefault());
+  document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible'){ kioDespierto(); kioLatido(); if(KIO.pantalla==='persona' && !KIO.ocupado) kioCamara(true); } else if(!KIO.ocupado) kioCamara(false); });
+  window.addEventListener('online', kioLatido);
+  kioDespierto();
+  kioCred() ? kioInicio() : kioActivar('');
+  kioLatido();
+}
+/* Que la pantalla no se apague (donde el navegador lo permite) */
+async function kioDespierto(){
+  try{ if(navigator.wakeLock && document.visibilityState==='visible') KIO.despierto = await navigator.wakeLock.request('screen'); }catch(e){}
+}
+
+/* Hora y fecha del servidor, en Lima aunque el equipo esté mal configurado */
+function kioReloj(){
+  const h = $('#kioHora'), f = $('#kioFecha'); if(!h) return;
+  if(KIO.desfase===null){ h.textContent = '--:--'; f.textContent = ''; return; }
+  const d = new Date(Date.now() + KIO.desfase), o = {timeZone:'America/Lima'};
+  h.textContent = d.toLocaleTimeString('es-PE', Object.assign({hour:'2-digit', minute:'2-digit', hourCycle:'h23'}, o));
+  f.textContent = d.toLocaleDateString('es-PE', Object.assign({weekday:'long', day:'numeric', month:'long'}, o)).replace(/^./, c=>c.toUpperCase());
+}
+
+/* Cada 5 minutos (cada 20 s si no hay red o si todavía no está encendido) */
+async function kioLatido(){
+  clearTimeout(KIO.latido);
+  if(kioCred()){
+    const t0 = Date.now(), r = await kioPedir('kioscoestado', {}, 15000);
+    if(r.ok){
+      KIO.desfase = Number(r.ahora) + (Date.now()-t0)/2 - Date.now();
+      KIO.nombreEquipo = r.nombre || '';
+      const antes = KIO.encendido; KIO.encendido = !!r.encendido;
+      kioReloj();
+      $('#kioNombre').textContent = KIO.nombreEquipo;
+      // Volvió a valer tras un corte, o lo encendieron desde el panel
+      if(KIO.pantalla==='activar' || (antes!==KIO.encendido && KIO.pantalla==='inicio')) kioInicio();
+    }
+  }
+  clearTimeout(KIO.latido);
+  KIO.latido = setTimeout(kioLatido, KIO.sinRed || !KIO.encendido ? 20000 : 300000);
+}
+
+function kioPoner(pantalla, html, vuelveEn){
+  KIO.pantalla = pantalla;
+  $('#kioCuerpo').innerHTML = html;
+  clearTimeout(KIO.vuelta);
+  if(vuelveEn) KIO.vuelta = setTimeout(kioInicio, vuelveEn);
+}
+
+/* --- Alta del equipo --- */
+function kioActivar(msg){
+  if(KIO.pantalla==='activar') return;                       // no borrar el código que se está escribiendo
+  kioCamara(false);
+  kioPoner('activar',
+    '<h1>Dar de alta este equipo</h1>'+
+    '<p class="kio-lead">En el panel, en <b>Configuración → Controles de marcas → Punto fijo de recepción</b>, toca «Agregar equipo» y escribe aquí el código.</p>'+
+    '<div id="kioMsg" aria-live="assertive">'+(msg ? '<div class="alert alert-warn">'+esc(msg)+'</div>' : '')+'</div>'+
+    '<input class="input kio-codigo" id="kioCodigo" aria-label="Código de alta" maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-2345">'+
+    '<button class="btn kio-btn" id="kioActivar">Activar equipo</button>'+
+    '<p class="kio-pie"><a href="#" id="kioSalir">Este no es el equipo de recepción: ir a la asistencia</a></p>');
+  const inp = $('#kioCodigo'), bt = $('#kioActivar');
+  inp.oninput = ()=>{ const v = inp.value.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,8); inp.value = v.length>4 ? v.slice(0,4)+'-'+v.slice(4) : v; };
+  bt.onclick = async ()=>{
+    if(inp.value.replace('-','').length !== 8){ $('#kioMsg').innerHTML = '<div class="alert alert-warn">El código tiene 8 letras y números.</div>'; return; }
+    bt.disabled = true; bt.textContent = 'Activando…';
+    let r; try{ r = await api('kioscoactivar', {codigo: inp.value, equipo: infoEquipo()}, {timeout:40000, soloPost:true}); }
+    catch(e){ r = {error:'No hay conexión con el servidor. Inténtalo de nuevo.'}; }
+    if(r && r.ok && r.secreto){
+      save(K_KIOSCO, {id:r.id, secreto:r.secreto});
+      // Pide el permiso de la cámara ahora, con quien está configurando delante
+      const cam = await kioCamara(true); kioCamara(false);
+      KIO.encendido = true; kioInicio(); kioLatido();
+      if(!cam) toast('La cámara no respondió: revisa el permiso del navegador. Sin foto, las marcas quedan por revisar.', 9000);
+      return;
+    }
+    bt.disabled = false; bt.textContent = 'Activar equipo';
+    $('#kioMsg').innerHTML = '<div class="alert alert-bad">'+esc((r && r.error) || 'No se pudo activar.')+'</div>';
+  };
+  $('#kioSalir').onclick = e=>{ e.preventDefault(); localStorage.removeItem(K_KIOSCO); location.replace(location.pathname); };
+}
+
+/* --- Inicio: el DNI --- */
+function kioInicio(){
+  kioCamara(false);
+  KIO.dni = ''; KIO.nombre = ''; KIO.tipo = ''; KIO.cid = ''; KIO.foto = null; KIO.oscuras = 0; KIO.ocupado = false;
+  if(!KIO.encendido){
+    return kioPoner('inicio', '<h1>Este equipo todavía no está encendido</h1>'+
+      '<p class="kio-lead">Ya está dado de alta. Cuando Administración encienda el punto fijo, aquí aparecerá el teclado. Mientras tanto, marca desde tu celular.</p>');
+  }
+  const teclas = ['1','2','3','4','5','6','7','8','9'].map(n=>'<button class="kio-tecla" data-k="'+n+'">'+n+'</button>').join('')+
+    '<button class="kio-tecla kio-sec" data-k="borrar" aria-label="Borrar el último número">⌫</button><button class="kio-tecla" data-k="0">0</button>'+
+    '<button class="kio-tecla kio-ok" data-k="ok" id="kioOk" aria-label="Continuar">'+ico('check')+'</button>';
+  kioPoner('inicio', '<h1>Marca tu asistencia</h1><p class="kio-lead">Escribe tu número de DNI</p>'+
+    '<div class="kio-dni" id="kioDni" aria-live="polite"></div><div id="kioMsg" aria-live="assertive"></div>'+
+    '<div class="kio-teclado">'+teclas+'</div>'+
+    '<p class="kio-pie">Al marcar se toma una foto para confirmar que eres tú. Solo la ve Administración y se borra a los 90 días.</p>');
+  $('#kioCuerpo').querySelectorAll('.kio-tecla').forEach(b=>b.onclick = ()=>kioPulsar(b.dataset.k));
+  kioPintarDni();
+}
+function kioPintarDni(){
+  const d = $('#kioDni'); if(!d) return;
+  // Se ven solo los dos últimos: quien espera detrás no tiene por qué leer el DNI
+  d.textContent = KIO.dni ? '•'.repeat(Math.max(0, KIO.dni.length-2)) + KIO.dni.slice(-2) : '';
+  $('#kioOk').disabled = KIO.dni.length < 8 || KIO.ocupado || KIO.sinRed;
+}
+function kioPulsar(k){
+  if(KIO.pantalla!=='inicio' || KIO.ocupado || !KIO.encendido) return;
+  clearTimeout(KIO.vuelta);
+  $('#kioMsg').innerHTML = '';
+  if(k==='ok') return kioBuscar();
+  KIO.dni = k==='borrar' ? KIO.dni.slice(0,-1) : (KIO.dni + k).slice(0,9);
+  kioPintarDni();
+  if(KIO.dni) KIO.vuelta = setTimeout(kioInicio, 20000);      // un DNI a medio escribir no se queda a la vista
+}
+function kioTecla(e){
+  if(KIO.pantalla!=='inicio' || e.ctrlKey || e.altKey || e.metaKey) return;
+  if(/^\d$/.test(e.key)) kioPulsar(e.key);
+  else if(e.key==='Backspace') kioPulsar('borrar');
+  else if(e.key==='Enter' && KIO.dni.length>=8 && !(e.target && e.target.classList && e.target.classList.contains('kio-tecla'))) kioPulsar('ok');
+}
+
+async function kioBuscar(){
+  if(KIO.dni.length < 8 || KIO.ocupado) return;
+  KIO.ocupado = true; kioPintarDni();
+  const dni = KIO.dni;
+  $('#kioMsg').innerHTML = '<div class="kio-espera"><span class="spin"></span> Buscando…</div>';
+  const r = await kioPedir('kioscopersona', {dni}, 30000);
+  KIO.ocupado = false;
+  if(KIO.pantalla!=='inicio' || KIO.dni!==dni) return;
+  if(!r.ok){
+    KIO.dni = ''; kioPintarDni();
+    $('#kioMsg').innerHTML = '<div class="alert alert-bad">'+(r.red
+      ? '<b>No hay conexión.</b> Todavía no se marcó nada. Espera un momento o avisa a Administración.'
+      : esc(r.error || 'El servidor no respondió. Inténtalo de nuevo.'))+'</div>';
+    KIO.vuelta = setTimeout(kioInicio, 9000);
+    return;
+  }
+  KIO.nombre = r.nombre;
+  if(r.toca==='RECIEN' || r.toca==='COMPLETA'){
+    return kioPoner('aviso', '<div class="kio-tick">'+ico('check')+'</div><h1>Hola, '+esc(r.nombre)+'</h1><p class="kio-lead">'+
+      (r.toca==='RECIEN' ? 'Tu marca ya quedó registrada hace un momento.' : 'Ya registraste tu entrada y tu salida de hoy.')+'</p>'+
+      '<button class="btn kio-btn btn-line" id="kioVolver">Listo</button>', 5000), kioVolverBtn();
+  }
+  KIO.tipo = r.toca;
+  kioConfirmar();
+}
+function kioVolverBtn(){ const v = $('#kioVolver'); if(v) v.onclick = kioInicio; }
+
+/* --- Confirmar: la persona se ve en la cámara y toca el botón --- */
+function kioConfirmar(aviso){
+  const ent = KIO.tipo==='ENTRADA';
+  kioPoner('persona', '<h1>Hola, '+esc(KIO.nombre)+'</h1>'+
+    '<div class="kio-cam"><video id="kioVideo" autoplay muted playsinline></video></div>'+
+    '<div id="kioMsg" aria-live="assertive">'+(aviso ? '<div class="alert alert-warn">'+esc(aviso)+'</div>' : '')+'</div>'+
+    '<button class="markbtn mb-in kio-marcar" id="kioMarcar"><span class="mb-icon">'+ico(ent?'login':'logout')+'</span>'+
+      '<span class="mb-label">MARCAR '+(ent?'ENTRADA':'SALIDA')+'</span><span class="mb-hint">Mira a la cámara y toca</span></button>'+
+    '<button class="btn kio-btn btn-line" id="kioVolver">No soy yo, volver</button>', 25000);
+  kioVolverBtn();
+  $('#kioMarcar').onclick = kioMarcar;
+  kioCamara(true);
+}
+
+/* Enciende o apaga la cámara. Devuelve si hay imagen. */
+async function kioCamara(encender){
+  if(!encender){
+    if(KIO.stream){ KIO.stream.getTracks().forEach(t=>t.stop()); KIO.stream = null; }
+    return false;
+  }
+  try{
+    const s = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user', width:{ideal:640}, height:{ideal:480}}, audio:false});
+    // Se canceló mientras la cámara encendía
+    if(KIO.pantalla!=='persona' && KIO.pantalla!=='activar'){ s.getTracks().forEach(t=>t.stop()); return false; }
+    if(KIO.stream) KIO.stream.getTracks().forEach(t=>t.stop());
+    KIO.stream = s;
+    const v = $('#kioVideo'); if(v){ v.srcObject = s; v.play().catch(()=>{}); }
+    return true;
+  }catch(e){
+    const c = document.querySelector('.kio-cam'); if(c && KIO.pantalla==='persona') c.classList.add('sin');
+    return false;
+  }
+}
+/* La foto de este instante, de 480 px de ancho. {foto:'', oscura:false} si no hay cámara. */
+async function kioTomarFoto(){
+  const v = $('#kioVideo');
+  for(let i=0; i<30 && KIO.stream && v && !(v.readyState>=2 && v.videoWidth); i++) await new Promise(r=>setTimeout(r,100));
+  if(!KIO.stream || !v || !v.videoWidth) return {foto:'', oscura:false};
+  const c = document.createElement('canvas'), k = 480/v.videoWidth;
+  c.width = 480; c.height = Math.round(v.videoHeight*k);
+  const g = c.getContext('2d'); g.drawImage(v, 0, 0, c.width, c.height);
+  // Cámara tapada: casi negra, o de un solo tono en toda la imagen
+  const d = g.getImageData(0, 0, c.width, c.height).data; let s = 0, s2 = 0, n = 0;
+  for(let i=0; i<d.length; i+=4*97){ const y = d[i]*.3 + d[i+1]*.59 + d[i+2]*.11; s += y; s2 += y*y; n++; }
+  const media = s/n, desvio = Math.sqrt(Math.max(0, s2/n - media*media));
+  return {foto: c.toDataURL('image/jpeg', 0.72), oscura: media < 25 || desvio < 5};
+}
+
+async function kioMarcar(){
+  if(KIO.ocupado || KIO.pantalla!=='persona') return;
+  KIO.ocupado = true; clearTimeout(KIO.vuelta);
+  const bt = $('#kioMarcar'); bt.disabled = true; $('#kioVolver').classList.add('hidden');
+  bt.querySelector('.mb-label').textContent = 'REGISTRANDO…'; bt.querySelector('.mb-hint').textContent = 'No te vayas todavía';
+  const f = await kioTomarFoto();
+  if(f.oscura && KIO.oscuras < 1){
+    KIO.oscuras++; KIO.ocupado = false;
+    return kioConfirmar('No se ve tu cara. Destapa la cámara, ponte de frente y vuelve a tocar.');
+  }
+  const v = $('#kioVideo'); if(v) v.pause();
+  // El mismo código en cada reintento: si el servidor ya la guardó, no la repite
+  KIO.cid = 'K' + Date.now().toString(36) + Array.from(crypto.getRandomValues(new Uint8Array(8)), x=>(x%36).toString(36)).join('');
+  const datos = {dni:KIO.dni, tipo:KIO.tipo, cid:KIO.cid, foto:f.foto, oscura:f.oscura};
+  let r = null;
+  for(let i=0; i<3; i++){
+    r = await kioPedir('kioscomarcar', datos, 35000);
+    if(r.ok || (!r.red && r.motivo)) break;                   // registrada, o rechazada por una regla
+    if(KIO.pantalla!=='persona') return;
+    if(i<2){ bt.querySelector('.mb-hint').textContent = 'La conexión está lenta, reintentando…'; await new Promise(x=>setTimeout(x, 1500)); }
+  }
+  kioCamara(false); KIO.ocupado = false;
+  if(KIO.pantalla!=='persona') return;                        // dado de baja o apagado en ese momento
+  if(r.ok){
+    const ent = r.tipo==='ENTRADA';
+    kioPoner('listo', '<div class="kio-tick">'+ico('check')+'</div><h1>¡Listo, '+esc(r.nombre)+'!</h1>'+
+      '<p class="kio-hora">'+esc(r.hora)+'</p><p class="kio-lead">'+(ent?'Entrada registrada':'Salida registrada')+
+      (r.revisar ? '. Administración la va a revisar porque la foto no salió bien.' : '')+'</p>'+
+      '<button class="btn kio-btn btn-line" id="kioVolver">Siguiente persona</button>', r.revisar ? 7000 : 4000);
+    return kioVolverBtn();
+  }
+  kioPoner('fallo', '<div class="kio-tick mal">'+ico('x')+'</div><h1>'+(r.motivo ? 'No se registró' : 'No pudimos confirmarlo')+'</h1><p class="kio-lead">'+
+    (r.motivo ? esc(r.error || '') : 'Se cortó la conexión. Vuelve a escribir tu DNI en un momento: si tu marca entró, te lo diremos. Si sigue igual, avisa a Administración.')+'</p>'+
+    '<button class="btn kio-btn" id="kioVolver">Volver</button>', 12000);
+  kioVolverBtn();
+}
+
 /* ---------- 8. ARRANQUE ---------- */
 function boot(){
+  if(MODO_KIOSCO) return kioIniciar();
   $('#brandLogo').src = LOGO;
   $('#brandLogo').alt = CFG.empresa;
   $('#adLogo').src = LOGO;
@@ -9193,7 +9577,7 @@ function tabHoy(b){
     barra + resumen +
     // #waIndividuales está siempre: vacía (data-total="0") si no hay a quién avisar.
     // Así la tarea de Cowork distingue "nadie pendiente" de "el panel cambió".
-    '<div class="hatn">'+(bloqueAvisosWhatsApp(filas, f, esHoy) || '<ul id="waIndividuales" data-total="0" hidden></ul>')+(esHoy ? bandejaPendientes() : avisoPermisosPendientes())+'</div>'+
+    '<div class="hatn">'+(bloqueAvisosWhatsApp(filas, f, esHoy) || '<ul id="waIndividuales" data-total="0" hidden></ul>')+(esHoy ? bandejaPendientes() + tiraKiosco() : avisoPermisosPendientes())+'</div>'+
     (grupos || '<div class="empty">'+(q ? 'Nadie coincide con “'+esc(HOY_BUSCA)+'”.' : 'Ningún colaborador coincide con los filtros.')+'</div>')+
     notaExentos();
 
@@ -9241,7 +9625,7 @@ function tabHoy(b){
           '<b>'+esc(titulo(r.e.nombre))+(remoto?' <span class="hrem">🏠 remoto</span>':'')+'</b><small>'+sub+'</small></div></div>'+
         '<div class="htimes">'+
           '<div class="ht hent'+(j.entrada?'':' vacio')+'"><span class="hl">Entrada</span><b>'+(j.entrada?j.entrada.hora:'—')+'</b>'+
-            (j.entrada&&j.entrada.origen&&j.entrada.origen!=='APP'?' <span class="tag tag-warn" style="font-size:9px">'+esc(j.entrada.origen)+'</span>':'')+
+            (j.entrada&&!deApp(j.entrada)?' <span class="tag tag-warn" style="font-size:9px">'+esc(j.entrada.origen)+'</span>':'')+
             '<small>'+(r.hor&&r.hor.in?'debía '+esc(r.hor.in):'')+'</small></div>'+
           '<div class="ht'+(salHora==='<b>—</b>'?' vacio':'')+'"><span class="hl">Salida</span>'+salHora+'<small>'+(r.hor&&r.hor.out?'sale '+esc(r.hor.out):'')+'</small></div>'+
           '<div class="ht'+(horas==='—'?' vacio':'')+'"><span class="hl">Horas</span><b>'+horas+'</b><small>'+(t.hay&&t.enCurso?'en curso':'')+'</small></div>'+
@@ -9920,7 +10304,8 @@ function situacionDe(m){
     else if(d===0) partes.push('<span style="color:var(--muted)">Domingo'+(domingoTrabajado(m.fecha)?' de apertura':'')+'</span>');
     else if(d===6) partes.push('<span style="color:var(--muted)">Sábado'+(sabadoTrabajado(m.fecha)?' laborable':'')+'</span>');
   }
-  if(m.origen && m.origen!=='APP')
+  if(m.origen==='KIOSCO') partes.push(tagKiosco(m)+(m.motivo?' '+esc(m.motivo):'')+' '+botonFotoKiosco(m));
+  else if(!deApp(m))
     partes.push('<span class="tag tag-warn" style="font-size:9px">'+esc(m.origen)+'</span>'+(m.motivo?' '+esc(m.motivo):''));
   // v27: el servidor la dejó por revisar (llegó tarde, celular sin aprobar, motivo fuera de lista)
   if(m.revision==='POR_REVISAR')
@@ -11584,13 +11969,15 @@ function registroManual(fechaDef, empDef, tipoDef){
    interruptor encendido; con todo apagado el panel es el de siempre.
    ══════════════════════════════════════════════════════════════ */
 
+/* Los controles que pueden dejar marcas por revisar */
+const conPorRevisar = ()=> ['controlCelulares','controlDiferidos','controlManuales','controlGestion','controlKiosco'].some(ctlOn) || llaveOblig();
 /* Lo pendiente de los controles para la bandeja del día (solo administración) */
 function pendientesControles(){
   const out = {celulares:[], revisar:0, llaves:[]};
   if(ROL !== 'admin') return out;
   if(ctlOn('controlCelulares')) out.celulares = celularesPorAprobar();
   out.llaves = llavesPorAprobar();
-  if(ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales') || ctlOn('controlGestion') || llaveOblig())
+  if(conPorRevisar())
     out.revisar = MAR.filter(m=>m.revision==='POR_REVISAR').length;
   return out;
 }
@@ -11598,7 +11985,7 @@ function pendientesControles(){
 /* Las sub pestañas de Reportes según los interruptores y el rol */
 function subsReportes(){
   const s = [['res','Resumen'],['col','Colaboradores'],['mar','Marcajes'],['aus','Ausencias y permisos'],['sup','Suplantación']];
-  if(ROL === 'admin' && (ctlOn('controlCelulares') || ctlOn('controlDiferidos') || ctlOn('controlManuales') || ctlOn('controlGestion') || llaveOblig())) s.push(['rev','Por revisar']);
+  if(ROL === 'admin' && conPorRevisar()) s.push(['rev','Por revisar']);
   if(ctlOn('controlManuales')) s.push(['man','Marcas manuales']);
   // Aparece en cuanto la ubicación bloqueó a alguien al menos una vez
   if(BLOQ_FILAS > 0 || REP_SUB === 'blq') s.push(['blq','Bloqueos de ubicación']);
@@ -11850,13 +12237,13 @@ async function pintarPorRevisar(cont, recargar){
               (llegada && !isNaN(llegada.getTime()) ? '<div style="font-size:11px;color:var(--muted)">llegó '+
                 (hoyISO(llegada)===m.fecha ? 'a las '+hhmm(llegada) : 'el '+fechaCorta(hoyISO(llegada))+' '+hhmm(llegada))+'</div>' : '')+'</td>'+
             '<td data-l="Tipo"><span class="tag '+(m.tipo==='ENTRADA'?'tag-ok':'tag-warn')+'">'+esc(m.tipo)+'</span>'+
-              (m.origen && m.origen!=='APP' ? ' <span class="tag tag-neutral" style="font-size:9px">'+esc(m.origen)+'</span>' : '')+'</td>'+
+              (deApp(m) ? (m.origen==='KIOSCO' ? ' '+tagKiosco(m) : '') : ' <span class="tag tag-neutral" style="font-size:9px">'+esc(m.origen)+'</span>')+'</td>'+
             '<td class="tc-wide" data-l="Por qué" style="white-space:normal;min-width:220px">'+
               razonesRevision(m).map(t=>'<div>'+esc(t)+'</div>').join('')+
-              (m.origen && m.origen!=='APP' && m.motivo ? '<div style="font-size:12px;color:var(--muted)">Motivo: '+esc(String(m.motivo).split(' · ').filter(x=>!/^Por revisar:/.test(x)).join(' · '))+'</div>' : '')+
+              (!deApp(m) && m.motivo ? '<div style="font-size:12px;color:var(--muted)">Motivo: '+esc(String(m.motivo).split(' · ').filter(x=>!/^Por revisar:/.test(x)).join(' · '))+'</div>' : '')+
               (m.registradoPor ? '<div style="font-size:12px;color:var(--muted)">Cargó: '+esc(m.registradoPor)+'</div>' : '')+'</td>'+
             '<td class="tc-wide"><div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">'+
-              '<button class="btn btn-sm" data-rvok="'+esc(m.id)+'">Aprobar</button>'+
+              botonFotoKiosco(m)+'<button class="btn btn-sm" data-rvok="'+esc(m.id)+'">Aprobar</button>'+
               (rech ? '<button class="btn btn-sm btn-line" data-rvno="'+esc(m.id)+'" style="color:var(--danger);border-color:var(--danger)" '+
                         'title="Pasa a valer la hora de llegada ('+esc(llegada ? hhmm(llegada) : '')+')">Rechazar</button>'
                     : '<button class="btn btn-sm btn-line" data-rvcorr="'+esc(m.empId+'|'+m.fecha)+'" title="Si no vale, se borra desde Corregir y queda rastro">Corregir</button>')+
@@ -12018,7 +12405,7 @@ async function pintarManuales(cont, desde, hasta, empId){
   if(!cont.isConnected) return;
   const ms = (r.marcajes||[]).filter(m=>!empId || m.empId===empId)
     .sort((a,b)=>(b.fecha+' '+b.hora).localeCompare(a.fecha+' '+a.hora));
-  const cargadas = ms.filter(m=>m.origen!=='APP');
+  const cargadas = ms.filter(m=>!deApp(m));
   const n = {total:cargadas.length, auto:ms.filter(m=>m.autorregistro).length, sin:ms.filter(m=>m.sinAutor).length,
              casa:ms.filter(m=>m.homeOffice).length, rev:ms.filter(m=>m.revision==='POR_REVISAR').length};
   const porAutor = (r.porAutor||[]).slice().sort((a,b)=>b.total-a.total);
@@ -12096,6 +12483,165 @@ async function exportarManuales(desde, hasta, empId){
   toast('Excel descargado');
 }
 
+/* ---------- Punto fijo de recepción (controlKiosco): panel ----------
+   El equipo de la entrada: darlo de alta y de baja, ver si está vivo, permitir los
+   celulares por hoy si falla y mirar la foto de una marca. Solo administración. */
+const KIO_LISTA = {datos:null};
+function seccionKiosco(estado, sw){
+  return '<div class="cfg" style="grid-column:1/-1"><h3>Punto fijo de recepción'+estado+'</h3>'+
+    '<p class="hint">Un equipo de la empresa en la entrada: la persona escribe su DNI, se toma una foto y marca. Encendido, y con un equipo activo, '+
+      'el personal presencial de esa sede <b>ya no marca su entrada desde el celular</b>. Siguen con el celular las salidas, el trabajo remoto, '+
+      '«Trabajar desde casa» aprobado, las comisiones de servicio y las sedes sin equipo. La foto la ve solo Administración y se borra a los 90 días.</p>'+
+    sw('controlKiosco')+
+    '<div id="kioCaja"><p style="color:var(--muted);font-size:13px">Cargando los equipos…</p></div></div>';
+}
+async function pintarKioscos(b){
+  const c = b.querySelector('#kioCaja'); if(!c) return;
+  // Lo de esta caja se guarda solo: no cuenta como «cambios sin guardar»
+  ['input','change'].forEach(ev=>c.addEventListener(ev, e=>e.stopPropagation()));
+  let r = null;
+  try{ r = await api('kioscos', {}, {timeout:20000}); }catch(e){}
+  if(!c.isConnected) return;
+  if(!r || !r.ok){
+    c.innerHTML = '<div class="alert alert-warn" style="text-align:left">'+(r && /desconocida/.test(r.error||'')
+      ? 'El servidor todavía no tiene el punto fijo: publica el Codigo.gs de esta versión.' : 'No se pudieron traer los equipos. '+esc((r && r.error) || 'Sin conexión.'))+'</div>';
+    return;
+  }
+  KIO_LISTA.datos = r;
+  const vivos = r.kioscos.filter(k=>k.estado==='ACTIVO' || k.estado==='PENDIENTE'), bajas = r.kioscos.filter(k=>k.estado==='BAJA');
+  const tag = k=>k.estado==='PENDIENTE' ? '<span class="tag tag-warn">ESPERA SU CÓDIGO</span>'
+    : k.vistoMin===null ? '<span class="tag tag-warn">SIN CONTACTO</span>'
+    : k.vistoMin<=15 ? '<span class="tag tag-ok">EN LÍNEA</span>' : '<span class="tag tag-bad">SIN CONTACTO DESDE '+esc(fechaCorta(k.visto.slice(0,10)))+' '+esc(k.visto.slice(11))+'</span>';
+  const activos = vivos.filter(k=>k.estado==='ACTIVO').length;
+  c.innerHTML =
+    (ctlOn('controlKiosco') && !activos ? '<div class="alert alert-warn" style="text-align:left">Está encendido pero no hay ningún equipo activo: todos siguen marcando con su celular.</div>' : '')+
+    (vivos.length ? '<div class="tblwrap"><div class="tblscroll"><table class="tcards"><thead><tr><th>Equipo</th><th>Sede</th><th>Estado</th><th>Alta</th><th></th></tr></thead><tbody>'+
+      vivos.map(k=>'<tr><td class="name">'+esc(k.nombre)+'</td><td data-l="Sede">'+esc(k.sedeNombre)+'</td><td data-l="Estado">'+tag(k)+'</td>'+
+        '<td data-l="Alta" style="font-size:12.5px;color:var(--muted)">'+esc(fechaCorta(k.creado.slice(0,10)))+' · '+esc(k.creadoPor)+(k.equipo ? '<br>'+esc(k.equipo) : '')+'</td>'+
+        '<td class="tc-wide"><button class="btn btn-sm btn-line" data-kbaja="'+esc(k.id)+'" style="color:var(--danger);border-color:var(--danger)">Dar de baja</button></td></tr>').join('')+
+      '</tbody></table></div></div>' : '<p style="font-size:13px;color:var(--muted)">Todavía no hay ningún equipo. Puedes dejarlo listo antes de encender el control.</p>')+
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button class="btn btn-sm" id="kioAlta">+ Agregar equipo</button>'+
+      (ctlOn('controlKiosco') ? botonEmergenciaKiosco(!!r.libre) : '')+'</div>'+
+    (r.libre ? '<div class="alert alert-warn" style="text-align:left;margin:12px 0 0"><b>Hoy se permite marcar la entrada desde el celular.</b> Lo permitió '+esc(r.libre.por)+
+      ' a las '+esc(r.libre.hora)+': '+esc(r.libre.motivo)+'. Vence solo al terminar el día.</div>' : '')+
+    '<p style="font-size:12.5px;color:var(--muted);margin:12px 0 0;line-height:1.55">'+
+      (r.disparador ? 'Borrado automático de fotos a los '+esc(r.dias)+' días: activo'+(r.purga ? ' (última revisión: '+esc(fechaCorta(r.purga.el.slice(0,10)))+' '+esc(r.purga.el.slice(11))+')' : '')+'.'
+        : r.kioscos.some(k=>k.activado) || ctlOn('controlKiosco') ? '<b style="color:var(--danger)">El borrado automático de fotos no está instalado:</b> en Apps Script, ejecuta una vez la función kioscoInstalarDisparador.' : 'El borrado automático de fotos se instala solo al activar el primer equipo.')+
+      (r.purga && r.purga.problema ? ' <b style="color:var(--danger)">'+esc(r.purga.problema)+'</b>' : '')+
+      (bajas.length ? ' Dados de baja: '+bajas.map(k=>esc(k.nombre)+' ('+esc(fechaCorta(k.bajaEl.slice(0,10)))+', '+esc(k.bajaPor)+')').join('; ')+'.' : '')+'</p>';
+  c.querySelector('#kioAlta').onclick = ()=>altaKiosco(b);
+  c.querySelectorAll('[data-kbaja]').forEach(x=>x.onclick = async ()=>{
+    const k = vivos.find(z=>z.id===x.dataset.kbaja);
+    const unico = k.estado==='ACTIVO' && activos===1 && ctlOn('controlKiosco');
+    if(!confirm('Dar de baja «'+k.nombre+'».\n\nDesde este momento ese equipo no puede marcar por nadie. Para volver a usarlo habrá que darlo de alta otra vez.'+
+       (unico ? '\n\nEs el único equipo activo: sin él, todos vuelven a marcar su entrada desde el celular.' : ''))) return;
+    x.disabled = true;
+    let q = null; try{ q = await api('kioscobaja', {id:k.id}, {timeout:30000, soloPost:true}); }catch(e){}
+    toast(q && q.ok ? 'Equipo dado de baja' : (q && q.error) || 'Sin conexión: no se dio de baja');
+    sincronizarArranque().catch(()=>{});
+    pintarKioscos(b);
+  });
+}
+function altaKiosco(b){
+  const m = document.createElement('div'); m.className = 'modal';
+  const sedes = todasLasSedes();
+  m.innerHTML = '<div class="box"><h2>Agregar equipo de recepción</h2><div id="kaCuerpo">'+
+    '<div class="field"><label for="kaN">Nombre del equipo</label><input class="input" id="kaN" maxlength="40" value="Recepción"></div>'+
+    '<div class="field"><label for="kaS">Sede donde va a estar</label><select class="input" id="kaS">'+sedes.map(s=>'<option value="'+esc(s.id)+'">'+esc(s.nombre)+'</option>').join('')+'</select></div>'+
+    '<div id="kaErr"></div><button class="btn" id="kaOk">Crear código</button></div>'+
+    '<button class="btn btn-line" id="kaX" style="margin-top:10px">Cerrar</button></div>';
+  document.body.appendChild(m);
+  m.querySelector('#kaX').onclick = ()=>{ m.remove(); if(b.isConnected) pintarKioscos(b); sincronizarArranque().catch(()=>{}); };
+  m.querySelector('#kaOk').onclick = async ()=>{
+    const bt = m.querySelector('#kaOk'); bt.disabled = true; bt.textContent = 'Creando…';
+    let r = null;
+    try{ r = await api('kioscoalta', {nombre:m.querySelector('#kaN').value, sede:m.querySelector('#kaS').value}, {timeout:30000, soloPost:true}); }catch(e){}
+    if(!r || !r.ok){
+      bt.disabled = false; bt.textContent = 'Crear código';
+      m.querySelector('#kaErr').innerHTML = '<div class="alert alert-bad">'+esc((r && r.error) || 'Sin conexión con el servidor.')+'</div>';
+      return;
+    }
+    const enlace = location.origin + location.pathname + '?kiosco=1';
+    m.querySelector('#kaCuerpo').innerHTML = '<p style="margin:0 0 6px">Código para <b>'+esc(r.nombre)+'</b> (vale '+esc(r.minutos)+' minutos y una sola vez):</p>'+
+      '<div class="kio-codigo" id="kaCod" style="text-align:center;margin:6px 0 16px">'+esc(r.codigo)+'</div>'+
+      '<ol style="margin:0 0 14px;padding-left:20px;line-height:1.7;font-size:14.5px"><li>En el equipo de recepción abre <b id="kaUrl" style="word-break:break-all">'+esc(enlace)+'</b></li>'+
+      '<li>Escribe el código y toca «Activar equipo»</li><li>Cuando pregunte por la cámara, elige <b>Permitir</b></li></ol>';
+  };
+}
+
+function botonEmergenciaKiosco(libre){
+  return libre ? '<button class="btn btn-sm btn-line" data-kemer="0">Volver a exigir el equipo</button>'
+               : '<button class="btn btn-sm btn-line" data-kemer="1">El equipo falla: permitir celulares hoy</button>';
+}
+/* En Hoy, para que la salida de emergencia esté a un toque a las 9 de la mañana */
+function tiraKiosco(){
+  if(ROL!=='admin' || !ctlOn('controlKiosco') || !KIO_APP) return '';
+  const libre = kioLibreHoy(), hay = KIO_APP.sedes.length;
+  return '<div class="alert '+(libre || !hay ? 'alert-warn' : 'alert-info')+'" id="tiraKio" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;text-align:left">'+
+    '<span style="flex:1 1 240px">'+(!hay ? 'El punto fijo está encendido pero no hay ningún equipo activo: todos marcan con su celular.'
+      : libre ? 'Hoy se permite marcar la entrada desde el celular.' : 'Las entradas se marcan en el equipo de recepción.')+'</span>'+
+    (hay ? botonEmergenciaKiosco(libre) : '')+'</div>';
+}
+async function emergenciaKiosco(permitir){
+  const enviar = async motivo=>{
+    let r = null;
+    try{ r = await api('kioscoemergencia', {permitir, motivo}, {timeout:30000, soloPost:true}); }catch(e){}
+    if(!r || !r.ok) return (r && r.error) || 'Sin conexión: no se cambió nada.';
+    if(KIO_APP) guardarKioApp({sedes:KIO_APP.sedes, libre:!!r.libre});
+    toast(permitir ? 'Listo: hoy se puede marcar la entrada desde el celular' : 'La entrada vuelve al equipo de recepción', 5000);
+    const caja = $('#kioCaja');
+    if(caja) pintarKioscos(caja.closest('.apanel') || document); else renderTab();
+    return '';
+  };
+  if(!permitir){
+    if(!confirm('Desde ahora la entrada en oficina se marca otra vez solo en el equipo de recepción.\n\nLo que ya se marcó desde el celular hoy sigue valiendo. ¿Continuar?')) return;
+    const e = await enviar(''); if(e) toast(e);
+    return;
+  }
+  const m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = '<div class="box"><h2>Permitir celulares hoy</h2>'+
+    '<p style="font-size:14.5px;line-height:1.55;margin:0 0 14px">Todos podrán marcar su entrada desde su celular <b>solo por hoy</b>, con la ubicación de siempre. '+
+    'Queda registrado que lo permitiste tú y se avisa por correo. Quien tenga la app abierta debe tocar «Volver a comprobar».</p>'+
+    '<div class="field"><label for="keM">¿Qué pasó con el equipo?</label><input class="input" id="keM" maxlength="200" placeholder="No hay internet en recepción"></div>'+
+    '<div id="keErr"></div><button class="btn" id="keOk">Permitir celulares hoy</button><button class="btn btn-line" id="keX" style="margin-top:10px">Cancelar</button></div>';
+  document.body.appendChild(m);
+  m.querySelector('#keX').onclick = ()=>m.remove();
+  m.querySelector('#keOk').onclick = async ()=>{
+    const bt = m.querySelector('#keOk'), t = m.querySelector('#keM').value.trim();
+    if(t.length < 5){ m.querySelector('#keErr').innerHTML = '<div class="alert alert-warn">Escribe en pocas palabras qué pasó.</div>'; return; }
+    bt.disabled = true;
+    const e = await enviar(t);
+    if(!e) return m.remove();
+    bt.disabled = false; m.querySelector('#keErr').innerHTML = '<div class="alert alert-bad">'+esc(e)+'</div>';
+  };
+}
+
+/* La foto de una marca. Se pide al tocar y no se guarda en ningún lado del navegador. */
+const botonFotoKiosco = m=> m.origen==='KIOSCO' && m.foto==='OK' && ROL==='admin'
+  ? '<button class="btn btn-sm btn-line" data-kfoto="'+esc(m.id)+'">Ver foto</button>' : '';
+async function verFotoKiosco(id){
+  const x = MAR.concat(REV.lista||[]).find(z=>z.id===id);
+  const m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = '<div class="box"><h2>Foto de la marca</h2>'+
+    (x ? '<p style="margin:0 0 12px"><b>'+esc(nombrePropio(x.nombre))+'</b> · '+esc(x.tipo==='ENTRADA'?'Entrada':'Salida')+' · '+esc(fechaCorta(x.fecha))+' '+esc(x.hora)+'</p>' : '')+
+    '<div id="kfCaja" style="min-height:120px;display:grid;place-items:center"><span class="spin"></span></div>'+
+    '<button class="btn btn-line" id="kfX" style="margin-top:14px">Cerrar</button></div>';
+  document.body.appendChild(m);
+  m.querySelector('#kfX').onclick = ()=>m.remove();
+  let r = null;
+  try{ r = await api('kioscofoto', {id}, {timeout:40000, soloPost:true}); }catch(e){}
+  const c = m.querySelector('#kfCaja'); c.innerHTML = '';
+  if(r && r.ok && /^data:image\/jpeg;base64,[A-Za-z0-9+\/=]+$/.test(r.foto||'')){
+    const i = document.createElement('img'); i.alt = 'Foto tomada al marcar'; i.src = r.foto; i.style.cssText = 'max-width:100%;border-radius:16px';
+    c.appendChild(i);
+  }else c.innerHTML = '<div class="alert alert-warn">'+esc((r && r.error) || 'Sin conexión con el servidor.')+'</div>';
+}
+document.addEventListener('click', e=>{
+  const t = e.target && e.target.closest ? e.target.closest('[data-kfoto],[data-kemer]') : null;
+  if(!t) return;
+  if(t.dataset.kfoto) verFotoKiosco(t.dataset.kfoto); else emergenciaKiosco(t.dataset.kemer==='1');
+});
+
 /* ---------- Configuración → Controles de marcas ----------
    Los cinco interruptores de Config y sus opciones. Guardar manda solo estas
    claves junto con la configuración de siempre; el servidor reescribe la hoja,
@@ -12114,7 +12660,7 @@ async function tabControles(b){
   try{ await sincronizarArranque({reciente: 5000}); }catch(e){}
   try{ const r = await api('usuarios', {}, {timeout:20000}); if(r && r.ok) us = r.usuarios || []; }catch(e){}
   if(TAB !== 'cfg' || CFG_SEC !== 'controles' || !b.isConnected) return;
-  const viejo = VERSIONES.servidor !== null && VERSIONES.servidor < 31;
+  const viejo = VERSIONES.servidor !== null && VERSIONES.servidor < 33;
 
   const v = k=>CTL[k] == null ? '' : String(CTL[k]);
   const ayuda = t=>'<div style="font-size:11.5px;color:var(--muted);margin-top:4px;line-height:1.45">'+t+'</div>';
@@ -12141,7 +12687,7 @@ async function tabControles(b){
         'Enciéndelos de a uno. Guardar aplica el cambio al instante; si cambias la hoja Config a mano, vuelve aquí y pulsa Guardar '+
         '(o Reparar), porque el servidor la recuerda hasta 15 minutos.</p>'+
       (viejo ? '<div class="alert alert-bad" style="margin:12px 0 0">El servidor tiene la versión '+esc(VERSIONES.servidor)+
-               ' y estos controles necesitan la 31. Hasta que se publique, encenderlos puede no hacer nada.</div>' : '')+
+               ' y estos controles necesitan la 33. Hasta que se publique, encenderlos puede no hacer nada.</div>' : '')+
       (sinVinculo.length
         ? '<div class="alert alert-warn" style="margin:12px 0 0;text-align:left"><b>Antes de encender:</b> estos usuarios no están vinculados a su colaborador: '+
           sinVinculo.map(u=>'<b>'+esc(u.nombre)+'</b> ('+esc(u.usuario)+')').join(', ')+'. '+
@@ -12255,6 +12801,8 @@ async function tabControles(b){
         ayuda('El documento del memorándum se prepara aparte; aquí solo se registra que corresponde y cuándo se entregó.')+'</div></div>'+
     '</div>'+
 
+    seccionKiosco(estado('controlKiosco'), sw)+
+
     '<div class="cfg" style="grid-column:1/-1"><h3>Quién resuelve lo de RR.HH.</h3>'+
       '<p class="hint">Lo de una persona que está en las listas de arriba (por ejemplo, la marca o el permiso de la propia RR.HH.) no lo resuelve ella.</p>'+
       txt('aprobadoresSuplentes', 'Usuarios suplentes', 'diego', 'Separados por coma. Vacío: otro de la misma lista o un administrador.')+
@@ -12274,6 +12822,7 @@ async function tabControles(b){
     '<div class="csave" id="ctlBar"><span id="ctlTxt">Los cambios de esta sección se guardan con este botón.</span>'+
       '<span class="grow"></span><button class="btn btn-sm" id="ctlG">Guardar controles</button></div>';
 
+  pintarKioscos(b);
   const bar = b.querySelector('#ctlBar');
   const sucio = ()=>{ bar.classList.add('sucio'); b.querySelector('#ctlTxt').textContent = '✏️ Tienes cambios sin guardar'; };
   b.addEventListener('input', ev=>{ if(!ev.target.closest('#ctlBar')) sucio(); });
