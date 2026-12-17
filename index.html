@@ -3498,25 +3498,30 @@ async function apiPedido(accion, datos, opts){
 
   // 1) POST sin cabeceras propias: así el navegador no dispara preflight,
   //    que es lo que rompe las peticiones a Apps Script.
-  let motivoPost = '';
+  //    El límite cubre también la lectura de la respuesta: si llega el inicio y no el
+  //    resto, sin él no terminaba nunca y la marca no pasaba a la cola. Va con race
+  //    porque no todos los navegadores cortan la lectura al abortar.
+  let motivoPost = '', corte = null;
   try{
     const ctrl = new AbortController();
-    const corte = setTimeout(()=>ctrl.abort(), ms);
-    const r = await fetch(CFG.apiUrl, {
+    const tarde = new Promise((_, no)=>{ corte = setTimeout(()=>{ ctrl.abort(); no({name:'AbortError'}); }, ms); });
+    const r = await Promise.race([tarde, fetch(CFG.apiUrl, {
       method:'POST', body:JSON.stringify(cuerpo), redirect:'follow', signal:ctrl.signal
-    });
-    clearTimeout(corte);
+    })]);
     if(r.ok){
       let j = null;
-      try{ j = await r.json(); }
-      catch(e){ motivoPost = 'el servidor respondió algo que no es la app (¿acceso de la implementación restringido?)'; }
+      try{ j = await Promise.race([tarde, r.json()]); }
+      catch(e){
+        if(!(e instanceof SyntaxError)) throw e;         // se cortó o se agotó el tiempo: no es que responda otra cosa
+        motivoPost = 'el servidor respondió algo que no es la app (¿acceso de la implementación restringido?)';
+      }
       if(j){ SRV_ESTADO = {ok:true, msg:'', ultimo:Date.now()}; return j; }
     } else motivoPost = 'el servidor respondió con error '+r.status;
   }catch(e){
     // al plan B; se anota por qué, para poder decírselo a quien lo vea
     motivoPost = e && e.name==='AbortError' ? 'no respondió en '+Math.round(ms/1000)+' s'
                : (navigator.onLine===false ? 'este equipo no tiene internet' : 'la conexión fue rechazada');
-  }
+  }finally{ clearTimeout(corte); }
 
   if(opts.soloPost){
     SRV_ESTADO = {ok:false, msg:'Sin conexión con el servidor: '+motivoPost, ultimo:Date.now()};
@@ -3699,7 +3704,7 @@ async function enviarCola(){
           // no cambia nada y se quedaba atascado para siempre. Sale de la cola y
           // queda rastro en el registro de actividad.
           COLA = COLA.filter(x=>x.cid !== item.cid); saveCola();
-          LOG.unshift({ts:Date.now(), tipo:'COLA_RECHAZADA', valor:(item.ident||'')+' · '+(r.error||'')});
+          LOG.unshift({ts:Date.now(), tipo:'COLA_RECHAZADA', cid:item.cid, valor:(item.ident||'')+' · '+(r.error||'')});
           LOG = LOG.slice(0,300); save(K.log,LOG);
         }
       }catch(e){ break; }            // sigue sin red: se reintenta más tarde
@@ -4097,7 +4102,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-17.5';
+const APP_VERSION = '2026-12-17.6';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -8576,6 +8581,7 @@ $('#btnExit').addEventListener('click', ()=>{
   ROL='admin'; CLAVE=''; USUARIO=null;   // al salir se olvidan rol y clave: la próxima vez se vuelve a pedir
   olvidarSesion();
   SESION_N++;                                   // lo que vuelva de antes ya no se aplica
+  CFG_BORRADOR = null; CTL_BORRADOR = null;     // lo que quedó escrito sin guardar era de esa sesión
   PANEL_SYNC.ult = 0; PANEL_SYNC.error = ''; PANEL_SYNC.fallos = 0; PANEL_SYNC.corriendo = false;
   FOTO_T = 0; pintarFoto();
   for(const k in EN_CURSO) delete EN_CURSO[k];
@@ -11086,13 +11092,13 @@ function resolverPermiso(ids, decision){
   const ESCRIBEN = ['JORNADA','ENTRADA_FALLIDA','ENTRADA_OLVIDO','SALIDA_OLVIDO'];
   const hechos = {};     // por id: lo que respondió el servidor. Lo ya resuelto no se vuelve a mandar al reintentar
   const sinMarca = [];
-  let conJornada = false, avisoGes = '', dudoso = false, terminado = false;
+  let conJornada = false, avisoGes = '', dudoso = false, terminado = false, deAUno = false;
   // Vacaciones y descansos: la ausencia se anota para los días que sí quedaron, aunque falle otro
   const aus = {creadas:[], de:''}, conAus = ()=>aprobar ? ps.filter(p=>hechos[p.id] && tipoReal(p).ausencia) : [];
   const claveAus = ()=>conAus().map(p=>p.id).join();
   const anotarAusencia = async (quien, pon)=>{
     const k = claveAus();
-    if(k === aus.de) return true;
+    if(k === aus.de || sinAdmin()) return true;          // el servidor solo se la acepta a administración: se avisa al terminar
     let r;
     try{ r = await registrarAusenciaDePermisos(conAus(), ps.filter(p=>!hechos[p.id]), quien, aus.creadas, pon); }
     catch(e){ r = sinRespuesta(); }
@@ -11123,13 +11129,16 @@ function resolverPermiso(ids, decision){
       const ok = await sincronizarArranque().catch(()=>false);
       if(!ok){ toast('⚠ El servidor no respondió y no sabemos si quedó '+(aprobar?'aprobado':'rechazado')+'. Míralo en Permisos antes de volver a intentarlo.', 9000); return; }
       mirarLista();
-      if(!Object.keys(hechos).length) toast('No se llegó a guardar: sigue pendiente');
+      if(!Object.keys(hechos).length) toast('Todavía no aparece como '+(aprobar?'aprobado':'rechazado')+'. Si el servidor estaba tardando, puede quedar en un momento: míralo en Permisos antes de repetirlo.'+
+        (aprobar && ps.some(p=>tipoReal(p).ausencia) ? ' Si queda aprobado, faltará anotar su ausencia.' : ''), 9000);
     }
     const n = Object.keys(hechos).length;
     if(!n) return;
-    const faltaAus = claveAus() !== aus.de;
-    if(faltaAus) avisarFaltaAusencia(conAus(), pon=>anotarAusencia(quien, pon));
-    if(!faltaAus || n<ps.length) toast(n===ps.length
+    // Sin administración no se intenta: se avisa una vez, salvo que ya esté anotada
+    const faltaAus = sinAdmin() ? conAus().filter(p=>!AUS.some(a=>a.empId===p.empId && a.tipo===tipoReal(p).ausencia && a.desde<=p.fecha && a.hasta>=p.fecha))
+                   : claveAus() !== aus.de ? conAus() : [];
+    if(faltaAus.length) avisarFaltaAusencia(faltaAus, sinAdmin() ? null : pon=>anotarAusencia(quien, pon));
+    if(!faltaAus.length || n<ps.length) toast(n===ps.length
       ? (aprobar ? (avisoGes && ps.length===1 ? 'Aprobado. '+avisoGes : conJornada ? 'Aprobado · se registró su jornada' : 'Aprobado') : 'Rechazado')
       : 'Quedaron '+(aprobar?'aprobados ':'rechazados ')+n+' de '+ps.length, avisoGes ? 7000 : 0);
     repintar();
@@ -11157,28 +11166,41 @@ function resolverPermiso(ids, decision){
         if(!await sincronizarArranque()) return 'El servidor no respondió. Toca Reintentar.';
         mirarLista();
       }
-      const faltan = ps.filter(p=>!hechos[p.id]);
-      // Un correo por pedido, no uno por cada día
-      const avisados = {}, clavePedido = p=>p.empId+'|'+p.tipo+'|'+(p.motivo||'');
-      ps.forEach(p=>{ if(hechos[p.id]) avisados[clavePedido(p)] = true; });
-      const sinCorreo = {};
-      faltan.forEach(p=>{ sinCorreo[p.id] = !!avisados[clavePedido(p)]; avisados[clavePedido(p)] = true; });
-      // Desde el servidor 32 los días de un pedido van juntos (de ocho en ocho); con uno anterior, de uno en uno
-      const paso = VERSIONES.servidor >= 32 && faltan.length > 1 ? 8 : 1;
-      let err = null;
-      for(let i=0; i<faltan.length; i+=paso){
-        const van = faltan.slice(i, i+paso);
-        if(faltan.length > 1) pon(haciendo+' '+Math.min(i+paso, faltan.length)+' de '+faltan.length+'…');
-        let rs;
-        try{
-          const comun = {decision, comentario:com, resueltoPor:quien};
-          if(van.length > 1){
-            const r = await api('resolver', Object.assign(comun, {ids:van.map(p=>p.id), sinCorreoIds:van.filter(p=>sinCorreo[p.id]).map(p=>p.id)}), {timeout:60000, soloPost:true});
-            rs = r && r.ok && Array.isArray(r.resultados) ? r.resultados : van.map(()=>r);
-          }else rs = [await api('resolver', Object.assign(comun, {id:van[0].id, sinCorreo:sinCorreo[van[0].id]}), {timeout:30000})];
-        }catch(e){ dudoso = true; err = sinRespuesta(); break; }
-        van.forEach((p, k)=>{ const r = rs[k]; if(r && r.ok) anotar(p, r, com, quien); else err = rechazo(r); });
-      }
+      const enviar = async ()=>{
+        const faltan = ps.filter(p=>!hechos[p.id]);
+        // Un correo por pedido, no uno por cada día
+        const avisados = {}, clavePedido = p=>p.empId+'|'+p.tipo+'|'+(p.motivo||'');
+        ps.forEach(p=>{ if(hechos[p.id]) avisados[clavePedido(p)] = true; });
+        const sinCorreo = {};
+        faltan.forEach(p=>{ sinCorreo[p.id] = !!avisados[clavePedido(p)]; avisados[clavePedido(p)] = true; });
+        // Desde el servidor 32 los días de un pedido van juntos (de ocho en ocho); con uno anterior, de uno en uno
+        const paso = !deAUno && VERSIONES.servidor >= 32 && faltan.length > 1 ? 8 : 1;
+        let err = null;
+        for(let i=0; i<faltan.length; i+=paso){
+          const van = faltan.slice(i, i+paso);
+          if(faltan.length > 1) pon(haciendo+' '+Math.min(i+paso, faltan.length)+' de '+faltan.length+'…');
+          let rs;
+          try{
+            const comun = {decision, comentario:com, resueltoPor:quien, soloSiFalta:true};   // si ya quedó así, no se repite ni el correo
+            if(van.length > 1){
+              const r = await api('resolver', Object.assign(comun, {ids:van.map(p=>p.id), sinCorreoIds:van.filter(p=>sinCorreo[p.id]).map(p=>p.id)}), {timeout:60000, soloPost:true});
+              rs = r && r.ok && Array.isArray(r.resultados) ? r.resultados : van.map(()=>r);
+            }else rs = [await api('resolver', Object.assign(comun, {id:van[0].id, sinCorreo:sinCorreo[van[0].id]}), {timeout:30000})];
+          }catch(e){
+            if(van.length > 1){
+              // El lote va solo por POST y hay redes que lo cortan: se mira qué quedó y lo que falte sigue de uno en uno, por el camino normal
+              deAUno = true;
+              pon('Comprobando…');
+              if(await sincronizarArranque().catch(()=>false)){ mirarLista(); return enviar(); }
+            }
+            dudoso = true;
+            return sinRespuesta();
+          }
+          van.forEach((p, k)=>{ const r = rs[k]; if(r && r.ok) anotar(p, r, com, quien); else err = rechazo(r); });
+        }
+        return err;
+      };
+      const err = await enviar();
       const n = Object.keys(hechos).length;
       // Con la respuesta perdida no se sabe qué días son: se anota al reintentar o al cerrar
       const ra = dudoso ? true : await anotarAusencia(quien, pon);
@@ -11210,18 +11232,22 @@ function avisarAprobadoSinMarca(ps){
 }
 
 /* Se aprobó, pero la ausencia no llegó a la hoja: sin ella el reporte no separa esos días.
-   En una ventana que no se va sola, con el botón para anotarla. */
+   En una ventana que no se va sola, con el botón para anotarla. Sin hacer, quien aprobó no
+   puede anotarla (no es administración) y solo se le dice a quién le toca. */
 function avisarFaltaAusencia(ps, hacer){
   const m = document.createElement('div'); m.className='modal';
   m.innerHTML = '<div class="box"><h2>Aprobado, pero falta anotar la ausencia</h2>'+
     '<p style="font-size:13.5px;line-height:1.55;margin:0 0 12px">El permiso quedó aprobado, pero '+(ps.length===1?'este día no quedó anotado':'estos días no quedaron anotados')+
-    ' como ausencia y los reportes no '+(ps.length===1?'lo':'los')+' van a separar. Toca <b>Anotar ausencia</b>; si la cierras, se puede agregar a mano en Reportes → Ausencias y permisos.</p>'+
+    ' como ausencia y los reportes no '+(ps.length===1?'lo':'los')+' van a separar. '+
+    (hacer ? 'Toca <b>Anotar ausencia</b>; si la cierras, se puede agregar a mano en Reportes → Ausencias y permisos.'
+           : '<b>Eso lo hace Administración</b>: avísale para que la agregue en Reportes → Ausencias y permisos. Tú no tienes que volver a aprobar nada.')+'</p>'+
     '<ul style="font-size:13.5px;line-height:1.6;margin:0 0 14px;padding-left:18px">'+
       ps.map(p=>'<li><b>'+esc(p.nombre||'')+'</b> · '+esc(tipoReal(p).nombre)+' · '+esc(fechaCorta(p.fecha))+'</li>').join('')+'</ul>'+
-    '<div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn btn-line" id="afX">Cerrar</button><button class="btn" id="afG">Anotar ausencia</button></div></div>';
+    '<div style="display:flex;gap:10px;flex-wrap:wrap">'+
+      (hacer ? '<button class="btn btn-line" id="afX">Cerrar</button><button class="btn" id="afG">Anotar ausencia</button>' : '<button class="btn" id="afX">Entendido</button>')+'</div></div>';
   document.body.appendChild(m);
   m.querySelector('#afX').onclick = ()=>m.remove();
-  m.querySelector('#afG').onclick = ()=>conBoton(m.querySelector('#afG'), 'Anotando la ausencia…', async pon=>{
+  if(hacer) m.querySelector('#afG').onclick = ()=>conBoton(m.querySelector('#afG'), 'Anotando la ausencia…', async pon=>{
     const r = await hacer(pon);
     if(r === true){ m.remove(); toast('Ausencia anotada'+dondeQuedo()); }
     return r;
@@ -12252,6 +12278,12 @@ async function tabControles(b){
   const sucio = ()=>{ bar.classList.add('sucio'); b.querySelector('#ctlTxt').textContent = '✏️ Tienes cambios sin guardar'; };
   b.addEventListener('input', ev=>{ if(!ev.target.closest('#ctlBar')) sucio(); });
   b.addEventListener('change', ev=>{ if(!ev.target.closest('#ctlBar')) sucio(); });
+  const campos = ()=>Array.from(b.querySelectorAll('.cfg input, .cfg select'));
+  if(CTL_BORRADOR){                       // un guardado que falló después de salir de la pestaña
+    const l = campos(), d = CTL_BORRADOR;
+    CTL_BORRADOR = null;
+    if(l.length === d.length){ l.forEach((x, i)=>{ if(x.type==='checkbox') x.checked = d[i]; else x.value = d[i]; }); sucio(); }
+  }
 
   b.querySelector('#ctlG').onclick = async ()=>{
     const err = t=>{ b.querySelector('#ctlErr').innerHTML = '<div class="alert alert-bad" style="margin-top:16px;text-align:left">'+t+'</div>'; };
@@ -12315,8 +12347,9 @@ async function tabControles(b){
     }
 
     if(CFG_GUARDANDO) return;
+    const ses = tokenSesion(), escrito = campos().map(x=>x.type==='checkbox' ? x.checked : x.value);
     bloquearCfg(true);                    // lo que se escriba mientras guarda no entraría
-    try{ await conBoton(b.querySelector('#ctlG'), 'Guardando…', async ()=>{
+    try{ const quedo = await conBoton(b.querySelector('#ctlG'), 'Guardando…', async ()=>{
       // Guardar reescribe la hoja Config entera: se parte de lo más reciente del servidor
       const r = await enFila('config', async ()=>{
         if(!await sincronizarArranque().catch(()=>false)) return {sinLeer:true};
@@ -12332,8 +12365,9 @@ async function tabControles(b){
       // Lo que quedó en el servidor se relee sin hacer esperar a quien guardó, y solo se repinta si difiere
       const dejado = firmaValor(CTL);
       sincronizarArranque().then(ok=>{ if(ok && firmaValor(CTL) !== dejado && TAB==='cfg' && CFG_SEC==='controles' && !cfgAMedias()) renderTab(); }).catch(()=>{});
-    }, {clave:'cfg-form', error:(t, malo)=>{ if(!t) b.querySelector('#ctlErr').innerHTML = ''; else if(malo) err(esc(t)); else b.querySelector('#ctlTxt').textContent = t; }}); }
-    finally{ bloquearCfg(false); }
+    }, {clave:'cfg-form', error:(t, malo)=>{ if(!t) b.querySelector('#ctlErr').innerHTML = ''; else if(malo) err(esc(t)); else b.querySelector('#ctlTxt').textContent = t; }});
+      if(!quedo && !b.isConnected && ses === tokenSesion()){ CTL_BORRADOR = escrito; if(TAB==='cfg') renderTab(); }
+    }finally{ bloquearCfg(false); }
   };
 }
 
@@ -12903,8 +12937,16 @@ function bloquearCfg(si){
   document.querySelectorAll('.clay .cmenu, .clay .cmain').forEach(x=>{ x.inert = si; });
 }
 /* Lo escrito y sin guardar, para volver a pintar el formulario sin perderlo (al agregar un
-   turno o una sede): {n: los valores, firma: con qué configuración se abrió} */
+   turno o una sede, o si el guardado falló después de salir de la pestaña):
+   {n: los valores, firma: con qué configuración se abrió, enviada: la que se mandó,
+   sueltos: el feriado o el proyecto a medio escribir} */
 let CFG_BORRADOR = null;
+let CTL_BORRADOR = null;                 // lo mismo en «Controles de marcas»: los valores de sus campos, en orden
+function leerSueltos(){
+  const o = {};
+  ['fNF','fNN','pNN'].forEach(id=>{ const x = $('#'+id); if(x && x.value) o[id] = x.value; });
+  return o;
+}
 
 function tabConfiguracion(b){
   if(soloVista()) CFG_SEC = 'personal';
@@ -12919,20 +12961,22 @@ function tabConfiguracion(b){
   b.querySelectorAll('[data-sec]').forEach(x=>x.onclick=()=>{ CFG_SEC = x.dataset.sec; renderTab(); window.scrollTo(0,0); });
   const on = b.querySelector('.cmenu .on');             // en el celular el menú va en una tira: que se vea dónde se está
   if(on) on.parentElement.scrollLeft = on.offsetLeft - on.parentElement.offsetLeft - 12;
-  const main = $('#cMain'), bor = CFG_BORRADOR;
-  CFG_BORRADOR = null;
+  const main = $('#cMain');
   if(CFG_GUARDANDO) bloquearCfg(true);
   if(CFG_SEC==='personal') return tabPersonal(main);
   if(CFG_SEC==='usuarios') return tabUsuarios(main);
   if(CFG_SEC==='controles') return tabControles(main);
+  const bor = CFG_BORRADOR;
+  CFG_BORRADOR = null;
   main.innerHTML = '<div id="cfgBloque"></div><div id="qrBloque"></div>';
   // Con un borrador se pinta lo del borrador; la configuración de este equipo sigue siendo la misma
   const real = CFG;
-  if(bor) CFG = Object.assign({}, real, bor.n);
-  try{ tabCfg($('#cfgBloque'), bor && bor.firma); } finally{ CFG = real; }
+  if(bor && bor.n) CFG = Object.assign({}, real, bor.n);
+  try{ tabCfg($('#cfgBloque'), bor && bor.firma, bor && bor.enviada); } finally{ CFG = real; }
   tabQr($('#qrBloque'));
   organizarConfig(main);
-  if(bor) cfgPendiente();
+  if(bor && bor.sueltos) Object.keys(bor.sueltos).forEach(id=>{ const x = $('#'+id); if(x) x.value = bor.sueltos[id]; });
+  if(bor && bor.n) cfgPendiente();
 }
 
 /* La barra de Configuración pasa a «cambios sin guardar» */
@@ -13304,9 +13348,9 @@ function wireListas(){
   });
 }
 
-function tabCfg(b, firma){
+function tabCfg(b, firma, enviada){
   let firmaPintada = firma || firmaCfg();      // la configuración con la que se abrió este formulario
-  let firmaEnviada = '';              // la que se mandó guardar: si vuelve del servidor, es la nuestra
+  let firmaEnviada = enviada || '';              // la que se mandó guardar: si vuelve del servidor, es la nuestra
   // Lo pintado, aparte: los campos van por posición y CFG puede cambiar con una carga que llegue sola
   const copia = l=>(l || []).map(x=>Object.assign({}, x));
   const turnosPintados = copia(CFG.turnos), sedesPintadas = copia(sedesExtra()), conSedes = !!CFG.sedesExtra;
@@ -13620,7 +13664,7 @@ function tabCfg(b, firma){
   /* Un turno o una sede de más todavía no es configuración: se vuelve a pintar el
      formulario con eso y con todo lo demás que estaba escrito, y falta Guardar. */
   const repintarCon = cambios=>{
-    CFG_BORRADOR = {n: Object.assign(leerForm(), cambios), firma: firmaPintada};
+    CFG_BORRADOR = {n: Object.assign(leerForm(), cambios), firma: firmaPintada, enviada: firmaEnviada, sueltos: leerSueltos()};
     renderTab();
   };
   /* Lo que dice el formulario, sin tocar CFG */
@@ -13675,8 +13719,9 @@ function tabCfg(b, firma){
     const recAntes = !!CFG.modoRecepcion, urlAntes = CFG.apiUrl;
     const bar = $('#cSaveBar'), txt = $('#cSaveTxt');
     firmaEnviada = firmaCfg(Object.assign({}, CFG, n));
+    const ses = tokenSesion(), sueltos = OCUPADOS.lista ? {} : leerSueltos();      // uno que ya se está agregando no se repone
     bloquearCfg(true);                                   // lo que se escriba mientras guarda no entraría
-    try{ await conBoton($('#cSave2') || $('#cSave'), 'Guardando…', async ()=>{
+    try{ const quedo = await conBoton($('#cSave2') || $('#cSave'), 'Guardando…', async ()=>{
       CFG.apiUrl = n.apiUrl;                             // se guarda en el servidor que dice el formulario
       let r = false;
       try{ r = await guardarCfg(()=>n); }
@@ -13686,12 +13731,17 @@ function tabCfg(b, firma){
       if(CFG.modoRecepcion && !recAntes){ DEV=null; localStorage.removeItem(K.dev); save(K.lock,{fallos:0,hasta:0}); }
       $('#adTitle').textContent=CFG.empresa+' · Asistencia';
       toast('Configuración guardada'+dondeQuedo());
-      if(TAB==='cfg') renderTab();                       // también si se salió y se volvió: ese formulario se pintó con lo de antes
+      if(TAB==='cfg'){ CFG_BORRADOR = {sueltos: b.isConnected ? leerSueltos() : sueltos}; renderTab(); }      // también si se salió y se volvió: ese formulario se pintó con lo de antes
     }, {clave:'cfg-form', error: txt ? (t, malo)=>{
       if(malo){ cfgPendiente(); bar.classList.add('malo'); txt.textContent = '⚠ '+t; }
       else{ bar.classList.remove('malo'); txt.textContent = t || (bar.classList.contains('sucio') ? '✏️ Tienes cambios sin guardar' : 'Guardando los cambios de esta sección…'); }
-    } : null}); }
-    finally{ bloquearCfg(false); }
+    } : null});
+      // Falló y ese formulario ya no está (se salió de la pestaña): lo escrito se repone, o «Guardar» mandaría lo de antes
+      if(!quedo && !b.isConnected && ses === tokenSesion()){
+        CFG_BORRADOR = {n, firma: firmaPintada, enviada: firmaEnviada, sueltos};
+        if(TAB==='cfg') renderTab();
+      }
+    }finally{ bloquearCfg(false); }
   };
 
   /* Servidor */
@@ -13775,14 +13825,14 @@ function tabCfg(b, firma){
     };
   };
 
-  const bCola = $('#apiCola');
+  const bCola = $('#apiCola'), suyos = COLA.map(x=>x.cid);      // los que anuncia este recuadro
   if(bCola) bCola.onclick = ()=>conBoton(bCola, 'Enviando…', async ()=>{
-    const t0 = Date.now();
+    COLA.forEach(x=>{ if(suyos.indexOf(x.cid) < 0) suyos.push(x.cid); });
     // Si ya se estaba enviando sola, se espera a que termine: decir que falló sería falso
     for(let i=0; colaEnCurso && i<400; i++) await new Promise(r=>setTimeout(r, 300));
     await enviarCola();
     if(COLA.length) return 'Todavía no se pudo enviar: '+COLA.length+(COLA.length===1?' marcaje sigue guardado':' marcajes siguen guardados')+' en este equipo.';
-    const no = LOG.filter(l=>l.tipo==='COLA_RECHAZADA' && l.ts >= t0);      // salieron de la cola porque una regla no los acepta
+    const no = LOG.filter(l=>l.tipo==='COLA_RECHAZADA' && suyos.indexOf(l.cid) >= 0);      // salieron de la cola porque una regla no los acepta, ahora o en un envío que salió solo
     if(no.length) return {error: 'El servidor no aceptó '+no.length+(no.length===1?' marcaje':' marcajes')+': '+String(no[0].valor).split(' · ').slice(1).join(' · ')+' Queda anotado en Auditoría.', final:true};
     toast('Marcajes enviados');
     if(bCola.isConnected) bCola.closest('.alert').remove();

@@ -2135,6 +2135,11 @@ function resolverPermiso(p) {
         if (tipoP === 'GESTION' && decision === 'APROBADO' && String(datos[i][cEstado]) === 'APROBADO') {
           return { ok: true, id: id, estado: decision, marcajesCreados: 0, yaAprobado: true, aviso: 'Ya estaba aprobada.' };
         }
+        // La web lo pide siempre, porque puede estar repitiendo un envío sin respuesta: si ya quedó
+        // así, no se escribe ni se manda otro correo
+        if (String(p.soloSiFalta) === 'true' && String(datos[i][cEstado]) === decision) {
+          return { ok: true, id: id, estado: decision, marcajesCreados: 0, yaEstaba: true };
+        }
         h.getRange(i + 1, cEstado + 1).setValue(decision);
         h.getRange(i + 1, cPor + 1).setValue(String(p.resueltoPor || 'Administración'));
         h.getRange(i + 1, cEl + 1).setValue("'" + ahoraISO().fecha);
