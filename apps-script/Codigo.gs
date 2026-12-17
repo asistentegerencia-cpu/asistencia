@@ -2558,7 +2558,12 @@ function jefePermisos(p) {
   var hace30 = diaDespues(hoy, -30);
   var mios = leerPermisos().filter(function (x) {
     return x.empId !== a.emp.id && a.jefe.areas.indexOf(areaDe[x.empId]) >= 0;
-  }).map(function (x) { return x.tipo === 'GESTION' ? sinConstancia(x) : x; });   // su ubicación se ve solo en el panel
+  }).map(function (x) {
+    if (x.tipo !== 'GESTION') return x;
+    var y = sinConstancia(x);                                   // su ubicación se ve solo en el panel
+    if (/^ALERTA/.test(x.constancia || '')) y.otroCelular = true;   // pero que no la pidió desde el suyo, sí
+    return y;
+  });
   return {
     ok: true, jefe: { nombre: a.emp.nombre, areas: a.jefe.areas },
     pendientes: mios.filter(function (x) { return x.estado === 'PENDIENTE' && !x.vistoJefe; }),
@@ -3422,8 +3427,18 @@ function marcar(p) {
     }
     // Gestión externa aprobada por adelantado (controlGestion): abre esa entrada desde
     // donde esté. Se guarda igual la ubicación y la distancia. Apagado, siempre null.
+    // Una marca de la cola (sin señal) trae la hora del celular: si es de más tarde que
+    // ahora vale la de llegada, y siempre queda por revisar, porque aquí no hay ubicación
+    // de la oficina que la respalde.
+    var horaGes = diferido && fecha === t.fecha && aMin(String(hora).slice(0, 5)) > aMin(t.hora) + 2 ? t.hora : hora;
     var gestion = vaAValidarGps && !permisoCasa && (sinCoords || fueraZona)
-      ? gestionParaMarcar(cfg, emp, fecha, hora, marTodos()) : null;
+      ? gestionParaMarcar(cfg, emp, fecha, horaGes, marTodos()) : null;
+    if (gestion && diferido) {
+      if (horaGes !== hora) { hora = horaGes; ev = evaluarEntrada(emp, fecha, hora, cfg, prog); }
+      if (retrasoMin === '') retrasoMin = minutosDeRetraso(fecha, hora, t);
+      revision.push('DIFERIDO_GESTION');
+      hMar = asegurarColumnas(HOJA.mar, llave ? colsLlaveMar() : colsV27('mar'));
+    }
     if (vaAValidarGps && !permisoCasa && !gestion) {
       if (sinCoords) {
         registrarBloqueoServidor(emp, cfg, p, 'sin_ubicacion', tipo, null, diferido);
@@ -4183,10 +4198,10 @@ function controlResolver(cfg, p, tipo, decision, emp, vistoJefe) {
     return 'Aprobar este permiso escribe marcas en la asistencia, y eso solo lo hace quien carga las marcas manuales.';
   }
   if (ctlGes) {
-    // Vacía la lista, los mismos que hoy aprueban permisos (la jefatura, solo los de su gente:
-    // eso lo mira puedeResolver). Con lista, la jefatura todavía puede rechazar.
+    // Sin lista (ver listaDeGestion), los mismos que hoy aprueban permisos (la jefatura, solo los
+    // de su gente: eso lo mira puedeResolver). Con lista, la jefatura todavía puede rechazar.
     var jefeRechazaG = decision === 'RECHAZADO' && x.rol === 'area';
-    if (!jefeRechazaG && !autorizadoPorLista(cfg, 'gestionAprobadores', x, emp, function (q) { return apruebaPorRol(q) || q.rol === 'area'; })) {
+    if (!jefeRechazaG && !autorizadoPorLista(cfg, listaDeGestion(cfg), x, emp, function (q) { return apruebaPorRol(q) || q.rol === 'area'; })) {
       return 'La gestión externa la resuelve quien indica Configuración.';
     }
   }
@@ -4220,7 +4235,7 @@ function puedeResolverPorLista(p) {
   var nadie = function () { return false; };
   if (ctlCasa && per.tipo === 'CASA') return autorizadoPorLista(cfg, 'casaAprobadores', x, emp, nadie);
   if (ctlMan && TIPOS_CON_MARCA.indexOf(per.tipo) >= 0) return autorizadoPorLista(cfg, 'manualUsuarios', x, emp, nadie);
-  if (ctlGes && per.tipo === 'GESTION') return autorizadoPorLista(cfg, 'gestionAprobadores', x, emp, nadie);
+  if (ctlGes && per.tipo === 'GESTION') return autorizadoPorLista(cfg, listaDeGestion(cfg), x, emp, nadie);
   return false;
 }
 
@@ -4334,6 +4349,13 @@ function aprobarGestion(empId, fecha, hora, motivo, quien, usuario, ts) {
                   : 'No se escribió ninguna marca: ese día marca su entrada desde donde esté, a partir de las ' + desde + '.',
              paraLaPersona: encendido && fecha >= ah.fecha ? 'Abre la app y marca tu entrada desde donde estés, a partir de las ' + desde + ' del ' + fecha + '.' : '' };
   }
+  // Sin la fecha del pedido (hoja editada a mano) una gestión futura parece ya pasada:
+  // nunca se escribe una entrada de una hora que todavía no llega.
+  var aho = ahoraISO();
+  if (fecha + ' ' + hora > aho.fecha + ' ' + aho.hora) {
+    return { creados: 0, paraLaPersona: '',
+             aviso: 'No se escribió la entrada: esa hora todavía no llega y no se pudo leer cuándo la pidió. Recházala y que la pida de nuevo.' };
+  }
   var d = entradasDelDia(empId, fecha), creados = 0;
   // Se validó al pedirla, pero el día pudo cambiar mientras esperaba
   var chocaSalida = (d.salidas || []).some(function (x) { return aMin(hora) >= aMin(x); });
@@ -4370,7 +4392,18 @@ function gestionParaMarcar(cfg, emp, fecha, hora, marcas) {
 /* Un permiso que da por llegada a la persona aunque todavía nadie lo apruebe: con él
    puede marcar su salida. La gestión adelantada no: todavía tiene que marcar su entrada. */
 function esLlegadaPorPermiso(x) {
-  return x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO' || (x.tipo === 'GESTION' && !x.porMarcar);
+  if (x.tipo === 'ENTRADA_FALLIDA' || x.tipo === 'ENTRADA_OLVIDO') return true;
+  if (x.tipo !== 'GESTION' || x.porMarcar) return false;
+  // La gestión admite días pasados. Sin aprobar vale solo el mismo día, para poder marcar
+  // la salida: si valiera después, bastaría con pedirla para borrar una falta.
+  return x.estado === 'APROBADO' || x.fecha === ahoraISO().fecha;
+}
+
+/* Con qué lista se aprueba: la propia; si está vacía y las marcas manuales tienen dueño,
+   la de ellas (aprobar una gestión escribe marcas). Sin ninguna, quien aprueba permisos. */
+function listaDeGestion(cfg) {
+  return !listaUsuarios(cfg.gestionAprobadores).length && controlActivo(cfg, 'controlManuales') &&
+         listaUsuarios(cfg.manualUsuarios).length ? 'manualUsuarios' : 'gestionAprobadores';
 }
 
 /* ── Trabajo desde casa (controlCasa) ── */
@@ -5110,6 +5143,7 @@ var TEXTO_REVISION = {
   DIFERIDO_FUTURO: 'la hora del celular iba adelantada, vale la hora de llegada',
   DIFERIDO_VIEJO: 'llegó con más de 15 días de retraso, vale la hora de llegada',
   DIFERIDO_ILEGIBLE: 'no se pudo leer la hora del celular',
+  DIFERIDO_GESTION: 'entrada de una gestión externa enviada sin señal, vale la hora del celular',
   DECLARADO_TARDE: 'salida declarada con {h} h de retraso',
   DECLARADO_VIEJO: 'salida declarada de hace más de 15 días',
   CELULAR_COMPARTIDO: 'ese celular ya marcó hoy por otra persona',
