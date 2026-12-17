@@ -3960,8 +3960,9 @@ const kioLibreHoy = ()=> !!(KIO_APP && KIO_APP.libre && KIO_APP.fecha === hoyISO
    externa aprobada aunque su control esté apagado, y el servidor no. */
 function kioscoExige(emp){
   if(!KIO_APP || !KIO_APP.sedes.length || kioLibreHoy() || CFG.modoRecepcion || !hayServidor()) return false;
-  // El equipo no lo reconocería: sin DNI o con uno que no vale (el repetido lo dice el servidor)
-  if(emp.sinKiosco || !/^\d{7,9}$/.test(String(emp.dni||''))) return false;
+  // El equipo no lo reconocería (sin DNI, repetido o mal escrito): lo dice el servidor en
+  // «mios». Mientras no lo haya dicho, se mira el DNI que este celular guardó.
+  if(emp.sinKiosco === undefined ? !/^\d{7,9}$/.test(String(emp.dni||'')) : emp.sinKiosco) return false;
   const hoy = hoyISO(), tramo = segmentoEn(emp.id, hoy, hhmm(), true);
   if(emp.modalidad !== 'PRESENCIAL' || (tramo && tramo.modalidad === 'REMOTO')) return false;
   if(permisoAprobado(emp.id, hoy, 'CASA')) return false;
@@ -3983,7 +3984,13 @@ function avisoKiosco(emp, al){
   const x = al.querySelector('#kioOtra'), gp = al.querySelector('#gesPedir'), sr = al.querySelector('#kioSalida');
   if(gp) gp.onclick = e=>{ e.preventDefault(); solicitarPermiso(emp, 'GESTION'); };
   // El servidor comprueba que exista la entrada: sin ella, la salida no se registra
-  if(sr) sr.onclick = ()=>{ sr.disabled = true; $('#btnMark').dataset.tipo = 'SALIDA'; marcar(); };
+  if(sr) sr.onclick = async ()=>{
+    if(KIO_MARCANDO) return;
+    KIO_MARCANDO = sr.disabled = true; $('#btnMark').dataset.tipo = 'SALIDA';
+    // La salida no exige ubicación: si todavía la está buscando, no se espera
+    if(GEO.estado==='pendiente'){ GEO.estado = 'error'; GEO.msg = 'Sin ubicación'; }
+    try{ await marcar(); }finally{ KIO_MARCANDO = sr.disabled = false; const b = $('#kioSalida'); if(b) b.disabled = false; }
+  };
   x.onclick = async ()=>{
     x.disabled = true; x.textContent = 'Comprobando…';
     let ok = false;
@@ -3994,12 +4001,13 @@ function avisoKiosco(emp, al){
 }
 /* Sin señal este celular no sabe que la entrada ya se marcó en recepción, y la salida no
    puede perderse: se deja marcar y va a la cola, como siempre que no hay conexión. */
+let KIO_MARCANDO = false;                   // la ubicación que llega repinta el aviso a media marca
 function avisoKioSinRed(emp){
   const s = jornadaDe(emp.id, hoyISO()).salida, guardada = s && COLA.some(x=>x.cid===s.cid);
   if(!guardada && (s || (navigator.onLine !== false && MIOS_ULT[emp.id] !== 0))) return '';      // en 0: el último pedido no llegó
   return guardada ? '<div class="alert alert-info" style="text-align:left">Tu salida de las <b>'+esc(s.hora)+'</b> está guardada en este celular y se envía sola cuando vuelva la conexión.</div>'
     : '<div class="alert alert-warn" style="text-align:left">No hay conexión. Si hoy <b>ya marcaste tu entrada en recepción</b> y te estás yendo, marca tu salida aquí: se envía sola cuando vuelva la señal.'+
-      '<button class="btn btn-line" id="kioSalida" style="margin-top:10px">Marcar mi salida</button></div>';
+      '<button class="btn btn-line" id="kioSalida"'+(KIO_MARCANDO?' disabled':'')+' style="margin-top:10px">Marcar mi salida</button></div>';
 }
 /* «MARCA EN RECEPCIÓN» a la vista: la persona marca en el equipo y vuelve a esta misma
    pantalla, que no tiene cómo enterarse. Se pregunta al volver a la app y cada 2 minutos. */
@@ -4240,7 +4248,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-18.2';
+const APP_VERSION = '2026-12-18.3';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -4495,7 +4503,10 @@ let MIOS_ULT = {};
 const MIOS_ESPERA = 45000;
 
 async function sincronizarMios(emp, desde, hasta, forzar){
-  if(!hayServidor() || !emp || !emp.dni) return false;
+  // Con el punto fijo se pregunta por el código interno: con un DNI repetido respondía por la
+  // otra persona, y a quien le cargaron el DNI después este celular no se lo sabe.
+  const ident = emp && (KIO_APP ? emp.id : emp.dni);
+  if(!hayServidor() || !ident) return false;
   // Por defecto, la última semana: es lo que revisa el aviso de salida pendiente.
   // Con solo hoy, una salida corregida y aprobada días después nunca llegaba al
   // celular, y el aviso "No marcaste tu salida" seguía saliendo.
@@ -4512,7 +4523,7 @@ async function sincronizarMios(emp, desde, hasta, forzar){
 
   let r;
   try{
-    r = await api('mios', {ident:emp.dni, empId:emp.id, desde:desde, hasta:hasta}, {timeout:15000});
+    r = await api('mios', {ident, empId:emp.id, desde:desde, hasta:hasta}, {timeout:15000});
   }catch(e){ MIOS_ULT[emp.id] = 0; return false; }
   if(!r || !r.ok || !Array.isArray(r.marcajes)){ MIOS_ULT[emp.id] = 0; return false; }
 
@@ -10412,7 +10423,7 @@ function situacionDe(m){
   }
   if(m.origen==='KIOSCO') partes.push(tagKiosco(m)+(m.motivo?' '+esc(m.motivo):'')+' '+botonFotoKiosco(m));
   else if(!deApp(m))
-    partes.push('<span class="tag tag-warn" style="font-size:9px">'+esc(m.origen)+'</span>'+(m.motivo?' '+esc(m.motivo):''));
+    partes.push('<span class="tag tag-warn" style="font-size:9px">'+esc(m.origen)+'</span>'+(m.motivo?' '+esc(m.motivo):'')+(m.foto ? ' '+botonFotoKiosco(m) : ''));
   // v27: el servidor la dejó por revisar (llegó tarde, celular sin aprobar, motivo fuera de lista)
   if(m.revision==='POR_REVISAR')
     partes.push('<span class="tag tag-bad" style="font-size:9px">POR REVISAR</span> '+esc(razonesRevision(m).join('; ')));
@@ -12767,7 +12778,7 @@ async function tabControles(b){
   try{ await sincronizarArranque({reciente: 5000}); }catch(e){}
   try{ const r = await api('usuarios', {}, {timeout:20000}); if(r && r.ok) us = r.usuarios || []; }catch(e){}
   if(TAB !== 'cfg' || CFG_SEC !== 'controles' || !b.isConnected) return;
-  const viejo = VERSIONES.servidor !== null && VERSIONES.servidor < 33;
+  const viejo = VERSIONES.servidor !== null && VERSIONES.servidor < 34;
 
   const v = k=>CTL[k] == null ? '' : String(CTL[k]);
   const ayuda = t=>'<div style="font-size:11.5px;color:var(--muted);margin-top:4px;line-height:1.45">'+t+'</div>';
@@ -12794,7 +12805,7 @@ async function tabControles(b){
         'Enciéndelos de a uno. Guardar aplica el cambio al instante; si cambias la hoja Config a mano, vuelve aquí y pulsa Guardar '+
         '(o Reparar), porque el servidor la recuerda hasta 15 minutos.</p>'+
       (viejo ? '<div class="alert alert-bad" style="margin:12px 0 0">El servidor tiene la versión '+esc(VERSIONES.servidor)+
-               ' y estos controles necesitan la 33. Hasta que se publique, encenderlos puede no hacer nada.</div>' : '')+
+               ' y estos controles necesitan la 34. Hasta que se publique, encenderlos puede no hacer nada.</div>' : '')+
       (sinVinculo.length
         ? '<div class="alert alert-warn" style="margin:12px 0 0;text-align:left"><b>Antes de encender:</b> estos usuarios no están vinculados a su colaborador: '+
           sinVinculo.map(u=>'<b>'+esc(u.nombre)+'</b> ('+esc(u.usuario)+')').join(', ')+'. '+
