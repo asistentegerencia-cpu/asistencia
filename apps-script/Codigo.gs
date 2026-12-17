@@ -6938,7 +6938,8 @@ function llaveLlamar_(ruta, cuerpo, forzar) {
    Con el interruptor encendido y un equipo activo en su sede, la ENTRADA en oficina
    ya no se marca desde el celular (motivo usa_kiosco). Siguen con el celular: las
    salidas, quien no es PRESENCIAL, quien tiene un tramo desde casa, «Trabajar desde
-   casa» aprobado o una comisión de servicio, y las sedes sin equipo.
+   casa» aprobado, una gestión externa aprobada ese día (con controlGestion encendido)
+   o una comisión de servicio, y las sedes sin equipo.
 
    Permisos de Google: usa los que el proyecto ya tenía (Drive, disparadores,
    propiedades, correo). No agrega ninguno.
@@ -7105,7 +7106,9 @@ function kioscoEmergencia(p) {
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
-    var dias = kioscoLibres_();
+    var dias = kioscoLibres_(), ya = dias[t.fecha];
+    // «Reintentar» tras perderse la respuesta: ya quedó abierto, no se avisa otra vez
+    if (abrir && ya && !ya.hasta && ya.por === firmaDe(x) && ya.motivo === motivo) return { ok: true, yaEstaba: true, libre: ya };
     if (abrir) dias[t.fecha] = { por: firmaDe(x), hora: t.hora, motivo: motivo };
     else if (!dias[t.fecha] || dias[t.fecha].hasta) return { ok: true, yaEstaba: true, libre: null };
     // Cerrarlo no borra quién lo abrió, y lo marcado hasta esta hora sigue valiendo
@@ -7348,7 +7351,7 @@ function kioscoRegla_(emp, p, cfg) {
   if (diferido && String(p.fecha) <= t.fecha && String(p.fecha) >= diaDespues(t.fecha, -15)) {
     fecha = String(p.fecha); hora = String(p.hora).slice(0, 5);
   }
-  if (kioscoExento_(emp, fecha, hora, leerProgramacion())) return null;
+  if (kioscoExento_(emp, fecha, hora, cfg, leerProgramacion(), leerPermisos())) return null;
 
   var libre = kioscoLibreEn_(fecha, hora);
   if (libre) return { nota: 'Celular permitido por ' + libre.por + ' (equipo de recepción: ' + libre.motivo + ')' };
@@ -7360,9 +7363,10 @@ function kioscoRegla_(emp, p, cfg) {
     // Una marca de la cola nunca se pierde (principio de v27): se guarda por revisar
     return { codigo: 'KIOSCO_DIFERIDO' };
   }
-  // La programación viene de la memoria: antes de rechazar se relee la hoja, por si
-  // la jefatura acaba de ponerle un tramo desde casa (lo mismo que con el GPS).
-  try { if (kioscoExento_(emp, fecha, hora, leerProgramacionDeHoja())) return null; } catch (e) { }
+  // La programación y los permisos vienen de la memoria: antes de rechazar se releen las
+  // hojas, por si la jefatura acaba de ponerle un tramo desde casa (lo mismo que con el
+  // GPS) o de aprobarle la gestión externa.
+  try { if (kioscoExento_(emp, fecha, hora, cfg, leerProgramacionDeHoja(), leerPermisosDeHoja())) return null; } catch (e) { }
   return { rechazo: { ok: false, motivo: 'usa_kiosco',
                       error: 'Tu entrada se marca en el equipo de recepción. Si el equipo no funciona, avisa a Administración.' } };
 }
@@ -7381,10 +7385,18 @@ function kioscoDebe_(emp, cfg, p) {
   return !u.sede || con.indexOf(u.sede) >= 0;
 }
 
-function kioscoExento_(emp, fecha, hora, prog) {
+/* La misma regla que kioscoExige() en la app. Eximir del equipo no exime de la ubicación:
+   eso lo sigue decidiendo marcar() (la gestión, desde una hora antes de la indicada). */
+function kioscoExento_(emp, fecha, hora, cfg, prog, permisos) {
   var tramo = segmentoEn(prog, emp.id, fecha, hora, true);
   if (tramo && tramo.modalidad === 'REMOTO') return true;
-  if (permisoAprobado(emp.id, fecha, 'CASA')) return true;
+  var aprobado = function (tipo) {
+    return permisos.some(function (x) {
+      return x.estado === 'APROBADO' && x.tipo === tipo && String(x.empId) === emp.id && x.fecha === fecha;
+    });
+  };
+  if (aprobado('CASA')) return true;
+  if (controlActivo(cfg, 'controlGestion') && aprobado('GESTION')) return true;
   return leerAusencias().some(function (a) {
     return String(a.empId) === emp.id && a.tipo === 'COMISION' && a.desde <= fecha && a.hasta >= fecha;
   });
