@@ -47,9 +47,11 @@ self.addEventListener('fetch', function (e) {
   if (url.indexOf('onesignal.com') >= 0) return;
   if (e.request.method !== 'GET') return;
   // La comprobación de versión nueva no deja copia. No basta con mirar 'no-store': no siempre llega hasta aquí
-  var pagina = e.request.mode === 'navigate';
-  if (e.request.cache === 'no-store' || (!pagina && /[?&]v=\d+$/.test(url))) return;
-  // La app es una sola página: una sola copia, aunque se abra con ?v= o ?appId= en la dirección
+  var abre = e.request.mode === 'navigate';
+  if (e.request.cache === 'no-store' || (!abre && /[?&]v=\d+$/.test(url))) return;
+  // La app es una sola página: una sola copia, aunque se abra con ?v= o ?appId= en la dirección.
+  // Abrir en una pestaña un ícono o xlsx.js no es abrir la app: no puede ocupar su copia
+  var pagina = abre && /\/(index\.html)?$/.test(new URL(url).pathname);
   var clave = pagina ? './index.html' : e.request;
 
   // Para la app: primero la red, y si falla, lo guardado.

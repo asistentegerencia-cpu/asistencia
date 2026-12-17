@@ -2527,7 +2527,16 @@ function guardarUsuario(p) {
       if (normUsuario(datos[k][cU]) === u) { fila = k + 1; hashPrevio = String(datos[k][cP] || ''); }
     }
     if (borrar) { if (fila) h.deleteRow(fila); return { ok: true, borrado: !!fila }; }
-    if (p.nuevoUsuario && fila && String(p.crear) === 'true') return { ok: false, error: 'Ya existe un usuario «' + u + '».' };
+    if (p.nuevoUsuario && fila && String(p.crear) === 'true') {
+      // El mismo alta otra vez (se perdió la respuesta): ya está, no es un error. Solo si
+      // coincide todo, también la clave; con cualquier diferencia es otro usuario.
+      var de = function (col) { return String(datos[fila - 1][cab.indexOf(col)] == null ? '' : datos[fila - 1][cab.indexOf(col)]); };
+      var mismo = clave && hashPrevio === huellaUsuario(u, clave) && de('nombre') === nombre && de('rol') === rolNuevo &&
+                  de('activo') === 'SI' && de('areas') === areas.join('|') && de('emp_id') === empVinc;
+      if (!mismo) return { ok: false, error: 'Ya existe un usuario «' + u + '».' };
+      return { ok: true, yaEstaba: true, usuario: { usuario: u, nombre: nombre, rol: rolNuevo, activo: true, tieneClave: true,
+                                                    areas: areas, empId: empVinc } };
+    }
     var hash = clave ? huellaUsuario(u, clave) : hashPrevio;
     if (!hash) return { ok: false, error: 'Ponle una clave al usuario para que pueda entrar.' };
     var valores = filaSegunCab(cab, { usuario: u, nombre: nombre, rol: rolNuevo, pass_hash: hash,

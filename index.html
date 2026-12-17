@@ -3714,9 +3714,10 @@ function sincronizarArranque(op){
   return pedidoCompartido('arranque|' + quienPanel(), op && op.reciente, sincronizarArranqueAhora);
 }
 let ARR_N = 0, ARR_APLICADO = 0;
+let CFG_ESCR = 0, CTL_ESCR = 0;         // guardados de configuración y de controles: cuentan al salir y al terminar
 async function sincronizarArranqueAhora(){
   if(!hayServidor()) return false;
-  const mio = ++ARR_N;
+  const mio = ++ARR_N, cfgN = CFG_ESCR, ctlN = CTL_ESCR;
   const r = await api('arranque', {}, {timeout:20000});
   if(!r || !r.ok) return false;
   if(mio < ARR_APLICADO) return true;     // ya se aplicó uno que salió después: este viene viejo
@@ -3745,10 +3746,11 @@ async function sincronizarArranqueAhora(){
   DISP_FILAS = (typeof r.dispositivosFilas === 'number') ? r.dispositivosFilas : null;
   if(typeof r.bloqueosFilas === 'number') BLOQ_FILAS = r.bloqueosFilas;
   if(r.cfg) CFG.tieneCorreoAlertas = !!r.cfg.tieneCorreoAlertas;
-  if(r.cfg) leerControles(r.cfg);
+  // Lo que salió antes de terminar un guardado puede traer la configuración de antes: esa parte no se aplica
+  if(r.cfg && ctlN === CTL_ESCR) leerControles(r.cfg);
   // Registro de bloqueos: encendido solo con true, SI, sí o 1 (igual que el servidor)
   if(r.cfg) REG_BLOQ = ['true','si','sí','1'].includes(String(r.cfg.registroBloqueos == null ? '' : r.cfg.registroBloqueos).trim().toLowerCase());
-  if(r.cfg){
+  if(r.cfg && cfgN === CFG_ESCR){
     // El servidor manda en las reglas del negocio; lo del equipo se queda local
     ['turnos','feriados','tolerancia','umbralGrave','lat','lng','radio','gpsModo','sabadosTrabajados','domingosTrabajados',
      'inicioOperacion','cierreMargenMin','empresa','sigla','proyectos','exigirDispositivo','correoAlertas',
@@ -3902,9 +3904,12 @@ function enFila(k, fn){
 function guardarCfg(hacer){
   return enFila('config', async ()=>{
     const cambios = hacer();
-    const r = await enviarDatos('config', Object.assign({}, CFG, cambios));
-    if(r === true){ Object.assign(CFG, cambios); saveCfg(); }
-    return r;
+    CFG_ESCR++;
+    try{
+      const r = await enviarDatos('config', Object.assign({}, CFG, cambios));
+      if(r === true){ Object.assign(CFG, cambios); saveCfg(); }
+      return r;
+    }finally{ CFG_ESCR++; }
   });
 }
 /* hacer(lista) devuelve la lista nueva, sin tocar la que recibe */
@@ -4092,7 +4097,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-17.4';
+const APP_VERSION = '2026-12-17.5';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -4203,14 +4208,18 @@ function sePuedeRepintar(){
 /* ¿Hay en Configuración algo escrito y sin guardar? Entonces las cargas que llegan
    solas al abrir el panel no repintan: el formulario se rehacía y se perdía lo escrito.
    Sin nada a medio editar se repinta como siempre. */
-function cfgAMedias(){
-  if(hayOcupados()) return true;                         // repintar ahora soltaría el botón que está guardando
+function cfgAMedias(){ return hayOcupados() || cfgEscrito(); }     // con un botón guardando, repintar lo soltaría
+function cfgEscrito(){
   if(TAB !== 'cfg') return false;
   if(document.querySelector('#cSaveBar.sucio, #ctlBar.sucio')) return true;
+  if(['#fNF','#fNN','#pNN'].some(q=>{ const x = $(q); return x && x.value; })) return true;   // feriado o proyecto a medio escribir
   const ae = document.activeElement;
   // El buscador de Personal no es algo a medio editar: lo buscado queda en PER_BUS
   return !!(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.closest('#adBody') && ae.id !== 'pBus');
 }
+/* Para cuando el servidor confirma: mientras tanto se pudo pasar a Configuración y estar
+   escribiendo ahí, y eso no se borra. Lo confirmado ya está en la memoria del panel. */
+function repintar(){ if(!cfgEscrito()) renderTab(); }
 /* Repinta lo que llegó al abrir el panel sin quitarle el foco a quien escribe en el
    buscador de Personal. */
 function repintarAlCargar(){
@@ -5118,7 +5127,7 @@ function calendarioDia(diaSemana, clave, cls, titulo, nota){
   const nom = diaSemana===0 ? 'domingo' : 'sábado';
 
   const st = calEstado(clave);
-  return '<div class="cfg" style="grid-column:1/-1"><h3>'+esc(titulo)+'</h3>'+
+  return '<div class="cfg" data-alinstante data-bloque="'+clave+'" style="grid-column:1/-1"><h3>'+esc(titulo)+'</h3>'+
   '<p class="hint">Marca los '+nom+'s en que sí se labora. <b>El que no marques no genera falta a nadie.</b><br>'+
   nota+'</p>'+
   '<div style="display:flex;flex-wrap:wrap;gap:8px;max-height:230px;overflow-y:auto;padding:2px">'+
@@ -5149,6 +5158,36 @@ function calendarioDia(diaSemana, clave, cls, titulo, nota){
    El día tocado queda «guardando» hasta que el servidor confirma y recién ahí cambia
    de color. Se pueden tocar varios seguidos: salen juntos en el siguiente envío. */
 const CALEND = {};      // clave → {pend:{fecha: ¿se trabaja?}, falta: lo que no llegó, error, enviando}
+const CALENDARIOS = {
+  sabadosTrabajados: {html:()=>calendarioDia(6, 'sabadosTrabajados', 'sabChip', 'Sábados que se trabaja',
+      'El horario de cada sábado sale del turno de cada persona, abajo en <b>Turnos</b>.'), cls:'sabChip', nom:'Sábado'},
+  domingosTrabajados: {html:()=>calendarioDia(0, 'domingosTrabajados', 'domChip', 'Domingos que se abre',
+      'Los domingos la tienda atiende citas. Solo cuentan para los turnos que tengan '+
+      '<b>Domingo: Sí</b> abajo en <b>Turnos</b> — al resto no les genera falta.'), cls:'domChip', nom:'Domingo'}
+};
+/* Cambia un recuadro de Configuración por su versión al día, sin tocar el resto del
+   formulario: lo que se esté escribiendo en otra parte, o aquí mismo, se conserva.
+   enviado: {id: valor} de lo que ya se guardó y hay que dejar en blanco. */
+function cambiarBloque(nombre, html, enviado){
+  const v = document.querySelector('[data-bloque="'+nombre+'"]'); if(!v) return null;
+  const t = document.createElement('div'); t.innerHTML = html;
+  const n = t.firstElementChild, ae = document.activeElement, foco = ae && v.contains(ae) ? ae.id : '';
+  const rueda = x=>Array.from(x.querySelectorAll('div')).find(d=>/auto/.test(d.style.overflowY));
+  n.classList.toggle('hidden', v.classList.contains('hidden'));
+  const escritos = Array.from(v.querySelectorAll('input[id]')).map(i=>[i.id, i.value]);
+  let sel = null; try{ if(foco) sel = [ae.selectionStart, ae.selectionEnd]; }catch(e){}
+  const y = rueda(v) ? rueda(v).scrollTop : 0;
+  v.replaceWith(n);
+  escritos.forEach(([id, val])=>{ const i = n.querySelector('#'+id); if(i && !(enviado && enviado[id] === val)) i.value = val; });
+  if(rueda(n)) rueda(n).scrollTop = y;
+  if(foco && $('#'+foco)){ $('#'+foco).focus(); try{ if(sel && sel[0] !== null) $('#'+foco).setSelectionRange(sel[0], sel[1]); }catch(e){} }
+  return n;
+}
+function pintarCalendario(clave){
+  const c = CALENDARIOS[clave], n = cambiarBloque(clave, c.html());
+  if(n) wireCalendario(c.cls, clave, c.nom);
+  return n;
+}
 function calEstado(clave){ return CALEND[clave] || (CALEND[clave] = {pend:{}, falta:null, error:'', enviando:false}); }
 function wireCalendario(cls, clave, nom){
   const st = calEstado(clave);
@@ -5195,8 +5234,9 @@ async function enviarCalendario(clave, nom){
                           : nom+' '+d.getDate()+' de '+MESES[d.getMonth()]+(lote[dias[0]] ? ': se trabaja' : ': ya no se trabaja'));
   }
   st.enviando = false; delete OCUPADOS['cal-'+clave];
-  if(TAB === 'cfg' && panelVisible()) renderTab();
-  else if(st.error) toast('⚠ '+nom+': '+st.error, 7000);
+  // Se actualiza aunque la pestaña esté oculta: al volver tiene que verse cómo quedó
+  const n = pintarCalendario(clave);
+  if(st.error && !(n && n.offsetParent && panelVisible())) toast('⚠ '+nom+': '+st.error, 7000);
 }
 
 /* Sí/no de la configuración. La hoja puede traerlo como texto ('1', '0', 'true'),
@@ -10375,7 +10415,7 @@ function asignarBloque(fecha, hora, gente){
                  modalidad:m.querySelector('#abM').value, nota:m.querySelector('#abN').value.trim(), estado:'BORRADOR'};
     conBoton(m.querySelector('#abG'), 'Asignando…', async ()=>{
       const r = await guardarTramos([reg]);
-      if(r === true){ toast('Tramo agregado'); m.remove(); renderTab(); }
+      if(r === true){ toast('Tramo agregado'); m.remove(); repintar(); }
       return r;
     });
   };
@@ -10594,7 +10634,7 @@ function guardarNotas(bt){
     NOTAS_PROG = NOTAS_PROG.filter(n=>!(n.semana===semana && n.area===area))
       .concat(lista.map(t=>({semana, area, texto:t, autor:'Administración'})));
     PROG_NOTAS_EDIT = false;
-    toast('Notas guardadas'); renderTab();
+    toast('Notas guardadas'); repintar();
   }, {clave:'notas'});
 }
 
@@ -10626,7 +10666,7 @@ function publicarSemana(idsArea, bt){
               'A partir de ahí cuentan para la asistencia de esas personas. ¿Continuar?')) return;
   conBoton(bt, 'Publicando…', async ()=>{
     const r = await guardarTramos(cambios.map(a=>Object.assign({}, a, {estado:'PUBLICADO'})));
-    if(r === true){ toast('Semana publicada'); renderTab(); }
+    if(r === true){ toast('Semana publicada'); repintar(); }
     return r;
   }, {clave:'publicar'});
 }
@@ -10646,7 +10686,7 @@ function validarTurnos(idsArea, bt){
               'Es la confirmación de que esas franjas sí se cubrieron. ¿Continuar?')) return;
   conBoton(bt, 'Validando…', async ()=>{
     const r = await guardarTramos(cambios.map(a=>Object.assign({}, a, {estado:'VALIDADO', validadoPor:'Administración', validadoEl:hoy})));
-    if(r === true){ toast('Turnos validados'); renderTab(); }
+    if(r === true){ toast('Turnos validados'); repintar(); }
     return r;
   }, {clave:'publicar'});
 }
@@ -10698,8 +10738,8 @@ function editarProgramacion(empId, fecha, opc){
         '<button class="btn btn-line" id="pgX">Cerrar</button>'+
         '<button class="btn" id="pgAdd">Agregar tramo</button></div></div>';
 
-    const alCerrar = ()=>{ if(opc) opc.alCerrar(); else renderTab(); };
-    const repintar = ()=> m.isConnected ? pintar() : alCerrar();    // la cerraron mientras guardaba
+    const alCerrar = ()=>{ if(opc) opc.alCerrar(); else repintar(); };
+    const alDia = ()=> m.isConnected ? pintar() : alCerrar();    // la cerraron mientras guardaba
     m.querySelector('#pgX').onclick = ()=>{ m.remove(); alCerrar(); };
     m.querySelector('#pgAdd').onclick = ()=>{
       const en = m.querySelector('#pgE').value, sa = m.querySelector('#pgS').value;
@@ -10719,7 +10759,7 @@ function editarProgramacion(empId, fecha, opc){
       };
       conBoton(m.querySelector('#pgAdd'), 'Agregando…', async ()=>{
         const r = await guardar([reg]);
-        if(r === true){ idNuevo = ''; toast('Tramo agregado'); repintar(); }
+        if(r === true){ idNuevo = ''; toast('Tramo agregado'); alDia(); }
         return r;
       }, {clave:'tramo'});
     };
@@ -10728,7 +10768,7 @@ function editarProgramacion(empId, fecha, opc){
         const a = tramos[Number(b.dataset.quitar)];
         conBoton(b, 'Quitando…', async ()=>{
           const r = await guardar([Object.assign({}, a, {entrada:'', salida:''})]);
-          if(r === true){ toast('Tramo quitado'); repintar(); }
+          if(r === true){ toast('Tramo quitado'); alDia(); }
           return r;
         }, {clave:'tramo'});
       };
@@ -10960,7 +11000,7 @@ function memorandumEntregado(id, bt){
     const r = await api('memorandum', {id}, {timeout:30000});
     if(!r || !r.ok) return rechazo(r, 'No se pudo registrar.');
     const q = PERMISOS.find(x=>x.id===id); if(q) q.memorandum = 'ENTREGADO';
-    toast('Memorándum registrado como entregado'); renderTab();
+    toast('Memorándum registrado como entregado'); repintar();
   }, {clave:'memo-'+id});
 }
 
@@ -10985,7 +11025,7 @@ function borrarSolicitud(ids, bt){
     const r = await api('borrarperm', {ids:van}, {timeout:30000});
     if(!r || !r.ok) return rechazo(r, 'No se pudo borrar.');
     PERMISOS = PERMISOS.filter(y=>van.indexOf(y.id) < 0);
-    toast(ps.length>1 ? 'Solicitud borrada ('+ps.length+' días)' : 'Solicitud borrada'); renderTab();
+    toast(ps.length>1 ? 'Solicitud borrada ('+ps.length+' días)' : 'Solicitud borrada'); repintar();
   }, {clave:'borrar-permiso'});
 }
 
@@ -11047,6 +11087,24 @@ function resolverPermiso(ids, decision){
   const hechos = {};     // por id: lo que respondió el servidor. Lo ya resuelto no se vuelve a mandar al reintentar
   const sinMarca = [];
   let conJornada = false, avisoGes = '', dudoso = false, terminado = false;
+  // Vacaciones y descansos: la ausencia se anota para los días que sí quedaron, aunque falle otro
+  const aus = {creadas:[], de:''}, conAus = ()=>aprobar ? ps.filter(p=>hechos[p.id] && tipoReal(p).ausencia) : [];
+  const claveAus = ()=>conAus().map(p=>p.id).join();
+  const anotarAusencia = async (quien, pon)=>{
+    const k = claveAus();
+    if(k === aus.de) return true;
+    let r;
+    try{ r = await registrarAusenciaDePermisos(conAus(), ps.filter(p=>!hechos[p.id]), quien, aus.creadas, pon); }
+    catch(e){ r = sinRespuesta(); }
+    if(r === true) aus.de = k;
+    return r;
+  };
+  // Tras una respuesta perdida: qué alcanzó a guardarse, según la lista recién traída
+  const mirarLista = ()=>{
+    ps.forEach(p=>{ const q = PERMISOS.find(x=>x.id===p.id);
+      if(!hechos[p.id] && q && q.estado===decision) anotar(p, {yaEstaba:true}, q.comentario, q.resueltoPor); });
+    dudoso = false;
+  };
   const anotar = (p, r, com, quien)=>{
     hechos[p.id] = r;
     const q = PERMISOS.find(x=>x.id===p.id);                 // el refresco pudo cambiar la lista
@@ -11055,16 +11113,26 @@ function resolverPermiso(ids, decision){
     else if(aprobar && !r.yaEstaba && (ESCRIBEN.indexOf(p.tipo) >= 0 || (gestionDeclarada(p) && !r.yaAprobado))) sinMarca.push(p);
     if(p.tipo==='GESTION' && r.aviso) avisoGes = r.aviso;
   };
-  const terminar = ()=>{
+  const terminar = async ()=>{
     if(terminado) return;
     terminado = true;
-    const n = Object.keys(hechos).length;
     m.remove();
+    const quien = ultimoRegistrador();
+    if(dudoso){
+      // Se cierra sin saber qué quedó: se averigua y se dice
+      const ok = await sincronizarArranque().catch(()=>false);
+      if(!ok){ toast('⚠ El servidor no respondió y no sabemos si quedó '+(aprobar?'aprobado':'rechazado')+'. Míralo en Permisos antes de volver a intentarlo.', 9000); return; }
+      mirarLista();
+      if(!Object.keys(hechos).length) toast('No se llegó a guardar: sigue pendiente');
+    }
+    const n = Object.keys(hechos).length;
     if(!n) return;
-    toast(n===ps.length
+    const faltaAus = claveAus() !== aus.de;
+    if(faltaAus) avisarFaltaAusencia(conAus(), pon=>anotarAusencia(quien, pon));
+    if(!faltaAus || n<ps.length) toast(n===ps.length
       ? (aprobar ? (avisoGes && ps.length===1 ? 'Aprobado. '+avisoGes : conJornada ? 'Aprobado · se registró su jornada' : 'Aprobado') : 'Rechazado')
       : 'Quedaron '+(aprobar?'aprobados ':'rechazados ')+n+' de '+ps.length, avisoGes ? 7000 : 0);
-    renderTab();
+    repintar();
     if(sinMarca.length) avisarAprobadoSinMarca(sinMarca);
     if(conJornada){
       // El servidor acabó de escribir su entrada y su salida: hay que traerlas
@@ -11087,9 +11155,7 @@ function resolverPermiso(ids, decision){
         // El pedido anterior se quedó sin respuesta: primero se mira qué alcanzó a guardarse
         pon('Comprobando…');
         if(!await sincronizarArranque()) return 'El servidor no respondió. Toca Reintentar.';
-        ps.forEach(p=>{ const q = PERMISOS.find(x=>x.id===p.id);
-          if(!hechos[p.id] && q && q.estado===decision) anotar(p, {yaEstaba:true}, com, quien); });
-        dudoso = false;
+        mirarLista();
       }
       const faltan = ps.filter(p=>!hechos[p.id]);
       // Un correo por pedido, no uno por cada día
@@ -11107,19 +11173,19 @@ function resolverPermiso(ids, decision){
         try{
           const comun = {decision, comentario:com, resueltoPor:quien};
           if(van.length > 1){
-            const r = await api('resolver', Object.assign(comun, {ids:van.map(p=>p.id), sinCorreoIds:van.filter(p=>sinCorreo[p.id]).map(p=>p.id)}), {timeout:60000});
+            const r = await api('resolver', Object.assign(comun, {ids:van.map(p=>p.id), sinCorreoIds:van.filter(p=>sinCorreo[p.id]).map(p=>p.id)}), {timeout:60000, soloPost:true});
             rs = r && r.ok && Array.isArray(r.resultados) ? r.resultados : van.map(()=>r);
           }else rs = [await api('resolver', Object.assign(comun, {id:van[0].id, sinCorreo:sinCorreo[van[0].id]}), {timeout:30000})];
         }catch(e){ dudoso = true; err = sinRespuesta(); break; }
         van.forEach((p, k)=>{ const r = rs[k]; if(r && r.ok) anotar(p, r, com, quien); else err = rechazo(r); });
       }
       const n = Object.keys(hechos).length;
-      if(err && !m.isConnected) terminar();
-      if(err) return ps.length === 1 ? err : {error:'Se guardaron '+n+' de '+ps.length+'. '+textoDe(err), final:!!err.final};
-      if(aprobar){
-        const r = await registrarAusenciaDePermisos(ps, quien, pon);
-        if(r !== true) return 'El permiso quedó aprobado, pero falta anotar la ausencia en los reportes. '+textoDe(r);
-      }
+      // Con la respuesta perdida no se sabe qué días son: se anota al reintentar o al cerrar
+      const ra = dudoso ? true : await anotarAusencia(quien, pon);
+      const falta = ra === true ? '' : 'falta anotar la ausencia en los reportes. '+textoDe(ra);
+      if((err || falta) && !m.isConnected) terminar();
+      if(err) return ps.length === 1 ? err : {error:'Se guardaron '+n+' de '+ps.length+'. '+textoDe(err)+(falta ? ' Además, '+falta : ''), final:!!err.final && !falta};
+      if(falta) return 'El permiso quedó aprobado, pero '+falta;
       terminar();
     });
   };
@@ -11143,14 +11209,45 @@ function avisarAprobadoSinMarca(ps){
   m.querySelector('#asmOk').onclick = ()=>m.remove();
 }
 
+/* Se aprobó, pero la ausencia no llegó a la hoja: sin ella el reporte no separa esos días.
+   En una ventana que no se va sola, con el botón para anotarla. */
+function avisarFaltaAusencia(ps, hacer){
+  const m = document.createElement('div'); m.className='modal';
+  m.innerHTML = '<div class="box"><h2>Aprobado, pero falta anotar la ausencia</h2>'+
+    '<p style="font-size:13.5px;line-height:1.55;margin:0 0 12px">El permiso quedó aprobado, pero '+(ps.length===1?'este día no quedó anotado':'estos días no quedaron anotados')+
+    ' como ausencia y los reportes no '+(ps.length===1?'lo':'los')+' van a separar. Toca <b>Anotar ausencia</b>; si la cierras, se puede agregar a mano en Reportes → Ausencias y permisos.</p>'+
+    '<ul style="font-size:13.5px;line-height:1.6;margin:0 0 14px;padding-left:18px">'+
+      ps.map(p=>'<li><b>'+esc(p.nombre||'')+'</b> · '+esc(tipoReal(p).nombre)+' · '+esc(fechaCorta(p.fecha))+'</li>').join('')+'</ul>'+
+    '<div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn btn-line" id="afX">Cerrar</button><button class="btn" id="afG">Anotar ausencia</button></div></div>';
+  document.body.appendChild(m);
+  m.querySelector('#afX').onclick = ()=>m.remove();
+  m.querySelector('#afG').onclick = ()=>conBoton(m.querySelector('#afG'), 'Anotando la ausencia…', async pon=>{
+    const r = await hacer(pon);
+    if(r === true){ m.remove(); toast('Ausencia anotada'+dondeQuedo()); }
+    return r;
+  }, {clave:'ausencia'});
+}
+
 /* Vacaciones y descanso médico aprobados quedan también como ausencia del mismo
    tipo, con su rango de fechas. Así el reporte los separa de un permiso común y
    se puede llevar la cuenta de días de vacaciones por persona. */
-function registrarAusenciaDePermisos(ps, quien, pon){
-  const grupos = agruparPermisos(ps.filter(p=>tipoReal(p).ausencia));
+/* faltan: días del mismo pedido que no quedaron aprobados; el rango se corta ahí.
+   creadas: ids que ya puso este mismo pedido en un intento anterior; se reemplazan, para
+   que aprobar el día que faltaba no deje dos ausencias encimadas. */
+function registrarAusenciaDePermisos(ps, faltan, quien, creadas, pon){
+  const grupos = [];
+  agruparPermisos(ps).forEach(g=>{
+    const mios = faltan.filter(p=>p.empId===g.p.empId && p.tipo===g.p.tipo && (p.motivo||'')===(g.p.motivo||''));
+    let t = null;
+    g.ps.forEach(p=>{
+      if(!t || mios.some(x=>x.fecha>t.hasta && x.fecha<p.fecha)) grupos.push(t = {p:g.p, desde:p.fecha, hasta:p.fecha});
+      else t.hasta = p.fecha;
+    });
+  });
   if(!grupos.length) return Promise.resolve(true);
   pon('Anotando la ausencia…');
-  return guardarAus(lista=>{
+  return guardarAus(todas=>{
+    const lista = todas.filter(a=>creadas.indexOf(a.id) < 0);
     const nuevas = [];
     grupos.forEach(g=>{
       const t = tipoReal(g.p);
@@ -11160,7 +11257,8 @@ function registrarAusenciaDePermisos(ps, quien, pon){
                    desde:g.desde, hasta:g.hasta, lugar:'', actividad:'', motivo:motivoSinMarca(g.p),
                    autorizadoPor:quien});
     });
-    return nuevas.length ? lista.concat(nuevas) : lista;
+    nuevas.forEach(a=>creadas.push(a.id));
+    return nuevas.length || lista.length < todas.length ? lista.concat(nuevas) : todas;
   });
 }
 
@@ -11206,7 +11304,7 @@ function editarAus(id){
     if(!confirm('¿Eliminar esta ausencia? Los días vuelven a contar como programados.')) return;
     conBoton(m.querySelector('#aB'), 'Eliminando…', async ()=>{
       const r = await guardarAus(l=>l.filter(x=>x.id!==id));
-      if(r === true){ m.remove(); toast('Ausencia eliminada'+dondeQuedo()); renderTab(); }
+      if(r === true){ m.remove(); toast('Ausencia eliminada'+dondeQuedo()); repintar(); }
       return r;
     }, {clave:'ausencia'});
   };
@@ -11232,7 +11330,7 @@ function editarAus(id){
     };
     conBoton(m.querySelector('#aG'), 'Guardando…', async ()=>{
       const r = await guardarAus(l=>l.some(x=>x.id===idAus) ? l.map(x=>x.id===idAus ? o : x) : l.concat([o]));
-      if(r === true){ m.remove(); toast('Ausencia guardada'+dondeQuedo()); renderTab(); }
+      if(r === true){ m.remove(); toast('Ausencia guardada'+dondeQuedo()); repintar(); }
       return r;
     }, {clave:'ausencia'});
   };
@@ -11307,7 +11405,7 @@ function corregirMarcajes(empId, fecha){
         if(!confirm('Se borrará la '+x.tipo.toLowerCase()+' de las '+x.hora+' de '+emp.nombre+'.\n\nNo se puede deshacer. ¿Continuar?')) return;
         conBoton(btn, 'Borrando…', async ()=>{
           const r = await borrarMarcaje(x);
-          if(r === true){ toast('Marcaje borrado'); if(m.isConnected) pintar(); else renderTab(); }
+          if(r === true){ toast('Marcaje borrado'); if(m.isConnected) pintar(); else repintar(); }
           return r;
         }, {clave:'borrar-marca'});
       };
@@ -11446,7 +11544,7 @@ function registroManual(fechaDef, empDef, tipoDef){
       }
       if(r && r.marcaje) integrarMarcaje(r.marcaje);
       else if(!r){ MAR.push(local); saveMar(); if(sinRed){ COLA.push(datos); saveCola(); } }
-      anotar(); m.remove(); renderTab();
+      anotar(); m.remove(); repintar();
       toast(sinRed ? 'Sin conexión: quedó en cola y se enviará solo'
           : r && r.marcaje && r.marcaje.revision==='POR_REVISAR' ? 'Marcaje registrado · quedó por revisar'
           : 'Marcaje registrado'+dondeQuedo());
@@ -11577,7 +11675,7 @@ async function decidirLlave(empId, credId, decision, btn){
   pon('Actualizando…');
   const sem = rangoReciente();
   await Promise.allSettled([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)]);
-  renderTab();
+  repintar();
   }, {clave:'llave-'+empId});
 }
 
@@ -11660,7 +11758,7 @@ async function decidirCelular(empId, decision, btn){
   toast(aprobar ? 'Celular de '+nombrePropio(e.nombre)+' aprobado'+(n ? ' · '+n+' marca'+(n===1?'':'s')+' aprobada'+(n===1?'':'s') : '')
                 : 'Celular de '+nombrePropio(e.nombre)+' rechazado');
   REV.lista = null;
-  renderTab();
+  repintar();
   // Las marcas que quedaron aprobadas y el aviso nuevo
   const sem = rangoReciente();
   Promise.all([sincronizarArranque(), sincronizarMarcajes(sem.desde, sem.hasta)]).then(()=>{ if(sePuedeRepintar() || (TAB==='cfg' && !cfgAMedias())) renderTab(); }).catch(()=>{});
@@ -12216,20 +12314,26 @@ async function tabControles(b){
            '\n\nVincúlalos en Usuarios con «Es este colaborador». ¿Guardar igual?')) return;
     }
 
-    b.inert = true;                       // lo que se escriba mientras guarda no entraría
-    await conBoton(b.querySelector('#ctlG'), 'Guardando…', async ()=>{
+    if(CFG_GUARDANDO) return;
+    bloquearCfg(true);                    // lo que se escriba mientras guarda no entraría
+    try{ await conBoton(b.querySelector('#ctlG'), 'Guardando…', async ()=>{
       // Guardar reescribe la hoja Config entera: se parte de lo más reciente del servidor
-      if(!await sincronizarArranque()) return 'El servidor no respondió: no se guardó nada. Toca Reintentar.';
-      const r = await enFila('config', ()=>api('config', {datos: Object.assign({}, CFG, val)}, {timeout:30000, soloPost:true}));
+      const r = await enFila('config', async ()=>{
+        if(!await sincronizarArranque().catch(()=>false)) return {sinLeer:true};
+        CTL_ESCR++;
+        try{ return await api('config', {datos: Object.assign({}, CFG, val)}, {timeout:30000, soloPost:true}); }
+        finally{ CTL_ESCR++; }
+      });
+      if(r && r.sinLeer) return 'El servidor no respondió: no se guardó nada. Toca Reintentar.';
       if(!r || !r.ok) return rechazo(r, 'El servidor no guardó los cambios.');
       leerControles(val);
       toast('Controles guardados y enviados al servidor');
-      if(TAB==='cfg' && CFG_SEC==='controles') renderTab();
+      if(TAB==='cfg') renderTab();
       // Lo que quedó en el servidor se relee sin hacer esperar a quien guardó, y solo se repinta si difiere
       const dejado = firmaValor(CTL);
       sincronizarArranque().then(ok=>{ if(ok && firmaValor(CTL) !== dejado && TAB==='cfg' && CFG_SEC==='controles' && !cfgAMedias()) renderTab(); }).catch(()=>{});
-    }, {clave:'cfg-form', error:(t, malo)=>{ if(!t) b.querySelector('#ctlErr').innerHTML = ''; else if(malo) err(esc(t)); else b.querySelector('#ctlTxt').textContent = t; }});
-    b.inert = false;
+    }, {clave:'cfg-form', error:(t, malo)=>{ if(!t) b.querySelector('#ctlErr').innerHTML = ''; else if(malo) err(esc(t)); else b.querySelector('#ctlTxt').textContent = t; }}); }
+    finally{ bloquearCfg(false); }
   };
 }
 
@@ -12332,7 +12436,7 @@ function wireJefes(b){
     conBoton(x, 'Quitando…', async ()=>{
       const r = await api('guardarjefe', {empId:j.empId, borrar:true}, {timeout:30000});
       if(!r || !r.ok) return rechazo(r);
-      JEFES = JEFES.filter(z=>z.empId!==j.empId); toast('Jefe quitado'); renderTab();
+      JEFES = JEFES.filter(z=>z.empId!==j.empId); toast('Jefe quitado'); repintar();
     }, {clave:'jefe'});
   });
 }
@@ -12371,7 +12475,7 @@ function editarJefe(empId){
       const r = await api('guardarjefe', {empId:id, areas:sel, pin}, {timeout:30000});
       if(!r || !r.ok || !r.jefe) return rechazo(r);
       JEFES = JEFES.filter(z=>z.empId!==id).concat([r.jefe]);
-      m.remove(); toast('Jefe de área guardado'); renderTab();
+      m.remove(); toast('Jefe de área guardado'); repintar();
     }, {clave:'jefe'});
   };
 }
@@ -12459,7 +12563,7 @@ function wireLiberar(b){
       conBoton(btn, 'Liberando…', async ()=>{
         const r = await api('liberar', {id:e.id}, {timeout:30000});
         if(!r || !r.ok) return rechazo(r, 'No se pudo liberar.');
-        delete DISP[e.id]; toast('Celular liberado'); renderTab();
+        delete DISP[e.id]; toast('Celular liberado'); repintar();
         if(btn.isConnected){                             // en la ficha lateral, que no se repinta
           const n = document.createElement('p'); n.style.cssText = 'font-size:13px;color:var(--ok-text);font-weight:600'; n.textContent = '✓ Celular liberado';
           btn.replaceWith(n);
@@ -12497,7 +12601,7 @@ function asignarProyectos(){
     const de = {}; m.querySelectorAll('[data-emp]').forEach(s=>{ de[s.dataset.emp] = s.value; });
     conBoton(m.querySelector('#pG'), 'Guardando…', async ()=>{
       const r = await guardarEmp(l=>l.map(e=>de[e.id]===undefined || de[e.id]===(e.proyecto||'') ? e : Object.assign({}, e, {proyecto:de[e.id]})));
-      if(r === true){ m.remove(); toast('Proyectos guardados'+dondeQuedo()); renderTab(); }
+      if(r === true){ m.remove(); toast('Proyectos guardados'+dondeQuedo()); repintar(); }
       return r;
     }, {clave:'personal'});
   };
@@ -12571,7 +12675,7 @@ function cargarDniMasivo(){
     const de = {}; pendientes.forEach(o=>{ de[o.emp.id] = o.dni; });
     conBoton(m.querySelector('#bkGo'), 'Guardando '+n+' DNI…', async ()=>{
       const r = await guardarEmp(l=>l.map(x=>de[x.id] ? Object.assign({}, x, {dni:de[x.id]}) : x));
-      if(r === true){ m.remove(); toast(n+' DNI guardados'+dondeQuedo()); renderTab(); }
+      if(r === true){ m.remove(); toast(n+' DNI guardados'+dondeQuedo()); repintar(); }
       return r;
     }, {clave:'personal'});
   }
@@ -12679,7 +12783,7 @@ function editarEmp(id){
     if(o.dias === false) return;          // el editor de días avisó de un error
     conBoton(m.querySelector('#mS'), 'Guardando…', async ()=>{
       const r = await guardarEmp(l=>l.some(x=>x.id===idEmp) ? l.map(x=>x.id===idEmp ? o : x) : l.concat([o]));
-      if(r === true){ m.remove(); toast('Colaborador guardado'+dondeQuedo()); renderTab(); }
+      if(r === true){ m.remove(); toast('Colaborador guardado'+dondeQuedo()); repintar(); }
       return r;
     }, {clave:'personal'});
   };
@@ -12790,6 +12894,18 @@ const CFG_MAPA = {
   sistema:  ['Servidor (Google Sheets)','Auditoría','Datos','Dirección de la aplicación','Código QR']
 };
 
+/* Mientras se guarda la configuración no se escribe ni se cambia de sección: lo que se
+   pintara ahora saldría con los valores de antes. Vale también para lo que se pinte en
+   el camino (salir a otra pestaña y volver). */
+let CFG_GUARDANDO = false;
+function bloquearCfg(si){
+  CFG_GUARDANDO = si;
+  document.querySelectorAll('.clay .cmenu, .clay .cmain').forEach(x=>{ x.inert = si; });
+}
+/* Lo escrito y sin guardar, para volver a pintar el formulario sin perderlo (al agregar un
+   turno o una sede): {n: los valores, firma: con qué configuración se abrió} */
+let CFG_BORRADOR = null;
+
 function tabConfiguracion(b){
   if(soloVista()) CFG_SEC = 'personal';
   const secs = [['personal','👥','Personal'],['horarios','🕘','Horarios y calendario'],['sedes','📍','Sedes y marcaje'],
@@ -12803,14 +12919,20 @@ function tabConfiguracion(b){
   b.querySelectorAll('[data-sec]').forEach(x=>x.onclick=()=>{ CFG_SEC = x.dataset.sec; renderTab(); window.scrollTo(0,0); });
   const on = b.querySelector('.cmenu .on');             // en el celular el menú va en una tira: que se vea dónde se está
   if(on) on.parentElement.scrollLeft = on.offsetLeft - on.parentElement.offsetLeft - 12;
-  const main = $('#cMain');
+  const main = $('#cMain'), bor = CFG_BORRADOR;
+  CFG_BORRADOR = null;
+  if(CFG_GUARDANDO) bloquearCfg(true);
   if(CFG_SEC==='personal') return tabPersonal(main);
   if(CFG_SEC==='usuarios') return tabUsuarios(main);
   if(CFG_SEC==='controles') return tabControles(main);
   main.innerHTML = '<div id="cfgBloque"></div><div id="qrBloque"></div>';
-  tabCfg($('#cfgBloque'));
+  // Con un borrador se pinta lo del borrador; la configuración de este equipo sigue siendo la misma
+  const real = CFG;
+  if(bor) CFG = Object.assign({}, real, bor.n);
+  try{ tabCfg($('#cfgBloque'), bor && bor.firma); } finally{ CFG = real; }
   tabQr($('#qrBloque'));
   organizarConfig(main);
+  if(bor) cfgPendiente();
 }
 
 /* La barra de Configuración pasa a «cambios sin guardar» */
@@ -12849,10 +12971,12 @@ function organizarConfig(main){
     '<span class="grow"></span><button class="btn btn-sm btn-line hidden" id="cDesc">Descartar</button>'+
     '<button class="btn btn-sm" id="cSave2">Guardar cambios</button></div>');
   const sucio = cfgPendiente;
-  main.addEventListener('input', ev=>{ if(!ev.target.closest('#qrBloque')) sucio(); });
-  main.addEventListener('change', ev=>{ if(!ev.target.closest('#qrBloque')) sucio(); });
+  // Lo que se guarda al tocar (días, feriados, proyectos, botones del servidor) no espera a «Guardar cambios»
+  const aparte = '#qrBloque, [data-alinstante]';
+  main.addEventListener('input', ev=>{ if(!ev.target.closest(aparte)) sucio(); });
+  main.addEventListener('change', ev=>{ if(!ev.target.closest(aparte)) sucio(); });
   main.addEventListener('click', ev=>{ const x = ev.target.closest('button,[role=button],.chip,label');
-    if(x && !x.closest('#cSaveBar') && !x.closest('#qrBloque') && !x.closest('.cmenu')) sucio(); });
+    if(x && !x.closest('#cSaveBar') && !x.closest(aparte) && !x.closest('.cmenu')) sucio(); });
   $('#cSave2').onclick = ()=>sv.click();
   $('#cDesc').onclick = ()=>{ if(confirm('Se descartarán los cambios sin guardar de esta sección.')) renderTab(); };
 }
@@ -12962,7 +13086,7 @@ function editarUsuario(u, alTerminar){
       '<span style="flex:1"></span><button class="btn btn-line" id="uX">Cancelar</button><button class="btn" id="uG">Guardar</button></div></div>';
   document.body.appendChild(m);
   const err = (t, malo)=>{ m.querySelector('#uErr').innerHTML = '<div class="alert '+(malo===false?'alert-info':'alert-bad')+'" style="margin-top:12px;margin-bottom:0">'+esc(t)+'</div>'; };
-  m.querySelector('#uX').onclick = ()=>m.remove();
+  m.querySelector('#uX').onclick = ()=>{ m.remove(); if(sinResp) alTerminar(); };    // el alta sin respuesta pudo haber llegado
   const uU = m.querySelector('#uU'), uN = m.querySelector('#uN'), uR = m.querySelector('#uR');
   const verArea = ()=>{ m.querySelector('#uArea').style.display = uR.value==='area' ? '' : 'none'; };
   uR.onchange = verArea; verArea();
@@ -12991,9 +13115,12 @@ function editarUsuario(u, alTerminar){
     let r;
     try{ r = await api('guardarusuario', datos, {timeout:30000}); }
     catch(e){ if(datos.crear) sinResp = datos.nuevoUsuario; throw e; }
-    // El primer intento sí había llegado: por eso ahora dice que ya existe
-    const yaLlego = datos.crear && sinResp===datos.nuevoUsuario && r && !r.ok && /ya existe/i.test(r.error||'');
-    if(!yaLlego && (!r || !r.ok)) return rechazo(r);
+    // Repetir el mismo alta es un «sí» del servidor. Si dice que ya existe, los datos no son
+    // estos: puede ser el envío anterior con otra clave, o el usuario de otra persona.
+    if(datos.crear && sinResp===datos.nuevoUsuario && r && !r.ok && /ya existe/i.test(r.error||''))
+      return {error:'Ya existe un usuario «'+datos.nuevoUsuario+'». Puede ser el que enviaste hace un momento y quedó sin respuesta, con la clave de ese envío, o el de otra persona. '+
+                    'Cierra esta ventana y búscalo en la lista: desde ahí le puedes poner una clave nueva.', final:true};
+    if(!r || !r.ok) return rechazo(r);
     toast(okMsg); m.remove(); alTerminar();
   }, {clave:'usuario', error:(t, malo)=>{ if(t) err(t, malo); else m.querySelector('#uErr').innerHTML = ''; }});
   m.querySelector('#uG').onclick = ()=>{
@@ -13091,8 +13218,94 @@ function tabPersonal(b){
   b.querySelectorAll('[data-psub]').forEach(x=>x.onclick=()=>{ PER_SUB = x.dataset.psub; renderTab(); });
 }
 
-function tabCfg(b){
-  let firmaPintada = firmaCfg();      // la configuración con la que se pinta este formulario
+/* ---- Feriados ---- */
+function bloqueFeriados(){
+  return '<div class="cfg" data-alinstante data-bloque="feriados" style="grid-column:1/-1"><h3>Feriados</h3>'+
+  '<p class="hint">Los días marcados aquí no son laborables para nadie: no generan falta ni tardanza. '+
+  'Vienen precargados los feriados nacionales de Perú 2026 — <b>confírmalos con administración</b> y agrega los propios de la empresa.</p>'+
+  '<div class="tblscroll" style="max-height:260px;overflow-y:auto"><table class="tacc"><thead><tr>'+
+    '<th>Fecha</th><th>Día</th><th>Motivo</th><th></th></tr></thead><tbody>'+
+    (CFG.feriados||[]).slice().sort((a,b)=>a.fecha.localeCompare(b.fecha)).map(f=>{
+      const d=new Date(f.fecha+'T12:00:00');
+      return '<tr>'+
+        '<td class="num">'+fechaCorta(f.fecha)+'</td>'+
+        '<td>'+DIAS[d.getDay()]+'</td>'+
+        '<td style="white-space:normal">'+esc(f.nombre)+'</td>'+
+        '<td><button class="btn btn-sm btn-line fDel" data-f="'+esc(f.fecha)+'" style="color:var(--danger);border-color:var(--danger)">Quitar</button></td>'+
+      '</tr>';
+    }).join('')+
+  '</tbody></table></div>'+
+  '<div class="frow" style="margin-top:12px;align-items:flex-end">'+
+    '<div><label>Fecha</label><input type="date" id="fNF"></div>'+
+    '<div style="flex:2"><label>Motivo</label><input id="fNN" placeholder="Aniversario de la empresa"></div>'+
+    '<div style="flex:0 0 auto"><button class="btn btn-sm" id="fAdd">Agregar</button></div>'+
+  '</div></div>';
+}
+
+/* ---- Proyectos ---- */
+function bloqueProyectos(){
+  return '<div class="cfg" data-alinstante data-bloque="proyectos"><h3>Equipos y proyectos</h3>'+
+  '<p class="hint">Sirven para filtrar el tablero y los reportes. Asigna cada colaborador desde Personal.</p>'+
+  (CFG.proyectos||[]).map(p=>{
+    const n = EMP.filter(e=>e.activo && e.proyecto===p.id).length;
+    return '<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line)">'+
+      '<div style="flex:1"><b style="font-size:13.5px">'+esc(p.nombre)+'</b>'+
+      '<div style="font-size:12px;color:var(--muted)">'+n+' colaborador'+(n===1?'':'es')+'</div></div>'+
+      '<button class="btn btn-sm btn-line pDel" data-p="'+esc(p.id)+'" style="color:var(--danger);border-color:var(--danger)">Quitar</button>'+
+    '</div>';
+  }).join('')+
+  '<div class="frow" style="margin-top:12px;align-items:flex-end">'+
+    '<div><label>Nuevo proyecto</label><input id="pNN" placeholder="Nombre del proyecto"></div>'+
+    '<div style="flex:0 0 auto"><button class="btn btn-sm" id="pAdd">Agregar</button></div>'+
+  '</div></div>';
+}
+/* Vuelve a pintar los dos recuadros (y los calendarios, que dicen qué día es feriado) */
+function pintarListas(enviado){
+  const n = cambiarBloque('feriados', bloqueFeriados(), enviado);
+  cambiarBloque('proyectos', bloqueProyectos(), enviado);
+  if(n) wireListas();
+  Object.keys(CALENDARIOS).forEach(pintarCalendario);
+}
+function wireListas(){
+  /* Feriados y proyectos: se guardan al tocar, y la lista cambia cuando el servidor confirma */
+  const conLista = (bt, txt, hecho, guardar, enviado)=>conBoton(bt, txt, async ()=>{
+    const r = await guardar();
+    if(r === true){ toast(hecho+dondeQuedo()); pintarListas(enviado); }
+    return r;
+  }, {clave:'lista'});
+  $('#fAdd').onclick = ()=>{
+    const f = $('#fNF').value, n = $('#fNN').value.trim();
+    if(!f){ toast('Elige la fecha'); return; }
+    if(!n){ toast('Escribe el motivo'); return; }
+    if((CFG.feriados||[]).some(x=>x.fecha===f)){ toast('Esa fecha ya está registrada'); return; }
+    conLista($('#fAdd'), 'Agregando…', 'Feriado agregado', ()=>guardarCfg(()=>({feriados: (CFG.feriados||[]).filter(x=>x.fecha!==f).concat([{fecha:f, nombre:n}])})), {fNF:f, fNN:$('#fNN').value});
+  };
+  $$('.fDel').forEach(x=>x.onclick=()=>conLista(x, 'Quitando…', 'Feriado quitado', ()=>
+    guardarCfg(()=>({feriados: (CFG.feriados||[]).filter(f=>f.fecha!==x.dataset.f)}))));
+
+  /* Proyectos */
+  $('#pAdd').onclick = ()=>{
+    const n = $('#pNN').value.trim();
+    if(!n){ toast('Escribe el nombre del proyecto'); return; }
+    const id = normNombre(n).replace(/[^A-Z0-9]+/g,'_').replace(/^_|_$/g,'');
+    if(!id){ toast('Nombre no válido'); return; }
+    if((CFG.proyectos||[]).some(p=>p.id===id)){ toast('Ese proyecto ya existe'); return; }
+    conLista($('#pAdd'), 'Agregando…', 'Proyecto agregado', ()=>guardarCfg(()=>({proyectos: (CFG.proyectos||[]).filter(p=>p.id!==id).concat([{id, nombre:n}])})), {pNN:$('#pNN').value});
+  };
+  $$('.pDel').forEach(x=>x.onclick=()=>{
+    const id = x.dataset.p;
+    const n = EMP.filter(e=>e.proyecto===id).length;
+    if(n && !confirm(n+' colaborador'+(n===1?'':'es')+' quedará'+(n===1?'':'n')+' sin proyecto asignado. ¿Continuar?')) return;
+    conLista(x, 'Quitando…', 'Proyecto quitado', async ()=>{
+      // Primero la gente: si esto falla, el proyecto sigue existiendo y nadie queda apuntando a la nada
+      const r = n ? await guardarEmp(l=>l.map(e=>e.proyecto===id ? Object.assign({}, e, {proyecto:''}) : e)) : true;
+      return r === true ? guardarCfg(()=>({proyectos: (CFG.proyectos||[]).filter(p=>p.id!==id)})) : r;
+    });
+  });
+}
+
+function tabCfg(b, firma){
+  let firmaPintada = firma || firmaCfg();      // la configuración con la que se abrió este formulario
   let firmaEnviada = '';              // la que se mandó guardar: si vuelve del servidor, es la nuestra
   // Lo pintado, aparte: los campos van por posición y CFG puede cambiar con una carga que llegue sola
   const copia = l=>(l || []).map(x=>Object.assign({}, x));
@@ -13158,14 +13371,14 @@ function tabCfg(b){
     'Esta dirección viene dentro de la aplicación. Si la cambias aquí, al recargar vuelve a la del archivo: '+
     'es a propósito, para que mudar el servidor sea publicar una versión nueva y no ir teléfono por teléfono. '+
     '<b>Para cambiarla de verdad hay que regenerar la app.</b></p>'+
-  '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">'+
+  '<div data-alinstante style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">'+
     '<button class="btn btn-sm btn-line" id="apiTest">Probar conexión</button>'+
     '<button class="btn btn-sm" id="apiSubir">Subir datos al servidor</button>'+
     '<button class="btn btn-sm btn-line" id="apiSync">Traer marcajes</button>'+
     '<button class="btn btn-sm btn-line" id="apiBorrar" style="color:var(--danger);border-color:var(--danger)">Borrar marcajes de un rango</button>'+
   '</div>'+
   '<div id="apiOut" style="font-size:13px;color:var(--muted);margin-top:12px;line-height:1.6"></div>'+
-  (COLA.length ? '<div class="alert alert-warn" style="margin-top:12px">📤 <b>'+COLA.length+' marcaje'+(COLA.length===1?'':'s')+
+  (COLA.length ? '<div class="alert alert-warn" data-alinstante style="margin-top:12px">📤 <b>'+COLA.length+' marcaje'+(COLA.length===1?'':'s')+
     ' esperando enviarse.</b> Se reintenta solo cada dos minutos.'+
     '<button class="btn btn-sm btn-line" id="apiCola" style="margin-top:8px">Reintentar ahora</button></div>' : '')+
   '</div>'+
@@ -13276,49 +13489,10 @@ function tabCfg(b){
   '<button class="btn btn-sm btn-line" id="tAdd" style="margin-top:12px">+ Agregar turno</button></div>'+
 
   /* ---- Calendarios de sábado y domingo ---- */
-  calendarioDia(6, 'sabadosTrabajados', 'sabChip', 'Sábados que se trabaja',
-    'El horario de cada sábado sale del turno de cada persona, abajo en <b>Turnos</b>.')+
-  calendarioDia(0, 'domingosTrabajados', 'domChip', 'Domingos que se abre',
-    'Los domingos la tienda atiende citas. Solo cuentan para los turnos que tengan '+
-    '<b>Domingo: Sí</b> abajo en <b>Turnos</b> — al resto no les genera falta.')+
+  CALENDARIOS.sabadosTrabajados.html()+CALENDARIOS.domingosTrabajados.html()+
 
-  /* ---- Feriados ---- */
-  '<div class="cfg" style="grid-column:1/-1"><h3>Feriados</h3>'+
-  '<p class="hint">Los días marcados aquí no son laborables para nadie: no generan falta ni tardanza. '+
-  'Vienen precargados los feriados nacionales de Perú 2026 — <b>confírmalos con administración</b> y agrega los propios de la empresa.</p>'+
-  '<div class="tblscroll" style="max-height:260px;overflow-y:auto"><table class="tacc"><thead><tr>'+
-    '<th>Fecha</th><th>Día</th><th>Motivo</th><th></th></tr></thead><tbody>'+
-    (CFG.feriados||[]).slice().sort((a,b)=>a.fecha.localeCompare(b.fecha)).map(f=>{
-      const d=new Date(f.fecha+'T12:00:00');
-      return '<tr>'+
-        '<td class="num">'+fechaCorta(f.fecha)+'</td>'+
-        '<td>'+DIAS[d.getDay()]+'</td>'+
-        '<td style="white-space:normal">'+esc(f.nombre)+'</td>'+
-        '<td><button class="btn btn-sm btn-line fDel" data-f="'+esc(f.fecha)+'" style="color:var(--danger);border-color:var(--danger)">Quitar</button></td>'+
-      '</tr>';
-    }).join('')+
-  '</tbody></table></div>'+
-  '<div class="frow" style="margin-top:12px;align-items:flex-end">'+
-    '<div><label>Fecha</label><input type="date" id="fNF"></div>'+
-    '<div style="flex:2"><label>Motivo</label><input id="fNN" placeholder="Aniversario de la empresa"></div>'+
-    '<div style="flex:0 0 auto"><button class="btn btn-sm" id="fAdd">Agregar</button></div>'+
-  '</div></div>'+
-
-  /* ---- Proyectos ---- */
-  '<div class="cfg"><h3>Equipos y proyectos</h3>'+
-  '<p class="hint">Sirven para filtrar el tablero y los reportes. Asigna cada colaborador desde Personal.</p>'+
-  (CFG.proyectos||[]).map(p=>{
-    const n = EMP.filter(e=>e.activo && e.proyecto===p.id).length;
-    return '<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line)">'+
-      '<div style="flex:1"><b style="font-size:13.5px">'+esc(p.nombre)+'</b>'+
-      '<div style="font-size:12px;color:var(--muted)">'+n+' colaborador'+(n===1?'':'es')+'</div></div>'+
-      '<button class="btn btn-sm btn-line pDel" data-p="'+esc(p.id)+'" style="color:var(--danger);border-color:var(--danger)">Quitar</button>'+
-    '</div>';
-  }).join('')+
-  '<div class="frow" style="margin-top:12px;align-items:flex-end">'+
-    '<div><label>Nuevo proyecto</label><input id="pNN" placeholder="Nombre del proyecto"></div>'+
-    '<div style="flex:0 0 auto"><button class="btn btn-sm" id="pAdd">Agregar</button></div>'+
-  '</div></div>'+
+  /* ---- Feriados y proyectos ---- */
+  bloqueFeriados()+bloqueProyectos()+
 
   /* ---- Auditoría ---- */
   '<div class="cfg"><h3>Auditoría</h3>'+
@@ -13387,7 +13561,7 @@ function tabCfg(b){
     const ahora = firmaCfg();
     if(ahora === firmaPintada || ahora === firmaEnviada) return false;
     if(confirm('La configuración cambió en el servidor después de abrir este formulario '+
-               '(alguien la guardó desde otro equipo).\n\n'+
+               '(la guardó otra persona, o llegó tarde un guardado tuyo que había quedado sin respuesta).\n\n'+
                'Aceptar: recargar el formulario con lo del servidor. Se pierde lo que escribiste aquí.\n'+
                'Cancelar: seguir aquí sin guardar. Si vuelves a pulsar, lo de este formulario reemplaza lo del servidor.')){
       renderTab();
@@ -13400,17 +13574,13 @@ function tabCfg(b){
   };
   const addS = $('#cSedAdd');
   if(addS) addS.onclick = ()=>{
-    if(cfgCambioDesdeQueSePinto()) return;
-    CFG.sedesExtra = leerSedes().concat([{id:'S'+Date.now().toString(36).toUpperCase(), nombre:'Nueva sede', lat:null, lng:null, radio:300}]);
-    saveCfg(); renderTab(); cfgPendiente();              // todavía no está en el servidor: falta Guardar
+    repintarCon({sedesExtra: leerSedes().concat([{id:'S'+Date.now().toString(36).toUpperCase(), nombre:'Nueva sede', lat:null, lng:null, radio:300}])});
   };
   $$('.sdDel').forEach(bt=>bt.onclick = ()=>{
     const x = sedesPintadas[+bt.dataset.i];
     const usan = EMP.filter(e=>e.sede===x.id).length;
     if(!confirm('Quitar la sede «'+(x.nombre||'')+'».'+(usan?'\n\n'+usan+' colaborador(es) la tienen asignada y pasarán a la sede principal.':'')+'\n\n¿Continuar?')) return;
-    if(cfgCambioDesdeQueSePinto()) return;
-    CFG.sedesExtra = leerSedes().filter((s,i)=>i !== +bt.dataset.i);
-    saveCfg(); renderTab(); cfgPendiente();
+    repintarCon({sedesExtra: leerSedes().filter((s,i)=>i !== +bt.dataset.i)});
   });
   $$('.sdLink').forEach(inp=>inp.oninput = ()=>{
     const c = coordsDeTexto(inp.value);
@@ -13433,22 +13603,30 @@ function tabCfg(b){
   });
 
   $('#tAdd').onclick = ()=>{
-    CFG.turnos.push({id:'T'+(CFG.turnos.length+1)+Date.now().toString().slice(-4), nombre:'Nuevo turno', entrada:'09:00', salida:'18:00', trabajaSab:false, sabEntrada:'09:00', sabSalida:'13:00', trabajaDom:false, domEntrada:'10:00', domSalida:'14:00'});
-    saveCfg(); renderTab(); cfgPendiente();              // todavía no está en el servidor: falta Guardar
+    const l = leerTurnos();
+    l.push({id:'T'+(l.length+1)+Date.now().toString().slice(-4), nombre:'Nuevo turno', entrada:'09:00', salida:'18:00', trabajaSab:false, sabEntrada:'09:00', sabSalida:'13:00', trabajaDom:false, domEntrada:'10:00', domSalida:'14:00'});
+    repintarCon({turnos: l});
   };
 
-  /* Guardar: se arma lo nuevo aparte, se envía, y recién con el «sí» del servidor pasa a
-     ser la configuración de este equipo y se vuelve a pintar. Si falla, el formulario
-     queda como estaba, con lo escrito. */
-  $('#cSave').onclick = async ()=>{
-    if(cfgCambioDesdeQueSePinto()) return;
-    const n = {};
-    n.turnos = copia(turnosPintados);
+  const leerTurnos = ()=>{
+    const l = copia(turnosPintados);
     $$('.tI').forEach(inp=>{
-      const t=n.turnos[+inp.dataset.i], f=inp.dataset.f;
+      const t=l[+inp.dataset.i], f=inp.dataset.f;
       // Los dos son sí/no. Guardar el texto '0' lo dejaba en "sí", porque '0' cuenta como verdadero
       t[f] = (f==='trabajaSab' || f==='trabajaDom') ? inp.value==='1' : inp.value;
     });
+    return l;
+  };
+  /* Un turno o una sede de más todavía no es configuración: se vuelve a pintar el
+     formulario con eso y con todo lo demás que estaba escrito, y falta Guardar. */
+  const repintarCon = cambios=>{
+    CFG_BORRADOR = {n: Object.assign(leerForm(), cambios), firma: firmaPintada};
+    renderTab();
+  };
+  /* Lo que dice el formulario, sin tocar CFG */
+  const leerForm = ()=>{
+    const n = {};
+    n.turnos = leerTurnos();
     const nLat=parseFloat($('#cLat').value), nLng=parseFloat($('#cLng').value);
     if(!isNaN(nLat)&&!isNaN(nLng)){
       if(nLat!==DEF_CFG.lat || nLng!==DEF_CFG.lng) n.ubicacionOk=true;
@@ -13470,12 +13648,7 @@ function tabCfg(b){
     // archivo que se publica —donde la puede leer cualquiera— y bastaba un guardado
     // descuidado para devolverla a esa clave sin que nadie se enterara.
     n.adminPass = $('#cPas').value || CFG.adminPass;
-    const nv = ($('#cPasV').value||'').trim();
-    if(nv && nv===n.adminPass){
-      toast('La clave de solo lectura no puede ser igual a la de administrador');
-      return;
-    }
-    n.vistaPass = nv;
+    n.vistaPass = ($('#cPasV').value||'').trim();
     n.inicioOperacion=$('#cIni').value||'';
     n.exigirDispositivo = $('#cDev').value==='1';
     n.correoAlertas = ($('#cMail').value||'').trim();
@@ -13483,11 +13656,27 @@ function tabCfg(b){
     if($('#cResPara')) n.resumenPara = Array.from($('#cResPara').querySelectorAll('input:checked')).map(x=>x.value).join(',');
     n.apiUrl=limpiarApiUrl($('#cApi').value);
     n.modoRecepcion = $('#cRec').value==='1';
+    return n;
+  };
+
+  /* Guardar: se arma lo nuevo aparte, se envía, y recién con el «sí» del servidor pasa a
+     ser la configuración de este equipo y se vuelve a pintar. Si falla, el formulario
+     queda como estaba, con lo escrito. */
+  $('#cSave').onclick = async ()=>{
+    if(CFG_GUARDANDO || cfgCambioDesdeQueSePinto()) return;
+    const n = leerForm();
+    if(n.vistaPass && n.vistaPass===n.adminPass){
+      toast('La clave de solo lectura no puede ser igual a la de administrador');
+      return;
+    }
+    // El servidor descarta una sede sin ubicación: mejor decirlo que anunciar un guardado que no la lleva
+    const sinUbi = (n.sedesExtra || []).find(x=>typeof x.lat !== 'number' || isNaN(x.lat) || typeof x.lng !== 'number' || isNaN(x.lng));
+    if(sinUbi){ toast('La sede «'+(sinUbi.nombre || 'Nueva sede')+'» no tiene ubicación (latitud y longitud): complétala o quítala para guardar.', 6000); return; }
     const recAntes = !!CFG.modoRecepcion, urlAntes = CFG.apiUrl;
-    const caja = b.closest('.cmain') || b, bar = $('#cSaveBar'), txt = $('#cSaveTxt');
+    const bar = $('#cSaveBar'), txt = $('#cSaveTxt');
     firmaEnviada = firmaCfg(Object.assign({}, CFG, n));
-    caja.inert = true;                                   // lo que se escriba mientras guarda no entraría
-    await conBoton($('#cSave2') || $('#cSave'), 'Guardando…', async ()=>{
+    bloquearCfg(true);                                   // lo que se escriba mientras guarda no entraría
+    try{ await conBoton($('#cSave2') || $('#cSave'), 'Guardando…', async ()=>{
       CFG.apiUrl = n.apiUrl;                             // se guarda en el servidor que dice el formulario
       let r = false;
       try{ r = await guardarCfg(()=>n); }
@@ -13497,12 +13686,12 @@ function tabCfg(b){
       if(CFG.modoRecepcion && !recAntes){ DEV=null; localStorage.removeItem(K.dev); save(K.lock,{fallos:0,hasta:0}); }
       $('#adTitle').textContent=CFG.empresa+' · Asistencia';
       toast('Configuración guardada'+dondeQuedo());
-      if(b.isConnected) renderTab();
+      if(TAB==='cfg') renderTab();                       // también si se salió y se volvió: ese formulario se pintó con lo de antes
     }, {clave:'cfg-form', error: txt ? (t, malo)=>{
       if(malo){ cfgPendiente(); bar.classList.add('malo'); txt.textContent = '⚠ '+t; }
       else{ bar.classList.remove('malo'); txt.textContent = t || (bar.classList.contains('sucio') ? '✏️ Tienes cambios sin guardar' : 'Guardando los cambios de esta sección…'); }
-    } : null});
-    caja.inert = false;
+    } : null}); }
+    finally{ bloquearCfg(false); }
   };
 
   /* Servidor */
@@ -13549,7 +13738,7 @@ function tabCfg(b){
       const n = MAR.filter(m=>m.srv && m.fecha>=rg.desde && m.fecha<=rg.hasta).length;
       if(!ok) return 'El servidor no devolvió datos.';
       apiOut('<span style="color:var(--ok)"><b>✓ Sincronizado.</b></span> '+n+' marcaje'+(n===1?'':'s')+' desde el '+fechaCorta(rg.desde)+'.');
-      setTimeout(()=>{ if(b.isConnected && !hayOcupados() && !document.querySelector('.modal')) renderTab(); }, 900);
+      setTimeout(()=>{ if(b.isConnected && !cfgAMedias() && !document.querySelector('.modal')) renderTab(); }, 900);
     }, true);
   };
 
@@ -13580,7 +13769,7 @@ function tabCfg(b){
         if(!r || !r.ok) return rechazo(r, 'No se borró nada.');
         MAR = MAR.filter(x=>!(x.fecha>=d && x.fecha<=h));
         saveMar();
-        m.remove(); renderTab();
+        m.remove(); if(!document.querySelector('#cSaveBar.sucio')) renderTab();
         apiOut('<span style="color:var(--ok)"><b>✓ '+r.borrados+' marcaje'+(r.borrados===1?'':'s')+' borrado'+(r.borrados===1?'':'s')+'.</b></span>');
       }, {clave:'api'});
     };
@@ -13588,9 +13777,15 @@ function tabCfg(b){
 
   const bCola = $('#apiCola');
   if(bCola) bCola.onclick = ()=>conBoton(bCola, 'Enviando…', async ()=>{
+    const t0 = Date.now();
+    // Si ya se estaba enviando sola, se espera a que termine: decir que falló sería falso
+    for(let i=0; colaEnCurso && i<400; i++) await new Promise(r=>setTimeout(r, 300));
     await enviarCola();
     if(COLA.length) return 'Todavía no se pudo enviar: '+COLA.length+(COLA.length===1?' marcaje sigue guardado':' marcajes siguen guardados')+' en este equipo.';
-    toast('Marcajes enviados'); if(b.isConnected) renderTab();
+    const no = LOG.filter(l=>l.tipo==='COLA_RECHAZADA' && l.ts >= t0);      // salieron de la cola porque una regla no los acepta
+    if(no.length) return {error: 'El servidor no aceptó '+no.length+(no.length===1?' marcaje':' marcajes')+': '+String(no[0].valor).split(' · ').slice(1).join(' · ')+' Queda anotado en Auditoría.', final:true};
+    toast('Marcajes enviados');
+    if(bCola.isConnected) bCola.closest('.alert').remove();
   }, {clave:'cola'});
 
   /* Celulares vinculados: ver y liberar */
@@ -13629,41 +13824,7 @@ function tabCfg(b){
   wireCalendario('sabChip', 'sabadosTrabajados', 'Sábado');
   wireCalendario('domChip', 'domingosTrabajados', 'Domingo');
 
-  /* Feriados y proyectos: se guardan al tocar, y la lista cambia cuando el servidor confirma */
-  const conLista = (bt, txt, hecho, guardar)=>conBoton(bt, txt, async ()=>{
-    const r = await guardar();
-    if(r === true){ toast(hecho+dondeQuedo()); if(b.isConnected) renderTab(); }
-    return r;
-  }, {clave:'lista'});
-  $('#fAdd').onclick = ()=>{
-    const f = $('#fNF').value, n = $('#fNN').value.trim();
-    if(!f){ toast('Elige la fecha'); return; }
-    if(!n){ toast('Escribe el motivo'); return; }
-    if((CFG.feriados||[]).some(x=>x.fecha===f)){ toast('Esa fecha ya está registrada'); return; }
-    conLista($('#fAdd'), 'Agregando…', 'Feriado agregado', ()=>guardarCfg(()=>({feriados: (CFG.feriados||[]).filter(x=>x.fecha!==f).concat([{fecha:f, nombre:n}])})));
-  };
-  $$('.fDel').forEach(x=>x.onclick=()=>conLista(x, 'Quitando…', 'Feriado quitado', ()=>
-    guardarCfg(()=>({feriados: (CFG.feriados||[]).filter(f=>f.fecha!==x.dataset.f)}))));
-
-  /* Proyectos */
-  $('#pAdd').onclick = ()=>{
-    const n = $('#pNN').value.trim();
-    if(!n){ toast('Escribe el nombre del proyecto'); return; }
-    const id = normNombre(n).replace(/[^A-Z0-9]+/g,'_').replace(/^_|_$/g,'');
-    if(!id){ toast('Nombre no válido'); return; }
-    if((CFG.proyectos||[]).some(p=>p.id===id)){ toast('Ese proyecto ya existe'); return; }
-    conLista($('#pAdd'), 'Agregando…', 'Proyecto agregado', ()=>guardarCfg(()=>({proyectos: (CFG.proyectos||[]).filter(p=>p.id!==id).concat([{id, nombre:n}])})));
-  };
-  $$('.pDel').forEach(x=>x.onclick=()=>{
-    const id = x.dataset.p;
-    const n = EMP.filter(e=>e.proyecto===id).length;
-    if(n && !confirm(n+' colaborador'+(n===1?'':'es')+' quedará'+(n===1?'':'n')+' sin proyecto asignado. ¿Continuar?')) return;
-    conLista(x, 'Quitando…', 'Proyecto quitado', async ()=>{
-      // Primero la gente: si esto falla, el proyecto sigue existiendo y nadie queda apuntando a la nada
-      const r = n ? await guardarEmp(l=>l.map(e=>e.proyecto===id ? Object.assign({}, e, {proyecto:''}) : e)) : true;
-      return r === true ? guardarCfg(()=>({proyectos: (CFG.proyectos||[]).filter(p=>p.id!==id)})) : r;
-    });
-  });
+  wireListas();
 
   $('#dBk').onclick = ()=>{
     const data={cfg:CFG, emp:EMP, mar:MAR, log:LOG, aus:AUS, v:2, exportado:new Date().toISOString()};
