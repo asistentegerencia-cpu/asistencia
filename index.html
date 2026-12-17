@@ -3960,6 +3960,8 @@ const kioLibreHoy = ()=> !!(KIO_APP && KIO_APP.libre && KIO_APP.fecha === hoyISO
    externa aprobada aunque su control esté apagado, y el servidor no. */
 function kioscoExige(emp){
   if(!KIO_APP || !KIO_APP.sedes.length || kioLibreHoy() || CFG.modoRecepcion || !hayServidor()) return false;
+  // El equipo no lo reconocería: sin DNI o con uno que no vale (el repetido lo dice el servidor)
+  if(emp.sinKiosco || !/^\d{7,9}$/.test(String(emp.dni||''))) return false;
   const hoy = hoyISO(), tramo = segmentoEn(emp.id, hoy, hhmm(), true);
   if(emp.modalidad !== 'PRESENCIAL' || (tramo && tramo.modalidad === 'REMOTO')) return false;
   if(permisoAprobado(emp.id, hoy, 'CASA')) return false;
@@ -3976,9 +3978,12 @@ function avisoKiosco(emp, al){
     'Escribe ahí tu DNI y mira a la cámara. Tu salida la puedes marcar ahí o aquí.<br>Si el equipo no funciona, avisa a Administración y luego toca «Volver a comprobar».</div>'+
     (ctlOn('controlGestion') ? '<div class="alert alert-info" style="text-align:left">¿Estás en una notaría, un banco o un trámite del trabajo? '+
       '<a href="#" id="gesPedir" style="font-weight:700">Pide el permiso «Gestión externa»</a>.</div>' : '')+
-    '<button class="btn btn-line" id="kioOtra" style="margin-bottom:14px">Volver a comprobar</button>');
-  const x = al.querySelector('#kioOtra'), gp = al.querySelector('#gesPedir');
+    '<button class="btn btn-line" id="kioOtra" style="margin-bottom:14px">Volver a comprobar</button>'+
+    avisoKioSinRed(emp));
+  const x = al.querySelector('#kioOtra'), gp = al.querySelector('#gesPedir'), sr = al.querySelector('#kioSalida');
   if(gp) gp.onclick = e=>{ e.preventDefault(); solicitarPermiso(emp, 'GESTION'); };
+  // El servidor comprueba que exista la entrada: sin ella, la salida no se registra
+  if(sr) sr.onclick = ()=>{ sr.disabled = true; $('#btnMark').dataset.tipo = 'SALIDA'; marcar(); };
   x.onclick = async ()=>{
     x.disabled = true; x.textContent = 'Comprobando…';
     let ok = false;
@@ -3987,6 +3992,29 @@ function avisoKiosco(emp, al){
     if(DEV && DEV.empId===emp.id && !$('#viewMark').classList.contains('hidden')) renderMark();
   };
 }
+/* Sin señal este celular no sabe que la entrada ya se marcó en recepción, y la salida no
+   puede perderse: se deja marcar y va a la cola, como siempre que no hay conexión. */
+function avisoKioSinRed(emp){
+  const s = jornadaDe(emp.id, hoyISO()).salida, guardada = s && COLA.some(x=>x.cid===s.cid);
+  if(!guardada && (s || (navigator.onLine !== false && MIOS_ULT[emp.id] !== 0))) return '';      // en 0: el último pedido no llegó
+  return guardada ? '<div class="alert alert-info" style="text-align:left">Tu salida de las <b>'+esc(s.hora)+'</b> está guardada en este celular y se envía sola cuando vuelva la conexión.</div>'
+    : '<div class="alert alert-warn" style="text-align:left">No hay conexión. Si hoy <b>ya marcaste tu entrada en recepción</b> y te estás yendo, marca tu salida aquí: se envía sola cuando vuelva la señal.'+
+      '<button class="btn btn-line" id="kioSalida" style="margin-top:10px">Marcar mi salida</button></div>';
+}
+/* «MARCA EN RECEPCIÓN» a la vista: la persona marca en el equipo y vuelve a esta misma
+   pantalla, que no tiene cómo enterarse. Se pregunta al volver a la app y cada 2 minutos. */
+let KIO_PREG = 0;
+async function kioPreguntar(){
+  const emp = DEV && EMP.find(e=>e.id===DEV.empId);
+  if(!emp || !marcarVisible() || !$('#kioAviso') || $('#kioOtra').disabled || Date.now() - KIO_PREG < 5000) return;
+  KIO_PREG = Date.now();
+  await sincronizarMios(emp, null, null, true).catch(()=>{});
+  if(!DEV || DEV.empId!==emp.id || !marcarVisible() || !$('#kioAviso') || $('#kioOtra').disabled || ($('#kioSalida')||{}).disabled) return;
+  pintarBoton(emp); pintarDia(emp); pintarPermiso(emp);
+}
+document.addEventListener('visibilitychange', ()=>{ if(KIO_APP) kioPreguntar(); });
+window.addEventListener('online', ()=>{ if(KIO_APP) kioPreguntar(); });
+setInterval(()=>{ if(KIO_APP && Date.now() - KIO_PREG > 110000) kioPreguntar(); }, 60000);
 
 /* ---- Enviar al servidor lo que se edita en el panel ----
    Sin esto, el padrón y la configuración se guardan solo en este navegador y la
@@ -4212,7 +4240,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-18.1';
+const APP_VERSION = '2026-12-18.2';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -8439,7 +8467,7 @@ setInterval(llaveAlDia, 60000);
      · la cámara se enciende al identificarse y se apaga al terminar;
      · nunca se queda esperando: todo pedido tiene límite (apiPedido), la cámara también, y
        tras un corte vuelve a probar la conexión enseguida. */
-const KIO = {pantalla:'', dni:'', nombre:'', tipo:'', cid:'', foto:null, oscuras:0, desfase:null, sinRed:false, encendido:true,
+const KIO = {pantalla:'', dni:'', nombre:'', tipo:'', ya:'', cid:'', foto:null, oscuras:0, desfase:null, sinRed:false, encendido:true,
              nombreEquipo:'', ocupado:false, reloj:null, latido:null, stream:null, pideCam:0, vuelta:0, despierto:null};
 const kioCred = ()=>load(K_KIOSCO, null);
 const KIO_FALLO = {ok:false, red:true, error:'No hay conexión con el servidor.'};
@@ -8482,6 +8510,7 @@ function kioIniciar(){
 }
 /* Que la pantalla no se apague (donde el navegador lo permite) */
 async function kioDespierto(){
+  if(KIO.despierto && !KIO.despierto.released) return;
   try{ if(navigator.wakeLock && document.visibilityState==='visible') KIO.despierto = await navigator.wakeLock.request('screen'); }catch(e){}
 }
 
@@ -8497,6 +8526,7 @@ function kioReloj(){
 /* Cada 5 minutos (cada 20 s si no hay red o si todavía no está encendido) */
 async function kioLatido(){
   clearTimeout(KIO.latido);
+  kioDespierto();                              // el sistema puede soltarlo con la página a la vista
   if(kioCred()){
     const t0 = Date.now(), r = await kioPedir('kioscoestado', {}, 15000);
     if(r.ok){
@@ -8557,7 +8587,7 @@ function kioActivar(msg){
 /* --- Inicio: el DNI --- */
 function kioInicio(){
   kioCamara(false);
-  KIO.dni = ''; KIO.nombre = ''; KIO.tipo = ''; KIO.cid = ''; KIO.foto = null; KIO.oscuras = 0; KIO.ocupado = false;
+  KIO.dni = ''; KIO.nombre = ''; KIO.tipo = ''; KIO.ya = ''; KIO.cid = ''; KIO.foto = null; KIO.oscuras = 0; KIO.ocupado = false;
   if(!KIO.encendido){
     return kioPoner('inicio', '<h1>Este equipo todavía no está encendido</h1>'+
       '<p class="kio-lead">Ya está dado de alta. Cuando Administración encienda el punto fijo, aquí aparecerá el teclado. Mientras tanto, marca desde tu celular.</p>');
@@ -8617,7 +8647,27 @@ async function kioBuscar(){
       '<button class="btn kio-btn btn-line" id="kioVolver">Listo</button>', 5000), kioVolverBtn();
   }
   KIO.tipo = r.toca;
-  kioConfirmar();
+  KIO.ya = r.toca!=='SALIDA' ? '' : r.ya==='ENTRADA' ? 'Tu entrada de hoy ya está registrada.' : r.ya==='LLEGADA' ? 'Tu llegada de hoy ya está avisada.' : '';
+  r.pregunta ? kioPreguntaAntes() : kioConfirmar();
+}
+/* El equipo ofrece un solo botón: si lo que toca es raro a esta hora, se pregunta primero.
+   Una salida a las 9:20 cerraba el día, y una entrada a las 17:58 son 9 horas de tardanza. */
+function kioPreguntaAntes(){
+  const sale = KIO.tipo==='SALIDA';
+  kioPoner('aviso', '<h1>Hola, '+esc(KIO.nombre)+'</h1><p class="kio-lead">'+(sale
+      ? (KIO.ya ? '<b>'+esc(KIO.ya)+'</b><br>' : '')+'¿Ya te vas?' : '¿Estás llegando recién?')+'</p>'+
+    (sale ? '<button class="btn kio-btn" id="kioVolver">No, me quedo</button><button class="btn kio-btn btn-line" id="kioSeguir">Sí, marcar mi salida</button>'
+          : '<button class="btn kio-btn" id="kioSeguir">Sí, estoy llegando ahora</button><button class="btn kio-btn btn-line" id="kioOlvido">Llegué antes y olvidé marcar</button>'+
+            '<button class="btn kio-btn btn-line" id="kioVolver">No soy yo, volver</button>'), 20000);
+  kioVolverBtn();
+  $('#kioSeguir').onclick = ()=>kioConfirmar();
+  const o = $('#kioOlvido');
+  if(o) o.onclick = ()=>{
+    kioPoner('aviso', '<h1>No marques ahora</h1><p class="kio-lead">Quedaría como una tardanza de varias horas. En tu celular, abre la asistencia y pide el permiso '+
+      '<b>«Olvidé marcar mi entrada»</b> con la hora a la que llegaste. Después ya puedes marcar tu salida, aquí o en tu celular.</p>'+
+      '<button class="btn kio-btn" id="kioVolver">Entendido</button>', 20000);
+    kioVolverBtn();
+  };
 }
 function kioVolverBtn(){ const v = $('#kioVolver'); if(v) v.onclick = kioInicio; }
 
@@ -8626,7 +8676,7 @@ function kioConfirmar(aviso){
   const ent = KIO.tipo==='ENTRADA';
   kioPoner('persona', '<h1>Hola, '+esc(KIO.nombre)+'</h1>'+
     '<div class="kio-cam"><video id="kioVideo" autoplay muted playsinline></video></div>'+
-    '<div id="kioMsg" aria-live="assertive">'+(aviso ? '<div class="alert alert-warn">'+esc(aviso)+'</div>' : '')+'</div>'+
+    '<div id="kioMsg" aria-live="assertive">'+(aviso ? '<div class="alert alert-warn">'+esc(aviso)+'</div>' : KIO.ya ? '<div class="alert alert-info">'+esc(KIO.ya)+'</div>' : '')+'</div>'+
     '<button class="markbtn mb-in kio-marcar" id="kioMarcar"><span class="mb-icon">'+ico(ent?'login':'logout')+'</span>'+
       '<span class="mb-label">MARCAR '+(ent?'ENTRADA':'SALIDA')+'</span><span class="mb-hint">Mira a la cámara y toca</span></button>'+
     '<button class="btn kio-btn btn-line" id="kioVolver">No soy yo, volver</button>', 25000);
@@ -8641,12 +8691,19 @@ async function kioCamara(encender){
     if(KIO.stream){ KIO.stream.getTracks().forEach(t=>t.stop()); KIO.stream = null; }
     return false;
   }
-  const pone = ()=>{ const v = $('#kioVideo'); if(v){ v.srcObject = KIO.stream; v.play().catch(()=>{}); } return true; };
+  const pone = ()=>{ const v = $('#kioVideo'); if(v){ v.srcObject = KIO.stream; v.play().catch(()=>{}); v.parentElement.classList.remove('sin'); } return true; };
   // Ya está encendida (se pidió destaparla): no se pide otra vez, hay equipos que no la dan dos veces
   if(KIO.stream && KIO.stream.getVideoTracks().some(t=>t.readyState==='live')) return pone();
   try{
+    const pide = ()=>navigator.mediaDevices.getUserMedia({video:{facingMode:'user', width:{ideal:640}, height:{ideal:480}}, audio:false});
     let s; KIO.pideCam++;
-    try{ s = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user', width:{ideal:640}, height:{ideal:480}}, audio:false}); }
+    // Recién soltada por la persona anterior, un equipo sencillo puede decir que está ocupada: se prueba otra vez
+    try{ s = await pide().catch(async e=>{
+      if(e && e.name==='NotAllowedError') throw e;
+      await new Promise(r=>setTimeout(r,700));
+      if(KIO.pantalla!=='persona' && KIO.pantalla!=='activar') throw e;
+      return pide();
+    }); }
     finally{ KIO.pideCam--; }
     // Se canceló mientras la cámara encendía
     if(KIO.pantalla!=='persona' && KIO.pantalla!=='activar'){ s.getTracks().forEach(t=>t.stop()); return false; }
@@ -8664,6 +8721,8 @@ async function kioCamara(encender){
 const KIO_FOTO_MAX = 60000;                // caracteres: unos 45 KB
 async function kioTomarFoto(otra){
   const v = $('#kioVideo');
+  // Falló al abrir o se cortó con la persona delante: un intento más antes de marcar sin foto
+  if(!otra && !KIO.pideCam && !(KIO.stream && KIO.stream.getVideoTracks().some(t=>t.readyState==='live'))) kioCamara(true);
   // La cámara de un equipo sencillo tarda un par de segundos en encender: se espera hasta 5
   for(let i=0; i<50 && (KIO.stream || KIO.pideCam) && v && !(KIO.stream && v.readyState>=2 && v.videoWidth); i++) await new Promise(r=>setTimeout(r,100));
   if(!KIO.stream || !v || !v.videoWidth) return {foto:'', oscura:false};
@@ -12558,7 +12617,10 @@ async function pintarKioscos(b){
     : k.vistoMin===null ? '<span class="tag tag-warn">SIN CONTACTO</span>'
     : k.vistoMin<=15 ? '<span class="tag tag-ok">EN LÍNEA</span>' : '<span class="tag tag-bad">SIN CONTACTO DESDE '+esc(fechaCorta(k.visto.slice(0,10)))+' '+esc(k.visto.slice(11))+'</span>';
   const activos = vivos.filter(k=>k.estado==='ACTIVO').length;
+  const sinDni = (r.sinDni||[]).map(id=>(EMP.find(e=>e.id===id)||{}).nombre).filter(Boolean).map(n=>esc(nombrePropio(n)));
   c.innerHTML =
+    (sinDni.length ? '<div class="alert alert-warn" style="text-align:left"><b>'+(sinDni.length===1 ? '1 persona no puede' : sinDni.length+' personas no pueden')+
+      ' usar el equipo</b> porque su DNI falta, está repetido o no tiene 8 o 9 números: '+sinDni.join(', ')+'. Siguen marcando con su celular hasta que lo corrijas en Personal.</div>' : '')+
     (ctlOn('controlKiosco') && !activos ? '<div class="alert alert-warn" style="text-align:left">Está encendido pero no hay ningún equipo activo: todos siguen marcando con su celular.</div>' : '')+
     (vivos.length ? '<div class="tblwrap"><div class="tblscroll"><table class="tcards tacc"><thead><tr><th>Equipo</th><th>Sede</th><th>Estado</th><th>Alta</th><th></th></tr></thead><tbody>'+
       vivos.map(k=>'<tr><td class="name">'+esc(k.nombre)+'</td><td data-l="Sede">'+esc(k.sedeNombre)+'</td><td data-l="Estado">'+tag(k)+'</td>'+
@@ -12657,7 +12719,7 @@ function emergenciaKiosco(permitir, boton){
 }
 
 /* La foto de una marca. Se pide al tocar y no se guarda en ningún lado del navegador. */
-const botonFotoKiosco = m=> m.origen==='KIOSCO' && m.foto==='OK' && ROL==='admin'
+const botonFotoKiosco = m=> m.foto==='OK' && ROL==='admin'      // por la foto: corregida, la marca cambia de origen
   ? '<button class="btn btn-sm btn-line" data-kfoto="'+esc(m.id)+'">Ver foto</button>' : '';
 function verFotoKiosco(id){
   const x = MAR.concat(REV.lista||[]).find(z=>z.id===id);
