@@ -281,7 +281,8 @@ function enrutar(p) {
     // paquete 27, GPS, panel, huella, incidencias) sobre los arreglos urgentes que
     // se publicaron como 27. 28 y 29 ya se usaron en el servidor de prueba.
     // 31: permiso «Gestión externa» (controlGestion, apagado de fábrica).
-    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 31, ultimoCalentar: ultimoCalentar(),
+    // 32: 'resolver' acepta varios días de una vez (ids). Con un solo id, igual que antes.
+    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 32, ultimoCalentar: ultimoCalentar(),
                                  hora: ahoraISO().hora, fecha: ahoraISO().fecha };
     case 'arranque':    rol = rolDe(p);
                         return arranque(rol === 'servicio' ? '' : rol, p);
@@ -337,7 +338,8 @@ function enrutar(p) {
     // Quién aprueba huellas lo dice la lista de Config (llaveAprobadores / casaAprobadores)
     case 'llaveresolver': return usuarioDe(p) ? llaveResolver(p)           : NO_AUTORIZADO;
     case 'revisarmarcas': return rolDe(p) === 'admin' ? revisarMarcas(p)     : NO_AUTORIZADO;
-    case 'resolver':    return (puedeResolver(p) || puedeResolverPorLista(p)) ? resolverPermiso(p) : NO_AUTORIZADO;
+    case 'resolver':    if (p.ids) return resolverVarios(p);
+                        return (puedeResolver(p) || puedeResolverPorLista(p)) ? resolverPermiso(p) : NO_AUTORIZADO;
     // Incidencias (B6): quién puede lo decide entregarMemorandum (manualUsuarios, nunca lo propio)
     case 'memorandum':  return rolDe(p) ? entregarMemorandum(p) : NO_AUTORIZADO;
     case 'programar':   return puedeProgramar(p) ? guardarProgramacion(p)    : NO_AUTORIZADO;
@@ -2062,6 +2064,28 @@ function borrarPermiso(p) {
     }
     return { ok: true, borrados: borrados, detalle: detalle };
   } finally { lock.releaseLock(); }
+}
+
+/** Varios días en un solo pedido, para no ir y volver a Google por cada uno. Cada
+ *  uno pasa por el mismo control y la misma función que si llegara solo, en orden, y
+ *  su respuesta va en la misma posición: que uno falle no detiene a los demás.
+ *  sinCorreoIds: los que no mandan correo (el pedido ya avisó con otro de sus días). */
+function resolverVarios(p) {
+  if (!rolDe(p) && !usuarioDe(p)) return NO_AUTORIZADO;
+  var lista = function (v) {
+    var l = (typeof v === 'string') ? (v ? JSON.parse(v) : []) : v;
+    return Array.isArray(l) ? l.map(String) : [];
+  };
+  var ids, sinCorreo;
+  try { ids = lista(p.ids); sinCorreo = lista(p.sinCorreoIds); }
+  catch (e) { return { ok: false, error: 'No se entendió qué permisos resolver.' }; }
+  if (!ids.length) return { ok: false, error: 'Indica qué permiso resolver.' };
+  if (ids.length > 20) return { ok: false, error: 'Son demasiados de una vez: 20 como máximo.' };
+  return { ok: true, resultados: ids.map(function (id) {
+    var uno = mezclar(p, { id: id, ids: '', sinCorreoIds: '', sinCorreo: sinCorreo.indexOf(id) >= 0 });
+    try { return (puedeResolver(uno) || puedeResolverPorLista(uno)) ? resolverPermiso(uno) : NO_AUTORIZADO; }
+    catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+  }) };
 }
 
 /** Administración aprueba o rechaza. */
