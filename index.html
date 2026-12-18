@@ -4248,7 +4248,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-18.5';
+const APP_VERSION = '2026-12-18.6';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -8812,9 +8812,11 @@ async function kioRegistrar(){
   bt.querySelector('.mb-label').textContent = 'REGISTRANDO…'; bt.querySelector('.mb-hint').textContent = 'No te vayas todavía';
   const f = await kioTomarFoto().catch(()=>({foto:'', oscura:false}));   // sin foto se marca igual, por revisar
   if(KIO.pantalla!=='persona'){ KIO.ocupado = false; return; }           // lo apagaron o dieron de baja mientras tanto
-  if((f.oscura || f.sinCara) && KIO.oscuras < 1){
+  // Dos avisos; al tercer toque se marca igual y queda por revisar (una marca nunca se pierde por la foto)
+  if((f.oscura || f.sinCara) && KIO.oscuras < 2){
     KIO.oscuras++; KIO.ocupado = false;
-    return kioConfirmar(f.oscura ? 'No se ve tu cara. Destapa la cámara, ponte de frente y vuelve a tocar.'
+    return kioConfirmar(KIO.oscuras > 1 ? 'Todavía no se ve tu cara. Si vuelves a tocar, la marca se registra y Administración la revisa.'
+                      : f.oscura ? 'No se ve tu cara. Destapa la cámara, ponte de frente y vuelve a tocar.'
                                  : 'No se ve tu cara. Mira de frente a la cámara, sin nada delante, y vuelve a tocar.');
   }
   const v = $('#kioVideo'); if(v) v.pause();
