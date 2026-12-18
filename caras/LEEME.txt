@@ -1,0 +1,31 @@
+Detección de caras del punto fijo de recepción
+
+Solo la carga el equipo de recepción (la web abierta con ?kiosco=1). Los
+celulares del personal nunca descargan esta carpeta.
+
+Qué es: MediaPipe Tasks Vision 0.10.35 de Google (npm @mediapipe/tasks-vision,
+licencia Apache 2.0, ver LICENSE) y su modelo de caras BlazeFace de corto alcance.
+Se usa la 0.10.35 a propósito: desde la 1.0.0 la librería manda estadísticas de uso
+a odml.pa.googleapis.com. Esta versión no llama a ninguna dirección externa.
+
+Origen y huellas SHA-256:
+  paquete npm 0.10.35 (integridad sha512 comprobada contra el registro)
+  vision_bundle.mjs (sin la línea final sourceMappingURL)
+    904ebb3791401ac23c4b20be4612252e1340165bc0fb914c390f7bc7c92ce672
+  wasm/vision_wasm_internal.js
+    e7fd9858e8e8f221d9b96eddc11f8e077f263e0b7bbd79d3cbe882b134274f8c
+  wasm/vision_wasm_internal.wasm
+    6a5c64584c2ab61c763b6e204afbdbc7ce1caf7f5216187322bca8df94f646bc
+  wasm/vision_wasm_nosimd_internal.js
+    438d1fe8ff7f4d946025bc211c291543c037d8a3785ed4eee60f1f521b236296
+  wasm/vision_wasm_nosimd_internal.wasm
+    8a3092d34c79d3f57e6ba8592105e8a90f6b07c27891ffecd14cca428bfd3e31
+  cara.tflite = storage.googleapis.com/mediapipe-models/face_detector/
+                blaze_face_short_range/float16/1/blaze_face_short_range.tflite
+    b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f
+
+referencia.jpg: recorte de 160 px de portrait.jpg, foto pública de los ejemplos de MediaPipe
+(storage.googleapis.com/mediapipe-assets/portrait.jpg, retrato oficial de dominio público).
+Sirve para comprobar que el detector sigue funcionando: si no ve esa cara, se vuelve a cargar.
+
+La versión nosimd la elige sola la librería en un navegador sin WebAssembly SIMD.

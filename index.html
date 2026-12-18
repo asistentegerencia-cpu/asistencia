@@ -3928,7 +3928,7 @@ const RAZON_REVISION = {
   LLAVE_REVOCADA:'Marcó con una huella que Administración ya retiró',
   KIOSCO_SIN_FOTO:'Marcó en recepción sin foto (la cámara no respondió)',
   KIOSCO_FOTO_FALLO:'La foto de recepción no se pudo guardar en Drive',
-  KIOSCO_FOTO_OSCURA:'La foto de recepción salió oscura o tapada',
+  KIOSCO_FOTO_OSCURA:'La foto de recepción salió tapada o sin una cara a la vista',
   KIOSCO_DIFERIDO:'Entrada desde su celular, enviada con retraso: le tocaba el equipo de recepción'
 };
 function razonesRevision(m){
@@ -4248,7 +4248,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-18.3';
+const APP_VERSION = '2026-12-18.5';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -8479,7 +8479,7 @@ setInterval(llaveAlDia, 60000);
      · nunca se queda esperando: todo pedido tiene límite (apiPedido), la cámara también, y
        tras un corte vuelve a probar la conexión enseguida. */
 const KIO = {pantalla:'', dni:'', nombre:'', tipo:'', ya:'', cid:'', foto:null, oscuras:0, desfase:null, sinRed:false, encendido:true,
-             nombreEquipo:'', ocupado:false, reloj:null, latido:null, stream:null, pideCam:0, vuelta:0, despierto:null};
+             nombreEquipo:'', ocupado:false, reloj:null, latido:null, stream:null, pideCam:0, vuelta:0, despierto:null, caras:null, carasCargando:false, carasRef:null, carasIntentos:0, carasOtra:0};
 const kioCred = ()=>load(K_KIOSCO, null);
 const KIO_FALLO = {ok:false, red:true, error:'No hay conexión con el servidor.'};
 
@@ -8516,6 +8516,7 @@ function kioIniciar(){
   document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible'){ kioDespierto(); kioLatido(); if(KIO.pantalla==='persona' && !KIO.ocupado) kioCamara(true); } else if(!KIO.ocupado) kioCamara(false); });
   window.addEventListener('online', kioLatido);
   kioDespierto();
+  kioCargarCaras();
   kioCred() ? kioInicio() : kioActivar('');
   kioLatido();
 }
@@ -8726,6 +8727,51 @@ async function kioCamara(encender){
     return false;
   }
 }
+/* Detección de caras (solo en este equipo). Dice si en la foto hay una cara de frente;
+   no reconoce de quién es. Carpeta caras/: MediaPipe 0.10.35 y su modelo de corto
+   alcance, servidos desde esta misma web (la versión sin envío de estadísticas a Google,
+   ver caras/LEEME.txt). Si no carga, el equipo marca como antes: solo revisa que la
+   cámara no esté tapada. Una cara de frente da de 0,8 a 0,96; una mano, hasta 0,62. */
+const KIO_CARA_MIN = 0.7;
+/* Si falla: otra vez a los 1, 2, 4… minutos, hasta 30, y no más de 8 veces seguidas. Cada
+   intento fallido deja un <script> de la librería, que se quita. */
+async function kioCargarCaras(){
+  if(KIO.caras || KIO.carasCargando) return;
+  KIO.carasCargando = true; clearTimeout(KIO.carasOtra);
+  const base = new URL('caras/', location.href).href;
+  let det = null;
+  try{
+    const m = await import(base + 'vision_bundle.mjs');
+    const fs = await m.FilesetResolver.forVisionTasks(base + 'wasm');
+    det = await m.FaceDetector.createFromOptions(fs, {baseOptions:{modelAssetPath: base + 'cara.tflite', delegate:'CPU'},
+      runningMode:'IMAGE', minDetectionConfidence:0.3});
+    // Solo cuenta si ve la cara de la foto de referencia
+    if(!KIO.carasRef){ const i = new Image(); i.src = base + 'referencia.jpg'; await i.decode(); KIO.carasRef = i; }
+    if(!kioCaraEn(det, KIO.carasRef)) throw new Error('no ve la cara de referencia');
+    KIO.caras = det; KIO.carasIntentos = 0;
+  }catch(e){
+    console.warn('Sin detección de caras:', e);
+    try{ if(det) det.close(); }catch(x){}
+    document.querySelectorAll('script[src^="'+base+'wasm/"]').forEach(x=>x.remove());
+    if(KIO.carasIntentos < 8) KIO.carasOtra = setTimeout(kioCargarCaras, Math.min(30, 2**KIO.carasIntentos++) * 60000);
+  }
+  finally{ KIO.carasCargando = false; }
+}
+const kioCaraEn = (det, img)=>det.detect(img).detections.some(d=>d.categories && d.categories[0] && d.categories[0].score >= KIO_CARA_MIN);
+/* true: hay una cara · false: no hay · null: no se puede saber (el detector no cargó o falló).
+   Un detector roto no lanza error: devuelve vacío (pasa en Android si se pierde el WebGL al
+   apagar la pantalla). Por eso un «no hay» se confirma con la foto de referencia; si tampoco
+   la ve, se descarta, se carga de nuevo y esta foto se trata como antes, sin detector. */
+function kioHayCara(c){
+  const det = KIO.caras; if(!det) return null;
+  try{
+    if(kioCaraEn(det, c)) return true;
+    if(kioCaraEn(det, KIO.carasRef)) return false;
+    console.warn('El detector de caras dejó de funcionar: se vuelve a cargar');
+  }catch(e){ console.warn('La detección de caras falló:', e); }
+  if(KIO.caras === det){ KIO.caras = null; try{ det.close(); }catch(x){} KIO.carasIntentos = 0; kioCargarCaras(); }
+  return null;
+}
 /* La foto de este instante. {foto:'', oscura:false} si no hay cámara. El lado mayor mide
    480 px: en vertical la cámara entrega 480×640 y pesaba el doble. Si aun así sale pesada,
    se baja la calidad: con mala conexión lo que demora es subirla. */
@@ -8746,9 +8792,12 @@ async function kioTomarFoto(otra){
   const media = s/n, desvio = Math.sqrt(Math.max(0, s2/n - media*media)), oscura = media < 25 || desvio < 5;
   // Las primeras imágenes de una cámara recién encendida salen negras: se toma otra antes de decir que está tapada
   if(oscura && !otra){ await new Promise(r=>setTimeout(r,700)); return kioTomarFoto(true); }
+  // Una mano o la cara de lado: otra foto medio segundo después antes de pedir que mire a la cámara
+  const sinCara = !oscura && kioHayCara(c) === false;
+  if(sinCara && !otra){ await new Promise(r=>setTimeout(r,500)); return kioTomarFoto(true); }
   let foto = '';
   for(const q of [0.72, 0.5, 0.35, 0.2]){ foto = c.toDataURL('image/jpeg', q); if(foto.length <= KIO_FOTO_MAX) break; }
-  return {foto, oscura};
+  return {foto, oscura, sinCara};
 }
 
 async function kioMarcar(){
@@ -8762,14 +8811,16 @@ async function kioRegistrar(){
   const bt = $('#kioMarcar'); bt.disabled = true; $('#kioVolver').classList.add('hidden');
   bt.querySelector('.mb-label').textContent = 'REGISTRANDO…'; bt.querySelector('.mb-hint').textContent = 'No te vayas todavía';
   const f = await kioTomarFoto().catch(()=>({foto:'', oscura:false}));   // sin foto se marca igual, por revisar
-  if(f.oscura && KIO.oscuras < 1){
+  if(KIO.pantalla!=='persona'){ KIO.ocupado = false; return; }           // lo apagaron o dieron de baja mientras tanto
+  if((f.oscura || f.sinCara) && KIO.oscuras < 1){
     KIO.oscuras++; KIO.ocupado = false;
-    return kioConfirmar('No se ve tu cara. Destapa la cámara, ponte de frente y vuelve a tocar.');
+    return kioConfirmar(f.oscura ? 'No se ve tu cara. Destapa la cámara, ponte de frente y vuelve a tocar.'
+                                 : 'No se ve tu cara. Mira de frente a la cámara, sin nada delante, y vuelve a tocar.');
   }
   const v = $('#kioVideo'); if(v) v.pause();
   // El mismo código en cada reintento: si el servidor ya la guardó, no la repite
   KIO.cid = 'K' + Date.now().toString(36) + Array.from(crypto.getRandomValues(new Uint8Array(8)), x=>(x%36).toString(36)).join('');
-  const datos = {dni:KIO.dni, tipo:KIO.tipo, cid:KIO.cid, foto:f.foto, oscura:f.oscura};
+  const datos = {dni:KIO.dni, tipo:KIO.tipo, cid:KIO.cid, foto:f.foto, oscura:!!(f.oscura || f.sinCara)};
   const espera = t=>{ bt.querySelector('.mb-hint').textContent = t; };
   let r = null;
   for(let i=0; i<3; i++){
