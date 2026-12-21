@@ -178,6 +178,10 @@ p.lead{margin:0 0 18px;color:var(--gray-700);font-size:18px;line-height:1.45}
 .tag-bad{background:var(--danger-bg);color:var(--danger-text)}
 .tag-neutral{background:var(--neutral-bg);color:var(--neutral-text)}
 .tag-info{background:var(--navy-100);color:var(--navy-dark)}
+/* Controles de marcas: elegir personas con casillas */
+.selUops{display:flex;flex-wrap:wrap;gap:6px 8px}
+.selUop{display:inline-flex;gap:6px;align-items:center;font-weight:500;margin:0;padding:5px 12px 5px 9px;border:1px solid var(--line);border-radius:999px;font-size:13px;cursor:pointer}
+.selUop:has(input:checked){background:var(--navy-100);border-color:var(--navy-dark)}
 
 /* --- confirmación --- */
 .success{text-align:center;margin:auto 0;padding:26px 20px!important;border-radius:32px!important;background:#fff!important;
@@ -4278,7 +4282,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.1';
+const APP_VERSION = '2026-12-21.2';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -12865,6 +12869,100 @@ function listaUsuariosCtl(txt){
     .filter((u,i,a)=>a.indexOf(u)===i);
 }
 
+/* Las listas de personas de Controles de marcas (manualUsuarios, casaAprobadores, aprobadoresSuplentes,
+   llaveAprobadores, gestionAprobadores y copiaSolicitudes) se eligen con casillas, sin escribir. El valor
+   vive en un campo oculto con el MISMO formato de siempre (lista separada por comas; en la copia, en orden
+   y la primera es la destinataria), así guardar y el servidor no cambian. Sin la lista de usuarios (no se
+   pudo traer) queda el campo de texto de antes. */
+const LISTAS_USUARIOS = ['manualUsuarios','casaAprobadores','aprobadoresSuplentes','llaveAprobadores','gestionAprobadores','copiaSolicitudes'];
+const CORREO_OK = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+function listaSel(k, txt){
+  if(k !== 'copiaSolicitudes') return listaUsuariosCtl(txt);
+  return String(txt||'').split(/[,;|\s]+/).map(x=>x.trim().toLowerCase()).filter(Boolean).filter((x,i,a)=>a.indexOf(x)===i);
+}
+function nombreUsuarioSel(u){
+  const e = u.empId ? EMP.find(x=>String(x.id)===String(u.empId)) : null;
+  return e ? e.nombre : (u.nombre || u.usuario);
+}
+function pintarSelector(caja, us){
+  const k = caja.dataset.k, copia = k === 'copiaSolicitudes';
+  const oculto = caja.parentElement.querySelector('#ctl_'+k);
+  const L = listaSel(k, oculto.value);
+  const porUsuario = {}; (us||[]).forEach(u=>{ porUsuario[u.usuario] = u; });
+  const activos = (us||[]).filter(u=>u.activo && u.rol!=='servicio')
+    .sort((a, b)=>nombreUsuarioSel(a).localeCompare(nombreUsuarioSel(b), 'es'));
+  const quien = x=>{
+    const u = porUsuario[x];
+    if(u) return '<b>'+esc(nombreUsuarioSel(u))+'</b> <span style="color:var(--muted)">'+esc(u.usuario)+'</span>';
+    return '<b>'+esc(x)+'</b>';
+  };
+  const opcion = (x, extra)=>'<label class="selUop"><input type="checkbox" class="selUx selUchk" value="'+esc(x)+'"'+(L.indexOf(x)>=0?' checked':'')+'> '+
+    quien(x)+(extra||'')+'</label>';
+  const marcas = x=>{
+    const u = porUsuario[x];
+    if(x.indexOf('@')>=0) return ' <span class="tag tag-info" style="font-size:10px">correo</span>';
+    if(!u) return ' <span class="tag tag-bad" style="font-size:10px" title="Ya no está en Usuarios: desmárcalo para quitarlo">no existe</span>';
+    if(!u.activo) return ' <span class="tag tag-neutral" style="font-size:10px" title="El usuario está desactivado">desactivado</span>';
+    if(u.rol==='servicio') return ' <span class="tag tag-bad" style="font-size:10px">servicio</span>';
+    return '';
+  };
+  const sinV = u=>!u.empId ? ' <span class="tag tag-warn" style="font-size:10px" title="No está vinculado a su colaborador: con un control encendido no podrá aprobar, cargar ni revisar marcas. Vincúlalo en Usuarios.">⚠ sin vincular</span>' : '';
+  // Lo guardado que no es un usuario activo va primero, marcado, para verlo y quitarlo
+  const raros = L.filter(x=>!activos.some(u=>u.usuario===x));
+  let h = '';
+  if(copia && L.length){
+    h += '<div class="selUorden" style="font-size:12.5px;margin:2px 0 8px;line-height:1.9">'+
+      L.map((x, i)=>'<span style="white-space:nowrap;margin-right:10px">'+(i+1)+'. '+quien(x)+
+        (i===0 ? ' <span class="tag tag-ok" style="font-size:10px">destinataria</span>'
+               : ' <button type="button" class="btn btn-sm btn-line selUx selUprim" data-x="'+esc(x)+'" style="padding:2px 8px;font-size:11px">Que sea la primera</button>')+
+        '</span>').join('')+'</div>';
+  }
+  h += '<div class="selUops">'+raros.map(x=>opcion(x, marcas(x))).join('')+
+    activos.map(u=>opcion(u.usuario, sinV(u))).join('')+
+    (!activos.length && !raros.length ? '<span style="font-size:12.5px;color:var(--muted)">No hay usuarios activos: créalos en <b>Usuarios</b>.</span>' : '')+'</div>';
+  if(copia) h += '<div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">'+
+    '<input class="selUx selUcorreo" type="email" placeholder="Agregar correo (por ejemplo, de Gerencia)" autocapitalize="none" spellcheck="false" style="flex:1;min-width:200px">'+
+    '<button type="button" class="btn btn-sm btn-line selUx selUadd">Agregar</button></div>';
+  caja.innerHTML = h;
+}
+function pintarSelectores(b, us){ b.querySelectorAll('.selU').forEach(c=>pintarSelector(c, us)); }
+/* Casillas, «Que sea la primera» y «Agregar correo»: cambian el campo oculto y avisan «sin guardar» */
+function atarSelectores(b, us){
+  const fijar = (caja, L)=>{
+    const o = caja.parentElement.querySelector('#ctl_'+caja.dataset.k);
+    o.value = caja.dataset.k === 'copiaSolicitudes' ? L.join(', ') : L.join(',');
+    o.dispatchEvent(new Event('change', {bubbles:true}));
+    pintarSelector(caja, us);
+  };
+  const lista = caja=>listaSel(caja.dataset.k, caja.parentElement.querySelector('#ctl_'+caja.dataset.k).value);
+  b.addEventListener('change', ev=>{
+    const c = ev.target.closest('.selUchk'); if(!c) return;
+    const caja = c.closest('.selU'), L = lista(caja).filter(x=>x!==c.value);
+    if(c.checked) L.push(c.value);
+    fijar(caja, L);
+  });
+  b.addEventListener('click', ev=>{
+    const p = ev.target.closest('.selUprim');
+    if(p){ const caja = p.closest('.selU'); fijar(caja, [p.dataset.x].concat(lista(caja).filter(x=>x!==p.dataset.x))); return; }
+    const a = ev.target.closest('.selUadd'); if(!a) return;
+    const caja = a.closest('.selU'), campo = caja.querySelector('.selUcorreo');
+    conBoton(a, 'Agregando…', async ()=>{
+      const c = String(campo.value||'').trim().toLowerCase();
+      if(!c) return {error:'Escribe el correo que quieres agregar.', final:true};
+      if(!CORREO_OK.test(c)) return {error:'«'+c+'» no es un correo válido. Revisa que tenga @ y un dominio, por ejemplo gerencia@empresa.com.', final:true};
+      const L = lista(caja);
+      if(L.indexOf(c)>=0) return {error:'Ese correo ya está en la lista.', final:true};
+      L.push(c); fijar(caja, L);
+      toast('Correo agregado. Falta pulsar «Guardar controles».');
+      return true;
+    }, {error:(t, malo)=>{ const n = caja.querySelector('.selUerr'); if(n) n.remove();
+      if(t) caja.insertAdjacentHTML('beforeend', '<div class="selUerr" role="status" style="font-size:12.5px;margin-top:6px;color:'+(malo?'var(--danger-text)':'var(--muted)')+'">'+esc(t)+'</div>'); }});
+  });
+  b.addEventListener('keydown', ev=>{
+    if(ev.key==='Enter' && ev.target.closest('.selUcorreo')){ ev.preventDefault(); ev.target.closest('.selU').querySelector('.selUadd').click(); }
+  });
+}
+
 async function tabControles(b){
   if(!hayServidor()){ b.innerHTML = '<div class="alert alert-warn">Los controles viven en el servidor: conéctalo primero en Servidor y datos.</div>'; return; }
   b.innerHTML = '<div class="cfg"><h3>Controles de marcas</h3><p style="color:var(--muted)">Cargando…</p></div>';
@@ -12880,7 +12978,12 @@ async function tabControles(b){
   const sw = k=>'<div class="frow"><div><label>Estado</label><select id="ctl_'+k+'" data-ctl="'+k+'">'+
     '<option value="0"'+(ctlOn(k)?'':' selected')+'>Apagado: como hasta hoy</option>'+
     '<option value="1"'+(ctlOn(k)?' selected':'')+'>Encendido</option></select></div></div>';
-  const txt = (k, label, ph, ay)=>'<div class="frow"><div><label>'+label+'</label>'+
+  // Las listas de personas: casillas con los usuarios (el valor, en un campo oculto con el formato de siempre)
+  const txt = (k, label, ph, ay)=>(us && LISTAS_USUARIOS.indexOf(k)>=0)
+    ? '<div class="frow"><div><label>'+label+'</label>'+
+        '<input type="hidden" id="ctl_'+k+'" data-opt="'+k+'" value="'+esc(v(k))+'"><div class="selU" data-k="'+k+'"></div>'+
+        (ay?ayuda(String(ay).replace(/^(Usuarios del panel s|S)eparados por coma\. /, '').replace(/^Vacío:/, 'Sin nadie marcado:')):'')+'</div></div>'
+    : '<div class="frow"><div><label>'+label+'</label>'+
     '<input id="ctl_'+k+'" data-opt="'+k+'" value="'+esc(v(k))+'" placeholder="'+esc(ph)+'" autocapitalize="none" spellcheck="false">'+(ay?ayuda(ay):'')+'</div></div>';
   const num = (k, label, ph, ay)=>'<div class="frow"><div><label>'+label+'</label>'+
     '<input id="ctl_'+k+'" data-opt="'+k+'" type="number" min="0" step="1" value="'+esc(v(k))+'" placeholder="'+esc(ph)+'">'+(ay?ayuda(ay):'')+'</div></div>';
@@ -12976,7 +13079,9 @@ async function tabControles(b){
             .map(k=>({controlManuales:'Marcas manuales',controlCasa:'Trabajo desde casa',controlCelulares:'Celular por persona'})[k]).join(', ')+'.</div>' : '')+
       sw('controlIncidencias')+
       txt('copiaSolicitudes', 'Quiénes reciben la copia', 'barbara, maricielo, diego@empresa.com',
-          'Usuarios del panel (se usa el correo de su colaborador vinculado) o correos, separados por coma. La primera persona es la destinataria. '+
+          us ? 'A un usuario le llega al correo de su colaborador vinculado; para quien no tiene usuario, agrega su correo. La primera persona es la destinataria. '+
+               'Sin nadie marcado: no hay copias y salen los correos de siempre.'
+             : 'Usuarios del panel (se usa el correo de su colaborador vinculado) o correos, separados por coma. La primera persona es la destinataria. '+
           'Vacía: no hay copias y salen los correos de siempre.')+
       (()=>{ const sel = (v('copiaTipos')||COPIA_TIPOS_DEF).split(/[,;|\s]+/).map(x=>x.trim().toUpperCase());
         return '<div class="frow"><div><label>Qué solicitudes llevan copia</label><div style="display:flex;flex-wrap:wrap;gap:6px 16px">'+
@@ -13043,15 +13148,17 @@ async function tabControles(b){
       '<span class="grow"></span><button class="btn btn-sm" id="ctlG">Guardar controles</button></div>';
 
   pintarKioscos(b);
+  pintarSelectores(b, us); atarSelectores(b, us);
   const bar = b.querySelector('#ctlBar');
   const sucio = ()=>{ bar.classList.add('sucio'); b.querySelector('#ctlTxt').textContent = '✏️ Tienes cambios sin guardar'; };
   b.addEventListener('input', ev=>{ if(!ev.target.closest('#ctlBar')) sucio(); });
   b.addEventListener('change', ev=>{ if(!ev.target.closest('#ctlBar')) sucio(); });
-  const campos = ()=>Array.from(b.querySelectorAll('.cfg input, .cfg select'));
+  // Las casillas de personas no cuentan: su valor está en el campo oculto (y se repintan desde él)
+  const campos = ()=>Array.from(b.querySelectorAll('.cfg input:not(.selUx), .cfg select'));
   if(CTL_BORRADOR){                       // un guardado que falló después de salir de la pestaña
     const l = campos(), d = CTL_BORRADOR;
     CTL_BORRADOR = null;
-    if(l.length === d.length){ l.forEach((x, i)=>{ if(x.type==='checkbox') x.checked = d[i]; else x.value = d[i]; }); sucio(); }
+    if(l.length === d.length){ l.forEach((x, i)=>{ if(x.type==='checkbox') x.checked = d[i]; else x.value = d[i]; }); sucio(); pintarSelectores(b, us); }
   }
 
   b.querySelector('#ctlG').onclick = async ()=>{
@@ -13107,7 +13214,8 @@ async function tabControles(b){
       const nombrados = listaUsuariosCtl([val.manualUsuarios, val.casaAprobadores, val.aprobadoresSuplentes, val.llaveAprobadores, val.gestionAprobadores].join(','))
         .concat(copiaLista.filter(x=>x.indexOf('@')<0));
       const noExisten = nombrados.filter(u=>!existen.has(u));
-      if(noExisten.length) return err('Estos usuarios no existen: <b>'+esc(noExisten.join(', '))+'</b>. Escribe el usuario con el que entran al panel (Configuración → Usuarios).');
+      if(noExisten.length) return err('Estos usuarios no existen: <b>'+esc(noExisten.join(', '))+'</b>. '+
+        (b.querySelector('.selU') ? 'Desmarca los que dicen «no existe».' : 'Escribe el usuario con el que entran al panel (Configuración → Usuarios).'));
       const enciende = ['controlCelulares','controlManuales','controlCasa','controlDiferidos','controlGestion'].some(k=>val[k]==='true') || val.llaveModo!=='';
       const listas = nombrados;
       const sinV = us.filter(u=>u.activo && !u.empId && u.rol!=='servicio' &&
