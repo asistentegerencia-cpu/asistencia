@@ -4161,7 +4161,7 @@ const RE_CASA = /\b(casa|home ?office|teletrabaj\w*|remot[oa]s?|domicilio)\b/i;
 /* Por qué quedó una marca por revisar, en palabras */
 const RAZON_REVISION = {
   CELULAR_NUEVO:'Celular nuevo, pendiente de aprobación',
-  INCIDENCIA_CASA:'Marcó desde casa con un pedido de emergencia; se resuelve con el pedido',
+  INCIDENCIA_CASA:'Marcó desde casa con un pedido de emergencia. Se resuelve con el pedido; si ya no está pendiente, se resuelve aquí',
   CELULAR_COMPARTIDO:'Ese celular ya marcó hoy por otra persona',
   DIFERIDO_TARDE:'Enviada con muchas horas de retraso; vale la hora del celular',
   DIFERIDO_HORA:'Enviada con retraso; con la hora de llegada tendría tardanza',
@@ -4506,7 +4506,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.15';
+const APP_VERSION = '2026-12-21.16';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -12462,7 +12462,7 @@ function resolverPermiso(ids, decision){
     [p, q].forEach(x=>{ if(x){ x.estado = decision; x.comentario = com; x.resueltoPor = quien; } });
     if(r.marcajesCreados || (r.yaEstaba && aprobar && ESCRIBEN.indexOf(p.tipo) >= 0)) conJornada = true;
     else if(aprobar && !r.yaEstaba && (ESCRIBEN.indexOf(p.tipo) >= 0 || (gestionDeclarada(p) && !r.yaAprobado))) sinMarca.push(p);
-    if(p.tipo==='GESTION' && r.aviso) avisoGes = r.aviso;
+    if((p.tipo==='GESTION' || r.jornadaSinCargar) && r.aviso) avisoGes = r.aviso;
   };
   const terminar = async ()=>{
     if(terminado) return;

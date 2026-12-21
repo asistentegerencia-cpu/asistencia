@@ -2313,12 +2313,21 @@ function resolverPermiso(p) {
         if (tipoP === 'CASA' && cInc >= 0 && String(datos[i][cInc]) === 'CASA_EMERGENCIA') {
           var empC = { id: String(datos[i][cEmp]), nombre: String(datos[i][cNom] || '') }, fechaC = fechaTexto(datos[i][cFecha]);
           var firmaC = quien ? firmaDe(quien) : String(p.resueltoPor || 'Administración');
-          var nCasa = resolverMarcasCasa_(empC, fechaC, decision, firmaC);
+          var cMid = cab.indexOf('marca_ids');
+          var nCasa = resolverMarcasCasa_(empC, fechaC, decision, firmaC, cMid >= 0 ? listaDeCelda_(datos[i][cMid]) : []);
           if (nCasa || evidenciaActiva(cfgR)) resp[decision === 'APROBADO' ? 'marcasAprobadas' : 'marcasBorradas'] = nCasa;
           // Pasó el tope y la persona no pudo marcar: con jornadaIntentos, la jornada con el primer y el último intento
           var cInt = cab.indexOf('intentos');
           var ints = cInt >= 0 ? String(datos[i][cInt] || '').replace(/^'/, '').split(',').filter(function (s) { return /^\d{1,2}:\d{2}$/.test(s); }).sort() : [];
-          if (decision === 'APROBADO' && String(p.jornadaIntentos) === 'true' && ints.length) {
+          var pideJornada = decision === 'APROBADO' && String(p.jornadaIntentos) === 'true' && ints.length;
+          if (pideJornada && controlActivo(cfgR, 'controlManuales') &&
+              !autorizadoPorLista(cfgR, 'manualUsuarios', quienPide(p), empC, esAdministrador)) {
+            // Es otra forma de cargar una marca manual: quien no está en esa lista aprueba el pedido, y nada más
+            var cargan = listaUsuarios(cfgR.manualUsuarios).map(function (u) { var q = usuarioPorNombre(u); return q ? q.nombre : u; });
+            resp.jornadaSinCargar = true;
+            resp.aviso = 'Su jornada no se registró: eso lo hace quien carga las marcas manuales (' +
+                         (cargan.length ? cargan.join(', ') : 'Administración') + '). Quedan anotados sus intentos: ' + ints.join(', ') + '.';
+          } else if (pideJornada) {
             resp.marcajesCreados = registrarJornada(empC.id, fechaC, ints[0], ints.length > 1 ? ints[ints.length - 1] : '',
               'Trabajo desde casa por emergencia: jornada con el primer y el último intento de marcar',
               String(p.resueltoPor || 'Administración'), '', usu);
@@ -3610,16 +3619,19 @@ function marcar(p, kio) {
     // ahora vale la de llegada, y siempre queda por revisar, porque aquí no hay ubicación
     // de la oficina que la respalde.
     var horaGes = diferido && fecha === t.fecha && aMin(String(hora).slice(0, 5)) > aMin(t.hora) + 2 ? t.hora : hora;
+    var gestion = vaAValidarGps && !permisoCasa && (sinCoords || fueraZona)
+      ? gestionParaMarcar(cfg, emp, fecha, horaGes, marTodos()) : null;
     // Etapa 6 (B5): casa por emergencia pendiente. Sin aprobación previa abre la marca desde
-    // casa y queda por revisar; con ella, no abre nada (el intento se anota más abajo).
-    var emerg = (!manualAdmin && !kio && (sinCoords || fueraZona) && !permisoCasa) ? casaEmergenciaVigente(cfg, emp.id, fecha) : null;
+    // casa y queda por revisar; con ella, no abre nada (el intento se anota más abajo). Solo
+    // cuenta para la marca que sin ese pedido se habría bloqueado: la salida, la de quien
+    // trabaja remoto o la que ya abre una gestión aprobada siguen como siempre, y rechazar
+    // el pedido no las toca.
+    var emerg = vaAValidarGps && !permisoCasa && !gestion && (sinCoords || fueraZona) ? casaEmergenciaVigente(cfg, emp.id, fecha) : null;
     if (emerg && !emerg.previa) {
-      if (vaAValidarGps) permisoCasa = emerg;
+      permisoCasa = emerg;
       revision.push('INCIDENCIA_CASA');
       hMar = asegurarColumnas(HOJA.mar, llave ? colsLlaveMar() : colsV27('mar'));
     }
-    var gestion = vaAValidarGps && !permisoCasa && (sinCoords || fueraZona)
-      ? gestionParaMarcar(cfg, emp, fecha, horaGes, marTodos()) : null;
     if (gestion && diferido) {
       if (horaGes !== hora) { hora = horaGes; ev = evaluarEntrada(emp, fecha, hora, cfg, prog); }
       if (retrasoMin === '') retrasoMin = minutosDeRetraso(fecha, hora, t);
@@ -3662,7 +3674,7 @@ function marcar(p, kio) {
     // La hoja y sus columnas se preparan antes: es una lectura de la cabecera y
     // no tiene por qué hacer cola.
     var despues = null;   // correos y alertas que no tienen por qué hacer cola
-    var anotarEmerg = null;   // etapa 6: el id de la marca al pedido de emergencia, fuera del candado
+    var pedidoEmerg = null;   // etapa 6: la fila del pedido de emergencia, releída con el candado puesto
 
     lock.waitLock(30000);
     try {
@@ -3778,6 +3790,16 @@ function marcar(p, kio) {
       }
     }
 
+    // Etapa 6: mientras esta marca esperaba el candado pudieron resolver o borrar el pedido.
+    // Aprobado: ya no hay nada que revisar. Rechazado o borrado: la marca se guarda igual y
+    // queda por revisar, y se resuelve desde «Por revisar» como cualquiera.
+    if (emerg && !emerg.previa) {
+      try { pedidoEmerg = permisoPorId_(emerg.id); } catch (e) { pedidoEmerg = null; }
+      var estEmerg = pedidoEmerg ? String(pedidoEmerg.f.estado || 'PENDIENTE') : '';
+      if (estEmerg === 'APROBADO') revision = revision.filter(function (c) { return c !== 'INCIDENCIA_CASA'; });
+      if (estEmerg !== 'PENDIENTE') pedidoEmerg = null;
+    }
+
     // La programación del día manda sobre el turno: sin esto, alguien programado
     // de 6 a 12 un domingo saldría con una tardanza enorme contra su turno normal.
     var fila = llaveAnotar(llave, {
@@ -3802,8 +3824,9 @@ function marcar(p, kio) {
     });
     if (kio) { fila.foto = kio.foto; fila.foto_id = kio.fotoId ? "'" + kio.fotoId : ''; }
     anexar(hMar, HOJA.mar, COLS.mar, fila);
-    // Etapa 6: el id de la marca va al pedido de emergencia (después de soltar el candado)
-    if (emerg && !emerg.previa) anotarEmerg = agregarAPermiso_.bind(null, emerg.id, 'marca_ids', id);
+    // Etapa 6: el id de la marca va al pedido que la abrió (con el candado puesto: quien lo
+    // resuelva después ya la encuentra). Si no se pudo anotar, la marca se revisa aparte.
+    if (pedidoEmerg) { try { anotarEnFila_(pedidoEmerg, 'marca_ids', id); } catch (e) { pedidoEmerg = null; } }
     if (celularNuevo) {
       guardarCelularNuevo(emp, celularNuevo);
       despues = avisarCelularNuevo.bind(null, emp, celularNuevo, p, cfg);
@@ -3826,12 +3849,12 @@ function marcar(p, kio) {
     // dice «registrada», que es cierto: la marca está guardada.
     if (revision.length) respuesta.marcaje.revision = 'POR_REVISAR';
     if (celularNuevo) respuesta.aviso = 'Tu marca quedó guardada. Este celular es nuevo: Administración tiene que aprobarlo.';
-    else if (anotarEmerg) respuesta.aviso = 'Marca registrada desde casa. RR.HH. la revisa con tu pedido de emergencia.';
+    else if (pedidoEmerg) respuesta.aviso = 'Marca registrada desde casa. RR.HH. la revisa con tu pedido de emergencia.';
+    else if (revision.indexOf('INCIDENCIA_CASA') >= 0) respuesta.aviso = 'Marca registrada desde casa. Tu pedido de emergencia ya no está pendiente: RR.HH. revisa esta marca aparte.';
     return llaveRespuesta(llave, emp, p, respuesta);
   } finally {
     lock.releaseLock();
     if (despues) { try { despues(); } catch (e) { } }
-    if (anotarEmerg) { try { anotarEmerg(); } catch (e) { } }
   }
 }
 
@@ -5546,8 +5569,9 @@ function revisarMarcas(p) {
       if (ids.indexOf(String(o.id)) < 0 || String(o.revision) !== 'POR_REVISAR') return;
       if (mismaPersona(x, { id: String(o.emp_id), nombre: String(o.nombre || '') })) { propias++; return; }
       // Etapa 6: las de casa por emergencia se resuelven en su pedido (una sola puerta)
-      // (si el pedido ya no está pendiente, porque lo borraron, se revisan aquí como cualquiera)
-      if (String(o.revision_motivo || '').split(',').indexOf('INCIDENCIA_CASA') >= 0 && emergenciaPendiente_(o.emp_id, fechaTexto(o.fecha))) {
+      // (si el pedido ya no está pendiente, porque lo resolvieron o lo borraron antes de que la
+      // marca llegara, o no la tiene anotada, se revisan aquí como cualquiera)
+      if (String(o.revision_motivo || '').split(',').indexOf('INCIDENCIA_CASA') >= 0 && pedidoDeLaMarca_(o)) {
         noAplica.push(String(o.id)); deCasa++; return;
       }
       var nota;
@@ -7882,7 +7906,8 @@ function kioscoBorrarFotos() {
    pendiente y SIN aprobación previa, abre ese día la marca desde casa a su hora. Cada
    marca hecha fuera de la sede (o sin ubicación) queda POR_REVISAR con INCIDENCIA_CASA y
    su id va a marca_ids del pedido. Aprobar el pedido aprueba esas marcas; rechazarlo
-   las borra con rastro (sin permiso es falta). Con aprobación previa (pasó el tope, otro
+   las borra con rastro (sin permiso es falta). Solo cuenta la entrada que sin ese pedido
+   se habría bloqueado; la salida, que siempre se admite, no se marca ni se borra. Con aprobación previa (pasó el tope, otro
    celular) no abre nada: el intento se anota en intentos y, al aprobar, el panel puede
    escribir la jornada con el primer y el último intento. Apagado: null en todo.
    ══════════════════════════════════════════════════════════════ */
@@ -7902,26 +7927,38 @@ function emergenciaPendiente_(empId, fecha, permisos) {
   return null;
 }
 
+/* ¿Hay un pedido de emergencia pendiente con esa marca anotada? (el que la resolverá) */
+function pedidoDeLaMarca_(o) {
+  var e = emergenciaPendiente_(o.emp_id, fechaTexto(o.fecha)), y = e ? permisoPorId_(e.id) : null;
+  return !!y && listaDeCelda_(y.f.marca_ids).indexOf(String(o.id)) >= 0;
+}
+
 /* Agrega un texto a una columna de la solicitud (marca_ids, intentos), sin repetir. Toma el candado un instante. */
 function agregarAPermiso_(id, col, texto) {
   var lock = LockService.getScriptLock();
   try { lock.waitLock(10000); } catch (e) { return false; }
   try {
-    var y = permisoPorId_(id);
-    if (!y || y.cab.indexOf(col) < 0) return false;
-    var antes = String(y.f[col] || '').replace(/^'/, '').split(',').filter(function (s) { return s; });
-    if (antes.indexOf(texto) >= 0) return true;
-    var o = {}; o[col] = "'" + antes.concat([texto]).join(',');
-    escribirCeldas_(y, o);
-    olvidar();
-    return true;
+    return anotarEnFila_(permisoPorId_(id), col, texto);
   } catch (e) { return false; }
   finally { lock.releaseLock(); }
 }
 
-/* Al resolver un CASA_EMERGENCIA (DENTRO del candado de resolverPermiso): aprobado, sus marcas
-   pasan a APROBADA (si no les queda otro motivo); rechazado, se borran con alerta MARCAS BORRADAS. */
-function resolverMarcasCasa_(emp, fecha, decision, firma) {
+/* Lo mismo sobre una fila ya leída (permisoPorId_) y con el candado ya puesto. */
+function anotarEnFila_(y, col, texto) {
+  if (!y || y.cab.indexOf(col) < 0) return false;
+  var antes = listaDeCelda_(y.f[col]);
+  if (antes.indexOf(texto) >= 0) return true;
+  var o = {}; o[col] = "'" + antes.concat([texto]).join(',');
+  escribirCeldas_(y, o);
+  olvidar();
+  return true;
+}
+function listaDeCelda_(v) { return String(v || '').replace(/^'/, '').split(',').filter(function (s) { return s; }); }
+
+/* Al resolver un CASA_EMERGENCIA (DENTRO del candado de resolverPermiso): aprobado, las marcas de
+   ese día hechas desde casa pasan a APROBADA (si no les queda otro motivo); rechazado, las que ESE
+   pedido abrió (marcaIds) se borran con alerta MARCAS BORRADAS y las demás no se tocan. */
+function resolverMarcasCasa_(emp, fecha, decision, firma, marcaIds) {
   var coincide = function (o) {
     return String(o.emp_id) === String(emp.id) && fechaTexto(o.fecha) === fecha &&
            String(o.revision_motivo || '').split(',').indexOf('INCIDENCIA_CASA') >= 0;
@@ -7930,7 +7967,7 @@ function resolverMarcasCasa_(emp, fecha, decision, firma) {
   var m = marcasRecientes(3000), rastro = [];
   for (var i = m.filas.length - 1; i >= 0; i--) {
     var o = m.filas[i];
-    if (String(o.revision) !== 'POR_REVISAR' || !coincide(o)) continue;
+    if (String(o.revision) !== 'POR_REVISAR' || !coincide(o) || marcaIds.indexOf(String(o.id)) < 0) continue;
     rastro.unshift(fecha + ' ' + horaTexto(o.hora) + ' ' + String(o.tipo) + ' a ' + (o.dist === '' ? '¿?' : o.dist) + ' m, celular ' +
                    String(o.dispositivo || '').slice(0, 12) + ' (id ' + String(o.id) + ')');
     m.h.deleteRow(o._fila);
