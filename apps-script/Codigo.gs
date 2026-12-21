@@ -295,6 +295,9 @@ function enrutar(p) {
     case 'llaveopciones': return llaveOpcionesAlta(p);
     case 'llavealta':   return llaveAlta(p);
     case 'mios':        return mios(p);
+    // Incidencias, etapa 4: la foto de la incidencia (con el DNI y desde el celular del pedido).
+    // Apagado responde como una acción desconocida, igual que antes.
+    case 'evidencia':   return evidenciaSubir(p);
     // Punto fijo de recepción: las pide el equipo con su secreto (activar, con su código)
     case 'kioscoactivar': return kioscoActivar(p);
     case 'kioscoestado':  return kioscoEstado(p);
@@ -348,6 +351,8 @@ function enrutar(p) {
                         return (puedeResolver(p) || puedeResolverPorLista(p)) ? resolverPermiso(p) : NO_AUTORIZADO;
     // Incidencias (B6): quién puede lo decide entregarMemorandum (manualUsuarios, nunca lo propio)
     case 'memorandum':  return rolDe(p) ? entregarMemorandum(p) : NO_AUTORIZADO;
+    // Incidencias, etapa 4: ver la foto (administración y la lista evidenciaLectores). Apagado: desconocida.
+    case 'verevidencia': return evidenciaVer(p);
     case 'programar':   return puedeProgramar(p) ? guardarProgramacion(p)    : NO_AUTORIZADO;
     case 'notasprog':   return rolDe(p) === 'admin' ? guardarNotasProg(p)     : NO_AUTORIZADO;
     case 'reparar':     return rolDe(p) === 'admin' ? repararTodo()           : NO_AUTORIZADO;
@@ -973,7 +978,13 @@ function calentar(p) {
       hechos++;
     } catch (e) { /* una que no entre en memoria no impide las demás */ }
   }
-  return { ok: true, calentados: hechos, ms: new Date().getTime() - t0 };
+  var r = { ok: true, calentados: hechos, ms: new Date().getTime() - t0 };
+  // Incidencias: las fotos de más de evidenciaDias, una vez al día. Sin la carpeta de
+  // evidencias (nunca se guardó una foto) no hace nada ni cambia esta respuesta.
+  var purga = null;
+  try { purga = evidenciaPurgar_(); } catch (e) { purga = null; }
+  if (purga) r.evidencias = purga;
+  return r;
 }
 
 function leerConfig()       { return memo('memo_cfg', leerConfigDeHoja); }
@@ -1499,7 +1510,13 @@ function leerPermisosDeHoja() {
       if (String(f.cuenta_tope || '').toUpperCase() === 'SI') o.cuentaTope = true;
       if (f.tope_n) o.topeN = String(f.tope_n).replace(/^'/, '');
       if (String(f.requiere_previa || '').toUpperCase() === 'SI') o.requierePrevia = true;
-      if (f.evidencia) o.tieneEvidencia = true;
+      // La foto de más de evidenciaDias va a la papelera y la celda dice «papelera FECHA»
+      if (f.evidencia) { if (/^'?papelera/.test(String(f.evidencia))) o.evidenciaBorrada = true; else o.tieneEvidencia = true; }
+      // Sin foto todavía: cuándo se pidió, para que el panel diga «sin evidencia» pasado el plazo
+      else if ((o.incidencia === 'NO_PUDE_MARCAR' || o.incidencia === 'CASA_EMERGENCIA') &&
+               Object.prototype.toString.call(f.ts_servidor) === '[object Date]') {
+        o.pedidoEl = Utilities.formatDate(f.ts_servidor, TZ, 'yyyy-MM-dd HH:mm');
+      }
     }
     if (f.memorandum) o.memorandum = String(f.memorandum).split(' ')[0];
     return o;
@@ -1809,6 +1826,8 @@ function pedirPermiso(p) {
       if (inc.cuenta) permiso.cuentaTope = true;
       if (inc.topeN) permiso.topeN = inc.topeN;
       if (inc.previa) permiso.requierePrevia = true;
+      // Etapa 4: la app manda la foto DESPUÉS, con su propio pedido (accion 'evidencia')
+      if (evidenciaExigidaCfg(cfgInc).indexOf(inc.codigo) >= 0) permiso.pideEvidencia = true;
     }
     var resp = { ok: true, permiso: permiso,
                  aviso: inc && inc.previa ? avisoPrevia(inc, tipo, horaTexto(p.hora || ''))
@@ -7656,4 +7675,284 @@ function kioscoBorrarFotos() {
     registrarAlerta('KIOSCO · FOTOS', null, problema, {}, envio);
   }
   return { ok: !problema, borrados: n, problema: problema };
+}
+
+
+/* ══════════════════════════════════════════════════════════════
+   INCIDENCIAS, ETAPA 4: EVIDENCIA (interruptor controlIncidencias)
+   La foto de «No pude marcar» y de la emergencia en casa. Dos pasos: el pedido (que
+   nunca depende de la foto) y después la foto, con su propio pedido (accion
+   'evidencia'), guardada en Drive FUERA del candado; el candado se toma solo para
+   escribir el id en la fila. Carpeta propia y privada, distinta de la de
+   certificados, recordada por su id (la copia de prueba vive en la misma cuenta y por
+   el nombre escribiría en la otra: el nombre lleva el de la hoja). Solo se ve desde el
+   panel (accion 'verevidencia'), nunca en correos ni por «mios». Se borra a los
+   evidenciaDias (90) desde calentar, salvo las pendientes y las de memorándum.
+   Apagado: las dos acciones responden como una acción desconocida, igual que antes.
+     evidenciaExigida   NO_PUDE_MARCAR,CASA_EMERGENCIA   dónde la app pide foto
+     evidenciaPlazoH    24    horas para que llegue la foto; después, «sin evidencia»
+     evidenciaLectores        usuarios que ven las fotos; vacía: casaAprobadores y
+                              manualUsuarios (siempre, además, administración)
+     evidenciaDias      90    días que se guarda la foto
+   ══════════════════════════════════════════════════════════════ */
+
+var EVID_MAX_B64 = 409600;            // caracteres en base64 (~300 KB); el celular manda 80 a 150 KB
+var EVID_MIN_VIEJA = 10;              // minutos: más vieja que eso al enviarse, «foto vieja»
+var EVID_MAX_PURGA = 20;              // archivos a la papelera por vuelta de calentar
+var EVID_CODIGOS = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
+
+function accionDesconocida_(accion) { return { ok: false, error: 'Acción desconocida: ' + accion }; }
+function evidenciaExigidaCfg(cfg) { return listaCodigosCfg(cfg, 'evidenciaExigida', EVID_CODIGOS); }
+function evidenciaPlazoHCfg(cfg) { return numeroCfg(cfg, 'evidenciaPlazoH', 24, true); }
+function evidenciaDiasCfg(cfg) { return numeroCfg(cfg, 'evidenciaDias', 90, true); }
+
+/* Una solicitud entera por su id, leída de la hoja (sin memoria): {h, cab, fila, f} o null. */
+function permisoPorId_(id) {
+  if (!id) return null;
+  var h = hoja(HOJA.per, COLS.per), ultima = h.getLastRow();
+  if (ultima < 2) return null;
+  var datos = h.getRange(1, 1, ultima, anchoSeguro(h, 1)).getValues();
+  var cab = datos[0].map(function (c) { return String(c == null ? '' : c).trim(); });
+  var cId = cab.indexOf('id');
+  for (var i = datos.length - 1; i >= 1; i--) {
+    if (String(datos[i][cId]) !== String(id)) continue;
+    var f = {};
+    cab.forEach(function (c, j) { if (c) f[c] = datos[i][j]; });
+    return { h: h, cab: cab, fila: i + 1, f: f };
+  }
+  return null;
+}
+
+/* Escribe columnas de esa fila (ya leída); las que la hoja no tenga se saltan. */
+function escribirCeldas_(x, campos) {
+  for (var k in campos) {
+    var c = x.cab.indexOf(k);
+    if (campos.hasOwnProperty(k) && c >= 0) x.h.getRange(x.fila, c + 1).setValue(campos[k]);
+  }
+}
+
+/* '' si la foto sirve; si no, qué decirle a la persona. JPEG, PNG o WEBP de verdad. */
+function evidenciaInvalida_(dataUrl) {
+  var m = String(dataUrl || '').match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
+  if (!m) return 'La evidencia tiene que ser una foto (JPG, PNG o WEBP).';
+  if (m[2].length > EVID_MAX_B64) return 'La foto pesa demasiado (más de 400 KB). Vuelve a tomarla.';
+  var b;
+  try { b = Utilities.base64Decode(m[2]); } catch (e) { return 'La foto no se pudo leer.'; }
+  var u = function (i) { return b[i] & 255; };
+  var esJpeg = u(0) === 0xff && u(1) === 0xd8 && u(2) === 0xff;
+  var esPng = u(0) === 0x89 && u(1) === 0x50 && u(2) === 0x4e && u(3) === 0x47;
+  var esWebp = u(0) === 0x52 && u(1) === 0x49 && u(2) === 0x46 && u(3) === 0x46 && u(8) === 0x57 && u(9) === 0x45;
+  if (b.length < 500 || !(esJpeg || esPng || esWebp)) return 'La evidencia tiene que ser una foto (JPG, PNG o WEBP).';
+  return '';
+}
+
+/* Lo que se anota de la foto para quien revisa: tamaño, hora según el celular y si es vieja. */
+function metaEvidencia_(meta, b64, ahora) {
+  var m = meta;
+  if (typeof m === 'string') { try { m = JSON.parse(m); } catch (e) { m = {}; } }
+  m = m || {};
+  var kb = Math.round(String(b64 || '').length * 3 / 4 / 1024);
+  var partes = [kb + ' KB'];
+  var tomada = Number(m.tomada);
+  if (tomada > 0 && isFinite(tomada)) {
+    partes.push('foto de las ' + Utilities.formatDate(new Date(tomada), TZ, 'HH:mm') + ' del ' + Utilities.formatDate(new Date(tomada), TZ, 'dd/MM'));
+    var min = Math.round((ahora.getTime() - tomada) / 60000);
+    if (min > EVID_MIN_VIEJA) {
+      partes.push('FOTO VIEJA (de ' + (min >= 2880 ? Math.floor(min / 1440) + ' días' : min >= 120 ? Math.floor(min / 60) + ' h' : min + ' min') + ' antes de enviarse)');
+    }
+  } else partes.push('sin hora de la foto');
+  if (m.camara === true || String(m.camara) === 'true') partes.push('desde la cámara');
+  return partes.join(' · ').slice(0, 200);
+}
+
+/* La carpeta privada de las evidencias. Por su id, nunca buscada por nombre. */
+function evidenciaCarpeta_() {
+  var pr = PropertiesService.getScriptProperties(), id = pr.getProperty('EVID_CARPETA');
+  if (id) { try { var c = DriveApp.getFolderById(id); if (!c.isTrashed()) return c; } catch (e) { /* la borraron */ } }
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var otra = pr.getProperty('EVID_CARPETA');
+    if (otra && otra !== id) return DriveApp.getFolderById(otra);
+    var nueva = DriveApp.createFolder('Asistencia · Evidencias de incidencias (' + libro().getName() + ')');
+    if (!kioscoPrivada_(nueva)) { try { nueva.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.EDIT); } catch (e) { } }
+    if (!kioscoPrivada_(nueva)) { nueva.setTrashed(true); throw new Error('la carpeta de evidencias no quedó privada'); }
+    pr.setProperty('EVID_CARPETA', nueva.getId());
+    return nueva;
+  } finally { lock.releaseLock(); }
+}
+
+/* Un solo aviso por hora si Drive no guarda (a las 9 fallarían todas a la vez). */
+function evidenciaAvisoFallo_(cfg, emp, error) {
+  try {
+    var c = CacheService.getScriptCache();
+    if (c.get('evid_aviso')) return;
+    c.put('evid_aviso', '1', 3600);
+    var envio = avisarPorCorreo(cfg, 'Las fotos de las incidencias no se están guardando',
+      'Google Drive no guardó la foto de una incidencia. El pedido SÍ está registrado; el celular vuelve a intentar ' +
+      'la foto solo.\n\nDetalle: ' + error);
+    registrarAlerta('EVIDENCIA SIN GUARDAR', emp, 'Drive no guardó la foto (' + error + '). El pedido está registrado.', {}, envio);
+  } catch (e) { }
+}
+
+/**
+ * La persona sube la foto de su incidencia: con su DNI, desde el MISMO celular que hizo el
+ * pedido, dentro de evidenciaPlazoH. Repetir el envío no duplica nada. Lo que la app puede
+ * reintentar (Drive caído) responde evidencia_fallo; lo demás es definitivo.
+ */
+function evidenciaSubir(p) {
+  var cfg = leerConfig();
+  if (!incidenciasActivas(cfg)) return accionDesconocida_('evidencia');
+  olvidar();
+  var emp = buscarEmp(leerPersonal(), p.ident || p.dni || '');
+  if (!emp) return { ok: false, motivo: 'no_encontrado', error: 'No encontramos ese dato en el registro de personal.' };
+  var id = String(p.id || ''), dev = String(p.deviceId || '');
+  var x = permisoPorId_(id);
+  if (!x || String(x.f.emp_id) !== String(emp.id)) return { ok: false, motivo: 'evidencia_ajena', error: 'Esa solicitud no es tuya.' };
+  var codigo = String(x.f.incidencia || '');
+  if (!codigo || evidenciaExigidaCfg(cfg).indexOf(codigo) < 0) {
+    return { ok: false, motivo: 'evidencia_no_aplica', error: 'Esa solicitud no lleva foto.' };
+  }
+  if (!dev || String(x.f.dispositivo || '') !== dev) {
+    return { ok: false, motivo: 'evidencia_ajena', error: 'La foto se envía desde el mismo celular con el que hiciste el pedido.' };
+  }
+  if (x.f.evidencia) return { ok: true, duplicado: true, id: id };
+  var ahora = new Date(), ts = x.f.ts_servidor, plazo = evidenciaPlazoHCfg(cfg);
+  if (Object.prototype.toString.call(ts) === '[object Date]' && ahora.getTime() - ts.getTime() > plazo * 3600000) {
+    return { ok: false, motivo: 'evidencia_fuera_de_plazo',
+             error: 'Pasaron más de ' + plazo + ' horas desde el pedido: la foto ya no se recibe. RR.HH. ve tu pedido sin foto.' };
+  }
+  var malo = evidenciaInvalida_(p.foto);
+  if (malo) return { ok: false, motivo: 'evidencia_invalida', error: malo };
+  var m = String(p.foto).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
+  var meta = metaEvidencia_(p.meta, m[2], ahora);
+
+  // Drive, FUERA del candado: tarda segundos y mientras tanto nadie podría marcar
+  var archivoId = '';
+  try {
+    var ext = m[1] === 'image/png' ? 'png' : m[1] === 'image/webp' ? 'webp' : 'jpg';
+    // Sin nombre ni DNI en el archivo: fecha, id del pedido y código interno de la persona
+    var nombre = fechaTexto(x.f.fecha) + ' ' + id + ' ' + emp.id + '.' + ext;
+    archivoId = evidenciaCarpeta_().createFile(Utilities.newBlob(Utilities.base64Decode(m[2]), m[1], nombre)).getId();
+  } catch (e) {
+    evidenciaAvisoFallo_(cfg, emp, String((e && e.message) || e).slice(0, 160));
+    return { ok: false, motivo: 'evidencia_fallo', error: 'No se pudo guardar la foto ahora. Tu pedido está registrado; la foto se vuelve a enviar sola.' };
+  }
+  var lock = LockService.getScriptLock(), ya = false, perdido = false;
+  try { lock.waitLock(20000); }
+  catch (e) { kioscoTirarFoto_(archivoId); return { ok: false, motivo: 'evidencia_fallo', error: 'El servidor está ocupado. La foto se vuelve a enviar sola.' }; }
+  try {
+    var y = permisoPorId_(id);                                  // relectura: pudo cambiar mientras subía
+    if (!y) perdido = true;
+    else if (y.f.evidencia) ya = true;
+    else {
+      var t = ahoraISO();
+      escribirCeldas_(y, { evidencia: "'" + archivoId, evidencia_el: "'" + t.fecha + ' ' + t.hora, evidencia_meta: meta });
+    }
+  } finally { lock.releaseLock(); }
+  if (perdido || ya) kioscoTirarFoto_(archivoId);
+  if (perdido) return { ok: false, motivo: 'evidencia_ajena', error: 'Esa solicitud ya no existe.' };
+  if (ya) return { ok: true, duplicado: true, id: id };
+  return { ok: true, id: id, evidencia: true };
+}
+
+/* ¿Puede ver las fotos? Administración siempre; además la lista evidenciaLectores o, vacía,
+   quienes aprueban casa y cargan marcas manuales (RR.HH.). Nunca el usuario de servicio. */
+function puedeVerEvidencia(cfg, x) {
+  if (!x || x.rol === 'servicio') return false;
+  if (esAdministrador(x)) return true;
+  var lista = listaUsuarios(cfg.evidenciaLectores);
+  if (!lista.length) lista = listaUsuarios(cfg.casaAprobadores).concat(listaUsuarios(cfg.manualUsuarios));
+  return lista.indexOf(x.usuario) >= 0;
+}
+
+/** El panel pide ver la foto de una solicitud. Queda anotado quién y cuándo (evidencia_vista). */
+function evidenciaVer(p) {
+  var cfg = leerConfig();
+  if (!incidenciasActivas(cfg)) return accionDesconocida_('verevidencia');
+  var x = quienPide(p);
+  if (!x) return NO_AUTORIZADO;
+  if (!puedeVerEvidencia(cfg, x)) return { ok: false, motivo: 'no_autorizado', error: 'Las fotos de las incidencias las ve RR.HH. (o quien indique Configuración).' };
+  var fila = permisoPorId_(String(p.id || ''));
+  if (!fila) return { ok: false, error: 'No encontré esa solicitud.' };
+  if (x.rol === 'area' && !enAmbito(ambitoDe(p), fila.f.emp_id)) return { ok: false, motivo: 'no_autorizado', error: 'Solo ves lo de tu equipo.' };
+  var evid = String(fila.f.evidencia || '').replace(/^'/, '');
+  if (!evid) return { ok: false, motivo: 'sin_foto', error: 'Esa solicitud no tiene foto.' };
+  var dias = evidenciaDiasCfg(cfg);
+  if (/^papelera/.test(evid)) return { ok: false, motivo: 'sin_foto', error: 'La foto ya se borró: se guardan ' + dias + ' días.' };
+  var foto;
+  try {
+    var f = DriveApp.getFileById(evid);
+    if (f.isTrashed()) throw new Error('borrada');
+    var blob = f.getBlob();
+    foto = 'data:' + (blob.getContentType() || 'image/jpeg') + ';base64,' + Utilities.base64Encode(blob.getBytes());
+  } catch (e) {
+    return { ok: false, motivo: 'sin_foto', error: 'La foto ya no está en Drive (se guardan ' + dias + ' días).' };
+  }
+  var t = ahoraISO();
+  anotarVista_(fila.f.id, t.fecha + ' ' + t.hora + ' ' + x.usuario);
+  return { ok: true, id: String(fila.f.id), foto: foto, meta: String(fila.f.evidencia_meta || ''),
+           el: String(fila.f.evidencia_el || '').replace(/^'/, '') };
+}
+
+/* Agrega «fecha hora usuario» a evidencia_vista. Es una anotación: si no consigue el candado, no pasa nada. */
+function anotarVista_(id, texto) {
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(10000); } catch (e) { return false; }
+  try {
+    var y = permisoPorId_(id);
+    if (!y || y.cab.indexOf('evidencia_vista') < 0) return false;
+    var antes = String(y.f.evidencia_vista || '');
+    escribirCeldas_(y, { evidencia_vista: (antes ? antes + '; ' : '') + texto });
+    return true;
+  } catch (e) { return false; }
+  finally { lock.releaseLock(); }
+}
+
+/**
+ * Limpieza (la llama calentar, una vez al día y hasta EVID_MAX_PURGA archivos por vuelta):
+ * a la papelera de Drive las fotos de más de evidenciaDias, salvo las de solicitudes
+ * pendientes y las de un memorándum por entregar o entregado. La celda queda «papelera
+ * FECHA». Funciona también apagado: lo ya guardado se tiene que borrar igual. Sin la
+ * carpeta (nunca se guardó una foto) no hace nada. Nunca lanza.
+ */
+function evidenciaPurgar_() {
+  var pr = PropertiesService.getScriptProperties();
+  if (!pr.getProperty('EVID_CARPETA')) return null;
+  var t = ahoraISO();
+  if (pr.getProperty('EVID_PURGA_DIA') === t.fecha) return null;
+  var n = 0, problema = '', quedan = false;
+  try {
+    var cfg = leerConfig(), corte = diaDespues(t.fecha, -evidenciaDiasCfg(cfg));
+    var h = hoja(HOJA.per, COLS.per), ultima = h.getLastRow();
+    var datos = ultima < 2 ? [[]] : h.getRange(1, 1, ultima, anchoSeguro(h, 1)).getValues();
+    var cab = datos[0].map(function (c) { return String(c == null ? '' : c).trim(); });
+    var cE = cab.indexOf('evidencia'), cF = cab.indexOf('fecha'), cS = cab.indexOf('estado'), cM = cab.indexOf('memorandum');
+    var borradas = [];
+    if (cE >= 0) for (var i = 1; i < datos.length; i++) {
+      var ev = String(datos[i][cE] || '').replace(/^'/, '');
+      if (!ev || /^papelera/.test(ev) || !(fechaTexto(datos[i][cF]) < corte)) continue;
+      if (String(datos[i][cS] || 'PENDIENTE') === 'PENDIENTE') continue;
+      if (cM >= 0 && /^(CORRESPONDE|ENTREGADO)/.test(String(datos[i][cM] || ''))) continue;
+      if (borradas.length >= EVID_MAX_PURGA) { quedan = true; break; }
+      try { DriveApp.getFileById(ev).setTrashed(true); }
+      catch (e) { if (!/no existe|not found|no item/i.test(String(e && e.message))) { problema = String((e && e.message) || e).slice(0, 160); continue; } }
+      borradas.push({ fila: i + 1, id: ev });
+    }
+    if (borradas.length) {
+      var lock = LockService.getScriptLock();
+      if (lock.tryLock(5000)) {
+        try {
+          borradas.forEach(function (b) {
+            if (String(h.getRange(b.fila, cE + 1).getValue()).replace(/^'/, '') === b.id) { h.getRange(b.fila, cE + 1).setValue('papelera ' + t.fecha); n++; }
+          });
+        } finally { lock.releaseLock(); }
+        olvidar();
+      } else quedan = true;                                     // los archivos ya están en la papelera; la celda, en la próxima vuelta
+    }
+  } catch (e) { problema = String((e && e.message) || e).slice(0, 160); }
+  if (!quedan && !problema) pr.setProperty('EVID_PURGA_DIA', t.fecha);
+  if (problema) registrarAlerta('EVIDENCIAS · LIMPIEZA', null, 'No se pudieron borrar todas las fotos de más de ' +
+                                'los días configurados: ' + problema, {}, '');
+  return { borradas: n, problema: problema };
 }
