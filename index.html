@@ -3717,7 +3717,7 @@ function idDispositivo(){
    apagado, que es lo de fábrica, el botón queda bloqueado como en producción 27. */
 let REG_BLOQ = false;
 function consultaServidor(){
-  return REG_BLOQ && CFG.gpsModo === 'bloquear' && (GEO.estado === 'fuera' || GEO.estado === 'error') && !GEO.afinando && hayServidor();
+  return (REG_BLOQ || casaEmergenciaPrevia(DEV && DEV.empId, hoyISO())) && CFG.gpsModo === 'bloquear' && (GEO.estado === 'fuera' || GEO.estado === 'error') && !GEO.afinando && hayServidor();
 }
 const avisoBloqueo = ()=> GEO.estado === 'error' ? 'Activa tu ubicación para poder marcar' : 'No se puede marcar fuera de la oficina';
 function datosLectura(){
@@ -3869,6 +3869,7 @@ async function sincronizarArranqueAhora(){
   CEL_PEND = (r.celularesPendientes && typeof r.celularesPendientes === 'object') ? r.celularesPendientes : {};
   LLAVES = Array.isArray(r.llaves) ? r.llaves : [];
   MEMO = r.memo && typeof r.memo === 'object' ? r.memo : null;
+  VE_EVID = r.veEvidencia === true;
   if(Array.isArray(r.alertas)) ALERTAS = r.alertas;
   if(Array.isArray(r.permisos)) PERMISOS = r.permisos;
   if(Array.isArray(r.jefes)) JEFES = r.jefes;
@@ -3954,6 +3955,7 @@ const TOPE_CODIGOS = [['NO_PUDE_MARCAR','No pude marcar mi entrada'],['CASA_EMER
 const TOPE_CODIGOS_DEF = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
 let CTL = {};          // lo que mandó el servidor (las listas de usuarios y correos, solo a administración)
 let MEMO = null;       // incidencias: {registra, empId} de quien entró al panel (lo manda el arranque)
+let VE_EVID = false;   // incidencias, etapa 4: si quien entró puede abrir las fotos (lo manda el arranque)
 let CEL_PEND = {};     // {empId: {pend, desde, tenia}}: celulares nuevos esperando aprobación
 let LLAVES = [];       // huellas (llaveModo encendido): {empId, credId, estado, equipo, ...} sin la parte pública
 function leerControles(cfg){
@@ -4075,6 +4077,7 @@ function kioscoExige(emp){
   const hoy = hoyISO(), tramo = segmentoEn(emp.id, hoy, hhmm(), true);
   if(emp.modalidad !== 'PRESENCIAL' || (tramo && tramo.modalidad === 'REMOTO')) return false;
   if(permisoAprobado(emp.id, hoy, 'CASA')) return false;
+  if(casaEmergenciaAbre(emp.id, hoy)) return false;
   if(ctlOn('controlGestion') && permisoAprobado(emp.id, hoy, 'GESTION')) return false;
   if(AUS.some(a=>a.empId===emp.id && a.tipo==='COMISION' && a.desde<=hoy && a.hasta>=hoy)) return false;
   const suyas = sedesDe(emp).map(s=>s.id), con = suyas.filter(s=>KIO_APP.sedes.includes(s));
@@ -4360,7 +4363,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.4';
+const APP_VERSION = '2026-12-21.6';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -6190,6 +6193,8 @@ function gpsPermite(tipo, estado){
     const tramo = segmentoEn(e.id, hoyISO(), hhmm(), true);
     if(tramo && tramo.modalidad === 'REMOTO') return true;
     if(permisoAprobado(e.id, hoyISO(), 'CASA')) return true;
+    // Etapa 6: trabajo desde casa por emergencia, pendiente y dentro del tope (apagado, false)
+    if(casaEmergenciaAbre(e.id, hoyISO())) return true;
     // Gestión externa aprobada por adelantado: esa entrada se marca desde donde esté
     if(gestionHabilita(e.id, hoyISO(), hhmm())) return true;
   }
@@ -6802,6 +6807,25 @@ function diagnosticoMarcaje(emp){
   return items;
 }
 
+/* ---- Incidencias, etapa 6 (B5): casa por emergencia pendiente y dentro del tope ----
+   Abre la marca desde casa ese día, como el servidor (casaEmergenciaVigente). Con aprobación
+   previa, no: el botón sigue pidiendo la oficina y el servidor anota el intento. */
+/* Horas en que intentó marcar (pedido que pasó el tope), en orden */
+function intentosDe(p){
+  return String(p.intentos||'').split(',').filter(s=>/^\d{1,2}:\d{2}$/.test(s)).sort();
+}
+/* Emergencia en casa que pasó el tope y espera aprobación previa: el botón no abre, pero cada
+   intento llega al servidor y queda anotado para que RR.HH. pueda registrar la jornada al aprobar. */
+function casaEmergenciaPrevia(empId, f){
+  return !!empId && ctlOn('controlIncidencias') && ctlOn('controlCasa') &&
+    PERMISOS.some(p=>p.empId===empId && p.fecha===f && p.tipo==='CASA' && p.estado==='PENDIENTE' &&
+                     p.incidencia==='CASA_EMERGENCIA' && p.requierePrevia);
+}
+function casaEmergenciaAbre(empId, f){
+  return ctlOn('controlIncidencias') && ctlOn('controlCasa') &&
+    PERMISOS.some(p=>p.empId===empId && p.fecha===f && p.tipo==='CASA' && p.estado==='PENDIENTE' &&
+                     p.incidencia==='CASA_EMERGENCIA' && !p.requierePrevia);
+}
 /* ---- Incidencias, etapa 5 (B4 y B7): «No pude marcar» con motivo, foto y contador ---- */
 const INC_MOTIVOS_APP = [['UBICACION','La app dice que estoy lejos'],['HORARIO','Llegué antes de mi hora y no me deja'],
   ['CELULAR','Problema con el celular'],['APP','La app no responde o da error'],['OTRO','Otro']];
@@ -7056,6 +7080,13 @@ function solicitarPermiso(emp, tipoInicial, pre){
     '<label id="pkEmerBox" style="display:none;gap:8px;align-items:flex-start;margin:4px 0 6px;font-size:13.5px;line-height:1.45;cursor:pointer">'+
       '<input type="checkbox" id="pkEmer" style="margin-top:3px;width:18px;height:18px;flex:none">'+
       '<span>Es una emergencia: enviarlo igual. Quedará registrado como pedido <b>sin aviso</b>.</span></label>'+
+    // Incidencias, etapa 6: la foto de la emergencia (la constancia o la situación) y el contador
+    (!(ctlOn('controlIncidencias') && ctlOn('controlCasa')) ? '' : '<div id="pkEvid" style="display:none;margin:4px 0 6px">'+
+      '<label for="pkEvFoto" style="font-size:13px;font-weight:700;display:block">Foto de la constancia o de la situación</label>'+
+      '<input type="file" id="pkEvFoto" accept="image/*" capture="environment" style="display:block;margin:4px 0 6px;width:100%">'+
+      '<div id="pkEvPrev" style="font-size:12px;color:var(--muted)"></div>'+
+      '<div style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:6px 0">'+esc(AVISO_FOTO.replace('esta marca', 'este pedido'))+'</div>'+
+      '<div id="pkEvCuenta" style="font-size:12.5px;line-height:1.45"></div></div>')+
     '<div style="display:flex;gap:10px;margin-top:16px">'+
       '<button class="btn btn-line" id="pkX">Cancelar</button>'+
       '<button class="btn" id="pkG">Enviar</button></div></div>';
@@ -7144,7 +7175,24 @@ function solicitarPermiso(emp, tipoInicial, pre){
         ? ' Desde el '+(ORDINAL_INC[tope+1] || (tope+1)+'.º')+', RR.HH. evalúa un memorándum.' : '');
   }
   // Trabajar desde casa con controlCasa: cuántos días hábiles hay hasta la fecha y qué pasa si no alcanzan
+  // Etapa 6: con la emergencia marcada, la foto y el contador (incidencias y casa encendidos)
+  let fotoEm = null;
+  const pideFotoEm = ()=>!!m.querySelector('#pkEvid') && m.querySelector('#pkT').value==='CASA' && ctlOn('controlCasa') && evidenciaExigida('CASA_EMERGENCIA') &&
+                         m.querySelector('#pkEmer').checked && faltaAvisoCasa(emp, hoy, m.querySelector('#pkF').value || hoy);
+  function pintarEvidCasa(){
+    const ev = m.querySelector('#pkEvid'), si = pideFotoEm();
+    if(!ev) return;
+    ev.style.display = si ? '' : 'none';
+    if(si) m.querySelector('#pkEvCuenta').innerHTML = textoTopeIncidencias(emp).replace('queda registrada con tu foto, pero RR.HH. tiene que aprobarla para que cuente',
+      'queda registrado, pero no podrás marcar desde casa hasta que RR.HH. lo apruebe');
+  }
+  m.querySelector('#pkEmer').addEventListener('change', pintarEvidCasa);
+  if(m.querySelector('#pkEvFoto')) m.querySelector('#pkEvFoto').addEventListener('change', async ()=>{
+    const g = m.querySelector('#pkG'); g.disabled = true;
+    try{ fotoEm = await leerFotoIncidencia(m.querySelector('#pkEvFoto'), m.querySelector('#pkEvPrev')); } finally { g.disabled = false; }
+  });
   function pintarCasa(){
+    pintarEvidCasa();
     const box = m.querySelector('#pkCasa'), eb = m.querySelector('#pkEmerBox');
     if(m.querySelector('#pkT').value!=='CASA' || !ctlOn('controlCasa')){ box.style.display = 'none'; eb.style.display = 'none'; return; }
     const min = minimoCasa(), f = m.querySelector('#pkF').value || hoy, n = diasHabilesEntre(hoy, f);
@@ -7263,7 +7311,10 @@ function solicitarPermiso(emp, tipoInicial, pre){
         const faltan = faltaAvisoCasa(emp, hoy, dias[0]);
         emergencia = faltan && m.querySelector('#pkEmer').checked;
         if(faltan && !emergencia){ toast((horasCasa() > 0 ? 'Faltan horas' : 'Faltan días')+' de anticipación: marca que es una emergencia o elige una fecha posterior'); return; }
+        if(pideFotoEm() && !fotoEm && !confirm('Sin foto, RR.HH. verá tu pedido de emergencia sin evidencia.\n\n¿Enviarlo igual?')) return;
       }
+      const fotoDeEm = pideFotoEm() ? fotoEm : null;
+      let fotosEm = 0;
       let adjunto = '', adjuntoUrl = '';
       if(t.id==='MEDICO'){
         const fi = m.querySelector('#pkFoto');
@@ -7290,6 +7341,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
                                           adjunto: conFoto ? adjunto : '', adjuntoUrl,
                                           sinCorreo: f !== dias[0]},
                                           emergencia === undefined ? {} : {emergencia},
+                                          emergencia && ctlOn('controlIncidencias') ? {deviceId: idDispositivo(), equipo: infoEquipo()} : {},
                                           avisoFoto ? {fotoFallida:true} : {}),
                               conFoto ? {timeout:90000, soloPost:true} : {timeout:20000});
           if(r && r.ok){
@@ -7298,6 +7350,12 @@ function solicitarPermiso(emp, tipoInicial, pre){
             if(r.permiso){
               PERMISOS = PERMISOS.filter(p=>p.id!==r.permiso.id).concat([r.permiso]);
               if(r.permiso.adjunto) adjuntoUrl = r.permiso.adjunto;
+              // Etapa 6: la foto de la emergencia sale aparte, después del pedido
+              if(fotoDeEm && r.permiso.pideEvidencia && !r.duplicado){
+                encolarEvidencia({id: r.permiso.id, ident: emp.dni || emp.tel || emp.email || emp.id, deviceId: idDispositivo(), foto: fotoDeEm.data,
+                                  meta: fotoDeEm.meta, hasta: Date.now() + (Number(CTL.evidenciaPlazoH) > 0 ? Number(CTL.evidenciaPlazoH) : 24) * 3600000});
+                fotosEm++;
+              }
             }
             // Drive no guardó la foto: la solicitud quedó registrada igual, pero sin certificado
             if(r.avisoAdjunto && !avisoFoto) avisoFoto = r.avisoAdjunto;
@@ -7309,7 +7367,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
           }
         }catch(e){ err = sinRespuesta(); break; }
       }
-      if(ok === dias.length){ m.remove(); toast('Solicitud enviada: '+ok+' día'+(ok===1?'':'s')+(avisoCasa ? '. '+avisoCasa : '')); renderMark();
+      if(ok === dias.length){ m.remove(); toast('Solicitud enviada: '+ok+' día'+(ok===1?'':'s')+(avisoCasa ? '. '+avisoCasa : '')+(fotosEm ? ' Tu foto se envía aparte.' : ''), fotosEm ? 7000 : 0); renderMark();
                               if(avisoFoto) alert(dias.length === 1 ? avisoFoto
                                 : 'Se registraron los '+ok+' días, pero la foto del certificado no se pudo guardar '+
                                   '(no quedó en ninguno de ellos). Envíasela a Administración.'); }
@@ -7549,9 +7607,12 @@ function pintarBoton(emp){
     } else {
       const sd = GEO.sedeNombre && todasLasSedes().length > 1 ? GEO.sedeNombre : 'la oficina';
       hint.textContent = 'Disponible dentro de '+(CFG.radio||150)+' m de '+sd;
-      al.innerHTML = (avisoAproximada() ||
-        '<div class="alert alert-bad"><b>Fuera de zona.</b> '+esc(GEO.msg)+'. Acércate para marcar. '+
-        'Si hoy trabajas desde casa, pide el permiso <b>Trabajar desde casa</b>.</div>')+
+      al.innerHTML = (avisoAproximada() || (casaEmergenciaPrevia(emp.id, hoyISO())
+        ? '<div class="alert alert-warn" style="text-align:left"><b>Tu pedido de emergencia pasó el tope del mes.</b> '+
+          'RR.HH. tiene que aprobarlo antes de que marques desde casa. Si tocas Marcar, tu intento queda anotado con la hora '+
+          'y RR.HH. puede registrar tu jornada al aprobarlo.</div>'
+        : '<div class="alert alert-bad"><b>Fuera de zona.</b> '+esc(GEO.msg)+'. Acércate para marcar. '+
+        'Si hoy trabajas desde casa, pide el permiso <b>Trabajar desde casa</b>.</div>'))+
         (ctlOn('controlGestion') ? '<div class="alert alert-info" style="text-align:left">¿Estás en una notaría, un banco o un trámite del trabajo? '+
           '<a href="#" id="gesPedir" style="font-weight:700">Pide el permiso «Gestión externa»</a>.</div>' : '')+
         '<button class="btn btn-line" id="gpsRetry" style="margin-bottom:14px">Reintentar</button>';
@@ -11770,9 +11831,9 @@ function etiquetasIncidencia(p){
   }
   return t.length ? '<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px">'+t.join('')+'</div>' : '';
 }
-/* Etapa 4: la foto de la incidencia, solo para quien el servidor deja verla (MEMO.veEvidencia) */
+/* Etapa 4: la foto de la incidencia, solo para quien el servidor deja verla (VE_EVID) */
 function botonFoto(p){
-  return p.tieneEvidencia && ctlOn('controlIncidencias') && !!MEMO && MEMO.veEvidencia
+  return p.tieneEvidencia && ctlOn('controlIncidencias') && VE_EVID
     ? '<button class="btn btn-sm btn-line" data-evid="'+esc(p.id)+'">'+ico('clip')+' Ver foto</button>' : '';
 }
 function verEvidencia(id, bt){
@@ -11879,6 +11940,10 @@ function resolverPermiso(ids, decision){
     (aprobar && ps.some(p=>tipoReal(p).id==='VACACIONES') && saldoVac(EMP.find(e=>e.id===ps[0].empId)||{})
       ? '<p style="font-size:13px;margin:-4px 0 12px">Saldo de vacaciones: <b>'+saldoVac(EMP.find(e=>e.id===ps[0].empId)).saldo+
         ' días</b>. Esta solicitud usa '+ps.length+'.</p>' : '')+
+    (aprobar && ps.length===1 && ps[0].incidencia==='CASA_EMERGENCIA' && intentosDe(ps[0]).length
+      ? '<label class="alert alert-info" style="display:flex;gap:8px;align-items:flex-start;margin-bottom:12px;text-align:left;cursor:pointer">'+
+        '<input type="checkbox" id="rsInt" style="margin-top:3px"><span>Intentó marcar desde casa a las <b>'+esc(intentosDe(ps[0]).join(', '))+
+        '</b>. Registrar su jornada de '+esc(intentosDe(ps[0])[0])+(intentosDe(ps[0]).length>1 ? ' a '+esc(intentosDe(ps[0]).slice(-1)[0]) : '')+'.</span></label>' : '')+
     '<div class="frow"><div><label>Comentario '+(aprobar?'(opcional)':'(obligatorio)')+' — lo verá el colaborador</label>'+
       '<input id="rsC" placeholder="'+(aprobar?'Que te mejores':'Motivo del rechazo')+'" maxlength="150"></div></div>'+
     '<div class="frow"><div><label>Resuelto por</label>'+
@@ -11983,6 +12048,7 @@ function resolverPermiso(ids, decision){
           let rs;
           try{
             const comun = {decision, comentario:com, resueltoPor:quien, soloSiFalta:true};   // si ya quedó así, no se repite ni el correo
+            if(m.querySelector('#rsInt') && m.querySelector('#rsInt').checked) comun.jornadaIntentos = 'true';
             if(van.length > 1){
               const r = await api('resolver', Object.assign(comun, {ids:van.map(p=>p.id), sinCorreoIds:van.filter(p=>sinCorreo[p.id]).map(p=>p.id)}), {timeout:60000, soloPost:true});
               rs = r && r.ok && Array.isArray(r.resultados) ? r.resultados : van.map(()=>r);

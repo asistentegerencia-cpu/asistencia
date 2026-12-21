@@ -1118,7 +1118,7 @@ function arranque(rol, p) {
     var yo = quienPide(p || {});
     r.memo = { registra: registraMemorandum(cfg, yo), empId: yo && yo.empId ? String(yo.empId) : '' };
     // Etapa 4: si puede abrir las fotos (el panel esconde «Ver foto» a quien el servidor rechazaría)
-    r.memo.veEvidencia = puedeVerEvidencia(cfg, yo);
+    r.veEvidencia = puedeVerEvidencia(cfg, yo);
   }
   // El jefe de área recibe lo mismo, pero solo de la gente de sus áreas
   if (rol === 'area') {
@@ -1512,6 +1512,7 @@ function leerPermisosDeHoja() {
       if (String(f.cuenta_tope || '').toUpperCase() === 'SI') o.cuentaTope = true;
       if (f.tope_n) o.topeN = String(f.tope_n).replace(/^'/, '');
       if (String(f.requiere_previa || '').toUpperCase() === 'SI') o.requierePrevia = true;
+      if (f.intentos) o.intentos = String(f.intentos).replace(/^'/, '').slice(0, 60);
       // La foto de más de evidenciaDias va a la papelera y la celda dice «papelera FECHA»
       if (f.evidencia) { if (/^'?papelera/.test(String(f.evidencia))) o.evidenciaBorrada = true; else o.tieneEvidencia = true; }
       // Sin foto todavía: cuándo se pidió, para que el panel diga «sin evidencia» pasado el plazo
@@ -1834,6 +1835,8 @@ function pedirPermiso(p) {
     var resp = { ok: true, permiso: permiso,
                  aviso: inc && inc.previa ? avisoPrevia(inc, tipo, horaTexto(p.hora || ''))
                       : inc && inc.codigo === 'OLVIDO_SALIDA' ? avisoOlvidoSalida(inc)
+                      : inc && inc.codigo === 'CASA_EMERGENCIA' && controlActivo(cfgInc, 'controlCasa')
+                        ? 'Pedido de emergencia registrado. Puedes marcar desde casa; RR.HH. lo revisará.'
                       : casa && casa.sinAviso ? casa.aviso
                       : gestion ? gestion.aviso : undefined };
     if (falloAdjunto) resp.avisoAdjunto = 'Tu solicitud quedó registrada, pero la foto del certificado no se pudo guardar. ' +
@@ -2234,6 +2237,22 @@ function resolverPermiso(p) {
         }
         var resp = { ok: true, id: id, estado: decision, marcajesCreados: creados, avisado: avisado };
         if (ges) resp.aviso = ges.aviso;
+        // Etapa 6 (B5): la emergencia en casa resuelve sus marcas
+        var cInc = cab.indexOf('incidencia');
+        if (tipoP === 'CASA' && cInc >= 0 && String(datos[i][cInc]) === 'CASA_EMERGENCIA' && incidenciasActivas(cfgR)) {
+          var empC = { id: String(datos[i][cEmp]), nombre: String(datos[i][cNom] || '') }, fechaC = fechaTexto(datos[i][cFecha]);
+          var firmaC = quien ? firmaDe(quien) : String(p.resueltoPor || 'Administración');
+          var nCasa = resolverMarcasCasa_(empC, fechaC, decision, firmaC);
+          if (decision === 'APROBADO') resp.marcasAprobadas = nCasa; else resp.marcasBorradas = nCasa;
+          // Pasó el tope y la persona no pudo marcar: con jornadaIntentos, la jornada con el primer y el último intento
+          var cInt = cab.indexOf('intentos');
+          var ints = cInt >= 0 ? String(datos[i][cInt] || '').replace(/^'/, '').split(',').filter(function (s) { return /^\d{1,2}:\d{2}$/.test(s); }).sort() : [];
+          if (decision === 'APROBADO' && String(p.jornadaIntentos) === 'true' && ints.length) {
+            resp.marcajesCreados = registrarJornada(empC.id, fechaC, ints[0], ints.length > 1 ? ints[ints.length - 1] : '',
+              'Trabajo desde casa por emergencia: jornada con el primer y el último intento de marcar',
+              String(p.resueltoPor || 'Administración'), '', usu);
+          }
+        }
         return resp;
       }
     }
@@ -3520,6 +3539,14 @@ function marcar(p, kio) {
     // ahora vale la de llegada, y siempre queda por revisar, porque aquí no hay ubicación
     // de la oficina que la respalde.
     var horaGes = diferido && fecha === t.fecha && aMin(String(hora).slice(0, 5)) > aMin(t.hora) + 2 ? t.hora : hora;
+    // Etapa 6 (B5): casa por emergencia pendiente. Sin aprobación previa abre la marca desde
+    // casa y queda por revisar; con ella, no abre nada (el intento se anota más abajo).
+    var emerg = (!manualAdmin && !kio && (sinCoords || fueraZona) && !permisoCasa) ? casaEmergenciaVigente(cfg, emp.id, fecha) : null;
+    if (emerg && !emerg.previa) {
+      if (vaAValidarGps) permisoCasa = emerg;
+      revision.push('INCIDENCIA_CASA');
+      hMar = asegurarColumnas(HOJA.mar, llave ? colsLlaveMar() : colsV27('mar'));
+    }
     var gestion = vaAValidarGps && !permisoCasa && (sinCoords || fueraZona)
       ? gestionParaMarcar(cfg, emp, fecha, horaGes, marTodos()) : null;
     if (gestion && diferido) {
@@ -3527,6 +3554,13 @@ function marcar(p, kio) {
       if (retrasoMin === '') retrasoMin = minutosDeRetraso(fecha, hora, t);
       revision.push('DIFERIDO_GESTION');
       hMar = asegurarColumnas(HOJA.mar, llave ? colsLlaveMar() : colsV27('mar'));
+    }
+    if (vaAValidarGps && !permisoCasa && !gestion && emerg && emerg.previa) {
+      // Etapa 6: pasó el tope (u otra razón de aprobación previa). Se anota el intento con su hora
+      agregarAPermiso_(emerg.id, 'intentos', String(hora).slice(0, 5));
+      registrarBloqueoServidor(emp, cfg, p, sinCoords ? 'sin_ubicacion' : 'fuera_zona', tipo, sinCoords ? null : ubic, diferido);
+      return { ok: false, motivo: sinCoords ? 'sin_ubicacion' : 'fuera_zona',
+               error: 'Tu pedido de emergencia pasó el tope del mes: RR.HH. tiene que aprobarlo antes. Cuando lo apruebe podrás marcar.' };
     }
     if (vaAValidarGps && !permisoCasa && !gestion) {
       if (sinCoords) {
@@ -3557,6 +3591,7 @@ function marcar(p, kio) {
     // La hoja y sus columnas se preparan antes: es una lectura de la cabecera y
     // no tiene por qué hacer cola.
     var despues = null;   // correos y alertas que no tienen por qué hacer cola
+    var anotarEmerg = null;   // etapa 6: el id de la marca al pedido de emergencia, fuera del candado
 
     lock.waitLock(30000);
     try {
@@ -3696,6 +3731,8 @@ function marcar(p, kio) {
     });
     if (kio) { fila.foto = kio.foto; fila.foto_id = kio.fotoId ? "'" + kio.fotoId : ''; }
     anexar(hMar, HOJA.mar, COLS.mar, fila);
+    // Etapa 6: el id de la marca va al pedido de emergencia (después de soltar el candado)
+    if (emerg && !emerg.previa) anotarEmerg = agregarAPermiso_.bind(null, emerg.id, 'marca_ids', id);
     if (celularNuevo) {
       guardarCelularNuevo(emp, celularNuevo);
       despues = avisarCelularNuevo.bind(null, emp, celularNuevo, p, cfg);
@@ -3718,10 +3755,12 @@ function marcar(p, kio) {
     // dice «registrada», que es cierto: la marca está guardada.
     if (revision.length) respuesta.marcaje.revision = 'POR_REVISAR';
     if (celularNuevo) respuesta.aviso = 'Tu marca quedó guardada. Este celular es nuevo: Administración tiene que aprobarlo.';
+    else if (anotarEmerg) respuesta.aviso = 'Marca registrada desde casa. RR.HH. la revisa con tu pedido de emergencia.';
     return llaveRespuesta(llave, emp, p, respuesta);
   } finally {
     lock.releaseLock();
     if (despues) { try { despues(); } catch (e) { } }
+    if (anotarEmerg) { try { anotarEmerg(); } catch (e) { } }
   }
 }
 
@@ -5290,6 +5329,7 @@ var TEXTO_REVISION = {
   DECLARADO_TARDE: 'salida declarada con {h} h de retraso',
   DECLARADO_VIEJO: 'salida declarada de hace más de 15 días',
   CELULAR_COMPARTIDO: 'ese celular ya marcó hoy por otra persona',
+  INCIDENCIA_CASA: 'marcada desde casa con un pedido de emergencia pendiente: se resuelve con ese pedido',
   MOTIVO_FUERA_DE_LISTA: 'motivo fuera de la lista',
   MOTIVO_SIN_DETALLE: '«Otro» sin detalle suficiente',
   MOTIVO_CASA: 'el motivo habla de trabajo desde casa (va con el permiso «Trabajar desde casa»)',
@@ -5373,10 +5413,12 @@ function revisarMarcas(p) {
     var m = marcasRecientes(3000);
     var col = function (k) { return m.cab.indexOf(k) + 1; };
     if (!col('revision')) return { ok: true, revisadas: 0, noAplica: [], propias: 0 };
-    var hechas = 0, noAplica = [], propias = 0;
+    var hechas = 0, noAplica = [], propias = 0, deCasa = 0;
     m.filas.forEach(function (o) {
       if (ids.indexOf(String(o.id)) < 0 || String(o.revision) !== 'POR_REVISAR') return;
       if (mismaPersona(x, { id: String(o.emp_id), nombre: String(o.nombre || '') })) { propias++; return; }
+      // Etapa 6: las de casa por emergencia se resuelven en su pedido (una sola puerta)
+      if (String(o.revision_motivo || '').split(',').indexOf('INCIDENCIA_CASA') >= 0) { noAplica.push(String(o.id)); deCasa++; return; }
       var nota;
       if (decision === 'RECHAZADA') {
         var cods = String(o.revision_motivo || '').split(',').filter(function (c) { return c; });
@@ -5405,8 +5447,10 @@ function revisarMarcas(p) {
       m.h.getRange(o._fila, col('motivo')).setValue(String(o.motivo || '') + ' · ' + nota + ' por ' + firma + ' el ' + ahoraISO().fecha);
       hechas++;
     });
+    var otras = noAplica.length - deCasa;
     return { ok: true, revisadas: hechas, noAplica: noAplica, propias: propias,
-             aviso: noAplica.length ? noAplica.length + ' no tienen una hora mejor que poner (llegaron otro día o son de un celular nuevo). Si no valen, bórralas desde Corregir.' : '' };
+             aviso: (otras ? otras + ' no tienen una hora mejor que poner (llegaron otro día o son de un celular nuevo). Si no valen, bórralas desde Corregir.' : '') +
+                    (deCasa ? (otras ? ' ' : '') + deCasa + ' se resuelven en su pedido de trabajo desde casa (Permisos).' : '') };
   } finally { lock.releaseLock(); }
 }
 
@@ -7540,6 +7584,8 @@ function kioscoExento_(emp, fecha, hora, cfg, prog, permisos) {
     });
   };
   if (aprobado('CASA')) return true;
+  var em = casaEmergenciaVigente(cfg, emp.id, fecha, permisos);       // etapa 6; apagado, null
+  if (em && !em.previa) return true;
   if (controlActivo(cfg, 'controlGestion') && aprobado('GESTION')) return true;
   return leerAusencias().some(function (a) {
     return String(a.empId) === emp.id && a.tipo === 'COMISION' && a.desde <= fecha && a.hasta >= fecha;
@@ -7698,6 +7744,67 @@ function kioscoBorrarFotos() {
                               manualUsuarios (siempre, además, administración)
      evidenciaDias      90    días que se guarda la foto
    ══════════════════════════════════════════════════════════════ */
+
+/* ══════════════════════════════════════════════════════════════
+   INCIDENCIAS, ETAPA 6: B5, TRABAJO DESDE CASA POR EMERGENCIA
+   Con controlIncidencias y controlCasa: el pedido de casa sin aviso (CASA_EMERGENCIA),
+   pendiente y SIN aprobación previa, abre ese día la marca desde casa a su hora. Cada
+   marca hecha fuera de la sede (o sin ubicación) queda POR_REVISAR con INCIDENCIA_CASA y
+   su id va a marca_ids del pedido. Aprobar el pedido aprueba esas marcas; rechazarlo
+   las borra con rastro (sin permiso es falta). Con aprobación previa (pasó el tope, otro
+   celular) no abre nada: el intento se anota en intentos y, al aprobar, el panel puede
+   escribir la jornada con el primer y el último intento. Apagado: null en todo.
+   ══════════════════════════════════════════════════════════════ */
+function casaEmergenciaVigente(cfg, empId, fecha, permisos) {
+  if (!incidenciasActivas(cfg) || !controlActivo(cfg, 'controlCasa')) return null;
+  var todos = permisos || leerPermisos();
+  for (var i = todos.length - 1; i >= 0; i--) {
+    var x = todos[i];
+    if (String(x.empId) === String(empId) && x.fecha === fecha && x.tipo === 'CASA' && x.estado === 'PENDIENTE' &&
+        codigoIncidencia(x) === 'CASA_EMERGENCIA') return { id: x.id, previa: !!x.requierePrevia };
+  }
+  return null;
+}
+
+/* Agrega un texto a una columna de la solicitud (marca_ids, intentos), sin repetir. Toma el candado un instante. */
+function agregarAPermiso_(id, col, texto) {
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(10000); } catch (e) { return false; }
+  try {
+    var y = permisoPorId_(id);
+    if (!y || y.cab.indexOf(col) < 0) return false;
+    var antes = String(y.f[col] || '').replace(/^'/, '').split(',').filter(function (s) { return s; });
+    if (antes.indexOf(texto) >= 0) return true;
+    var o = {}; o[col] = "'" + antes.concat([texto]).join(',');
+    escribirCeldas_(y, o);
+    olvidar();
+    return true;
+  } catch (e) { return false; }
+  finally { lock.releaseLock(); }
+}
+
+/* Al resolver un CASA_EMERGENCIA (DENTRO del candado de resolverPermiso): aprobado, sus marcas
+   pasan a APROBADA (si no les queda otro motivo); rechazado, se borran con alerta MARCAS BORRADAS. */
+function resolverMarcasCasa_(emp, fecha, decision, firma) {
+  var coincide = function (o) {
+    return String(o.emp_id) === String(emp.id) && fechaTexto(o.fecha) === fecha &&
+           String(o.revision_motivo || '').split(',').indexOf('INCIDENCIA_CASA') >= 0;
+  };
+  if (decision === 'APROBADO') return quitarMotivoRevision(coincide, 'INCIDENCIA_CASA', 'casa por emergencia aprobada por ' + firma);
+  var m = marcasRecientes(3000), rastro = [];
+  for (var i = m.filas.length - 1; i >= 0; i--) {
+    var o = m.filas[i];
+    if (String(o.revision) !== 'POR_REVISAR' || !coincide(o)) continue;
+    rastro.unshift(fecha + ' ' + horaTexto(o.hora) + ' ' + String(o.tipo) + ' a ' + (o.dist === '' ? '¿?' : o.dist) + ' m, celular ' +
+                   String(o.dispositivo || '').slice(0, 12) + ' (id ' + String(o.id) + ')');
+    m.h.deleteRow(o._fila);
+  }
+  if (rastro.length) {
+    registrarAlerta('MARCAS BORRADAS', emp, rastro.length + ' marca(s) de trabajo desde casa por emergencia borradas al rechazar el pedido (' +
+                    firma + '): ' + rastro.join('; '), {}, '');
+  }
+  return rastro.length;
+}
 
 /* Etapa 5 (controlIncidencias): un tramo publicado que empieza después de la última salida y a
    esta hora ya está dentro de tramoMargenMin (60). Apagado: false, la regla de siempre. */
