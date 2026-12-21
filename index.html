@@ -3728,6 +3728,78 @@ function datosLectura(){
   };
 }
 
+/* ---- Fotos de las incidencias (etapa 4, controlIncidencias) ----
+   La foto va DESPUÉS del pedido y aparte: el pedido nunca depende de ella. Se guarda en
+   el celular (ca_evid) y se reintenta como la cola de marcas hasta el plazo del
+   servidor (evidenciaPlazoH, 24 h). Sale de la cola cuando el servidor la recibe o la
+   rechaza por una regla; se queda si fue la red o Drive. Nunca vuelve del servidor. */
+let EVID = load('ca_evid', []);
+const EVID_MAX = 6;                                  // como mucho seis fotos esperando (~1 MB)
+function guardarEvid(){
+  try{ localStorage.setItem('ca_evid', JSON.stringify(EVID)); }
+  catch(e){ EVID = EVID.slice(-1); try{ localStorage.setItem('ca_evid', JSON.stringify(EVID)); }catch(e2){} }
+}
+function evidenciaPendiente(id){ return EVID.some(x=>x.id===id); }
+/* Foto de la cámara para la incidencia: lado mayor 1024 px y JPEG 0,6 (80 a 150 KB). Si
+   aun así pasa de 280 KB, otra vuelta más chica: el servidor no recibe más de 400 KB. */
+async function fotoEvidencia(file){
+  const url = URL.createObjectURL(file);
+  try{
+    const img = await new Promise((ok, mal)=>{ const i = new Image(); i.onload = ()=>ok(i); i.onerror = mal; i.src = url; });
+    let lado = 1024, q = 0.6, d = '';
+    for(let i = 0; i < 4; i++){
+      const k = Math.min(1, lado / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.width * k)); c.height = Math.max(1, Math.round(img.height * k));
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      d = c.toDataURL('image/jpeg', q);
+      if(d.length <= 280 * 1024 * 4 / 3) break;
+      lado = Math.round(lado * 0.75); q = Math.max(0.4, q - 0.1);
+    }
+    return d;
+  } finally { URL.revokeObjectURL(url); }
+}
+function encolarEvidencia(x){
+  EVID = EVID.filter(y=>y.id!==x.id).concat([x]).slice(-EVID_MAX);
+  guardarEvid();
+  enviarEvidencias();
+}
+let EVID_ENVIANDO = false;
+async function enviarEvidencias(){
+  if(EVID_ENVIANDO || !EVID.length || !hayServidor()) return;
+  EVID_ENVIANDO = true;
+  let cambio = false;
+  const quitar = id=>{ EVID = EVID.filter(y=>y.id!==id); guardarEvid(); cambio = true; };
+  try{
+    for(const x of EVID.slice()){
+      if(Date.now() > x.hasta){ quitar(x.id); continue; }
+      let r;
+      try{ r = await api('evidencia', {ident:x.ident, id:x.id, deviceId:x.deviceId, foto:x.foto, meta:x.meta}, {timeout:60000, soloPost:true}); }
+      catch(e){ break; }                           // sin señal: en la próxima vuelta
+      if(r && r.ok){
+        quitar(x.id);
+        const p = PERMISOS.find(q=>q.id===x.id); if(p) p.tieneEvidencia = true;
+      }else if(r && r.motivo === 'evidencia_fallo'){
+        continue;                                  // Drive no la guardó: se reintenta
+      }else{
+        quitar(x.id);                              // una regla (plazo, otro celular) o un servidor que no conoce la acción
+        LOG.unshift({ts:Date.now(), tipo:'FOTO_RECHAZADA', cid:x.id, valor:String((r && r.error) || 'sin respuesta')});
+        LOG = LOG.slice(0,300); save(K.log,LOG);
+      }
+    }
+  } finally { EVID_ENVIANDO = false; }
+  const yo = cambio && DEV && $('#viewMark') && !$('#viewMark').classList.contains('hidden') ? EMP.find(e=>e.id===DEV.empId) : null;
+  if(yo) pintarPermiso(yo);
+}
+/* El texto del aviso de privacidad de la foto (Ley 29733). */
+const AVISO_FOTO = 'La foto sirve solo para revisar esta marca. La ve RR.HH. (y, si hace falta, Auditoría) desde el panel; '+
+  'nunca va por correo. Se borra a los 90 días. Para verla o pedir que se borre, escribe a RR.HH. '+
+  'Fotografía el lugar o la pantalla con el error: tu cara no hace falta.';
+function evidenciaExigida(codigo){
+  return ctlOn('controlIncidencias') &&
+    String(CTL.evidenciaExigida || EVID_CODIGOS_DEF).split(/[,;|\s]+/).map(x=>x.trim().toUpperCase()).indexOf(codigo) >= 0;
+}
+
 /* Reintenta los marcajes que quedaron en cola. Se llama al arrancar, al volver
    la conexión, cada dos minutos y al abrir el panel. */
 let colaEnCurso = false;
@@ -3861,7 +3933,13 @@ const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlD
   // Permiso «Gestión externa»: el interruptor y quién lo aprueba (vacía: quien aprueba permisos)
   'controlGestion','gestionAprobadores',
   // Punto fijo de recepción
-  'controlKiosco'];
+  'controlKiosco',
+  // Incidencias, etapa 4: la foto (qué la pide, plazo, quién la ve y cuántos días se guarda)
+  'evidenciaExigida','evidenciaPlazoH','evidenciaLectores','evidenciaDias',
+  // Etapa 5: minutos antes del siguiente tramo de una jornada partida en que ya se puede marcar
+  'tramoMargenMin'];
+const EVID_CODIGOS = [['NO_PUDE_MARCAR','No pude marcar mi llegada'],['CASA_EMERGENCIA','Trabajo desde casa por emergencia']];
+const EVID_CODIGOS_DEF = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
 /* «Desde el cuarto…» */
 const ORDINAL_INC = ['', 'primero', 'segundo', 'tercero', 'cuarto', 'quinto', 'sexto', 'séptimo', 'octavo', 'noveno', 'décimo'];
 /* Incidencias: qué solicitudes pueden llevar copia (tipo del servidor) y las que la llevan si no se elige nada */
@@ -4282,7 +4360,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.2';
+const APP_VERSION = '2026-12-21.4';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -4607,8 +4685,8 @@ async function sincronizarMios(emp, desde, hasta, forzar){
   return cambioAlgo || MAR.length !== antes;
 }
 
-window.addEventListener('online', ()=>{ enviarCola(); });
-setInterval(()=>{ enviarCola(); }, 120000);
+window.addEventListener('online', ()=>{ enviarCola(); enviarEvidencias(); });
+setInterval(()=>{ enviarCola(); enviarEvidencias(); }, 120000);
 
 /* ---------- 3. UTILIDADES ---------- */
 const $ = s=>document.querySelector(s);
@@ -6724,6 +6802,77 @@ function diagnosticoMarcaje(emp){
   return items;
 }
 
+/* ---- Incidencias, etapa 5 (B4 y B7): «No pude marcar» con motivo, foto y contador ---- */
+const INC_MOTIVOS_APP = [['UBICACION','La app dice que estoy lejos'],['HORARIO','Llegué antes de mi hora y no me deja'],
+  ['CELULAR','Problema con el celular'],['APP','La app no responde o da error'],['OTRO','Otro']];
+/* Tope de incidencias como lo cuenta el servidor (aproximado con lo que tiene el celular: lo definitivo
+   lo dice el servidor al registrar). Una por día y código; las rechazadas cuentan salvo que Config diga NO. */
+function topeIncidencias(){
+  const v = CTL.incidenciaTopeMes, n = Number(v);
+  return (v === undefined || v === '' || isNaN(n) || n < 0) ? 3 : n;
+}
+const INC_POR_TIPO_APP = {ENTRADA_FALLIDA:'NO_PUDE_MARCAR', SALIDA_OLVIDO:'OLVIDO_SALIDA', ENTRADA_OLVIDO:'OLVIDO_ENTRADA', JORNADA:'JORNADA_SIN_MARCAR'};
+function incidenciasDelPeriodo(emp){
+  const hoy = hoyISO();
+  const treinta = String(CTL.incidenciaVentana||'').toLowerCase() === '30dias';
+  const desde = treinta ? diaISO(hoy, -29) : hoy.slice(0, 7) + '-01';
+  const inicio = String(CTL.incidenciasDesde || '');
+  const conRech = String(CTL.incidenciaCuentaRechazadas || '').toUpperCase() !== 'NO';
+  const codigos = String(CTL.incidenciaTopeCodigos || TOPE_CODIGOS_DEF).split(/[,;|\s]+/).map(x=>x.trim().toUpperCase());
+  const claves = new Set();
+  PERMISOS.forEach(p=>{
+    // El código como lo deduce el servidor (codigoIncidencia): la columna, o el tipo
+    const c = p.incidencia || (p.tipo==='CASA' ? (p.sinAviso ? 'CASA_EMERGENCIA' : '') : INC_POR_TIPO_APP[p.tipo] || '');
+    if(p.empId===emp.id && c && codigos.indexOf(c)>=0 && p.fecha>=desde && p.fecha<=hoy && (!inicio || p.fecha>=inicio) && (conRech || p.estado!=='RECHAZADO'))
+      claves.add(p.fecha + '|' + c);
+  });
+  return claves.size;
+}
+function textoTopeIncidencias(emp){
+  const tope = topeIncidencias();
+  if(!tope) return '';
+  const n = incidenciasDelPeriodo(emp);
+  const per = String(CTL.incidenciaVentana||'').toLowerCase() === '30dias' ? 'En los últimos 30 días' : 'Este mes';
+  return per+' llevas <b>'+n+' de '+tope+'</b> incidencias.'+
+    (n >= tope ? ' <b>Esta pasaría el tope:</b> queda registrada con tu foto, pero RR.HH. tiene que aprobarla para que cuente.' : '');
+}
+/* Minutos antes del siguiente tramo en que ya se puede marcar su entrada (tramoMargenMin; 60 como siempre) */
+function margenTramo(){
+  if(!ctlOn('controlIncidencias')) return 60;
+  const v = CTL.tramoMargenMin, n = Number(v);
+  return (v === undefined || v === '' || isNaN(n) || n < 0) ? 60 : n;
+}
+/* El formulario de la incidencia dentro de «¿Problemas para marcar?» (solo con controlIncidencias) */
+function formIncidencia(emp, pideFoto){
+  const cuenta = textoTopeIncidencias(emp);
+  return '<div style="font-size:13px;line-height:1.45;margin:4px 0 10px">Registra tu llegada: queda la hora de ahora ('+hhmm(new Date())+') '+
+      'y RR.HH. la revisa.</div>'+
+    '<label for="ayMot" style="font-size:13px;font-weight:700;display:block">¿Qué pasa?</label>'+
+    '<select id="ayMot" class="sel" style="width:100%;margin:4px 0 10px"><option value="">Elige una opción</option>'+
+      INC_MOTIVOS_APP.map(([k,t])=>'<option value="'+k+'">'+esc(t)+'</option>').join('')+'</select>'+
+    (pideFoto ? '<label for="ayFoto" style="font-size:13px;font-weight:700;display:block">Foto del lugar o de la pantalla con el error</label>'+
+      '<input type="file" id="ayFoto" accept="image/*" capture="environment" style="display:block;margin:4px 0 6px;width:100%">'+
+      '<div id="ayPrev" style="font-size:12px;color:var(--muted)"></div>'+
+      '<div style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:6px 0 10px">'+esc(AVISO_FOTO)+'</div>' : '')+
+    (cuenta ? '<div id="ayCuenta" style="font-size:13px;line-height:1.45;margin:0 0 10px">'+cuenta+'</div>' : '');
+}
+/* Lee y achica la foto elegida; muestra la miniatura. Devuelve {data, meta} o null. */
+async function leerFotoIncidencia(input, prev){
+  const f = input.files && input.files[0];
+  if(!f){ prev.innerHTML = ''; return null; }
+  prev.textContent = 'Preparando la foto…';
+  try{
+    const data = await fotoEvidencia(f);
+    prev.innerHTML = '<img alt="Tu foto" src="'+data+'" style="max-width:120px;max-height:120px;border-radius:8px;display:block;margin:4px 0">'+
+      'Lista: '+Math.round(data.length * 3 / 4 / 1024)+' KB. Se envía después de registrar tu llegada.';
+    return {data, meta:{tam: data.length, tomada: Number(f.lastModified) || 0}};
+  }catch(e){
+    prev.textContent = 'No se pudo leer esa foto. Prueba de nuevo o sigue sin foto.';
+    input.value = '';
+    return null;
+  }
+}
+
 function puedeRegistrarLlegada(emp){
   const hoy = hoyISO();
   return hayServidor() && !CFG.modoRecepcion && !jornadaDe(emp.id, hoy).entrada && !llegadaRegistrada(emp.id, hoy);
@@ -6731,6 +6880,9 @@ function puedeRegistrarLlegada(emp){
 
 function ayudaMarcar(emp){
   const items = diagnosticoMarcaje(emp);
+  // Etapa 5: con el control de incidencias, motivo, foto y contador (apagado, como siempre)
+  const inc = ctlOn('controlIncidencias'), pideFoto = inc && evidenciaExigida('NO_PUDE_MARCAR');
+  let foto = null;
   const problemas = items.filter(x=>!x.ok);
   const sop = numeroWhatsApp(CFG.whatsappSoporte);
   const texto = 'Hola, soy '+emp.nombre+'. Tengo problemas para marcar mi asistencia.\n\n'+
@@ -6753,8 +6905,9 @@ function ayudaMarcar(emp){
     (puedeRegistrarLlegada(emp)
       ? '<div style="margin-top:14px;padding:12px;border-radius:14px;background:var(--surface-2)">'+
           '<b>¿Ya estás en el trabajo y no puedes marcar?</b>'+
+          (inc ? formIncidencia(emp, pideFoto) :
           '<div style="font-size:13px;line-height:1.45;margin:4px 0 10px">Registra tu llegada: queda la hora de ahora, '+
-          'tu jefe o Administración la aprueban y ya puedes marcar tu salida normalmente.</div>'+
+          'tu jefe o Administración la aprueban y ya puedes marcar tu salida normalmente.</div>')+
           '<button class="btn" id="ayLlegada" style="width:100%">Registrar mi llegada ahora</button></div>'
       : '')+
     (sop
@@ -6767,9 +6920,15 @@ function ayudaMarcar(emp){
   document.body.appendChild(m);
   m.querySelector('#ayX').onclick = ()=>m.remove();
   const bl = m.querySelector('#ayLlegada');
+  const inFoto = m.querySelector('#ayFoto');
+  if(inFoto) inFoto.onchange = async ()=>{ bl.disabled = true; try{ foto = await leerFotoIncidencia(inFoto, m.querySelector('#ayPrev')); } finally { bl.disabled = false; } };
   if(bl) bl.onclick = ()=>{
+    const mot = inc ? m.querySelector('#ayMot').value : '';
+    if(inc && !mot){ avisoBoton(bl, 'Elige qué pasa en «¿Qué pasa?».', true); m.querySelector('#ayMot').focus(); return; }
+    if(pideFoto && !foto && !confirm('Sin foto, RR.HH. verá tu llegada sin evidencia.\n\n¿Registrarla igual?')) return;
     if(!confirm('Se registrará tu llegada con la hora de ahora ('+hhmm(new Date())+').\n\n¿Continuar?')) return;
-    const motivo = 'No pude marcar: '+items.filter(x=>!x.ok).map(x=>x.titulo+' ('+x.detalle+')').join('; ');
+    const motTxt = inc ? (INC_MOTIVOS_APP.find(x=>x[0]===mot)||['',''])[1] : '';
+    const motivo = (inc ? 'No pude marcar ('+motTxt+'): ' : 'No pude marcar: ')+items.filter(x=>!x.ok).map(x=>x.titulo+' ('+x.detalle+')').join('; ');
     conBoton(bl, 'Registrando…', async ()=>{
       // No se bloquea: queda constancia de desde qué celular se pidió, y el servidor
       // marca ALERTA para Administración si no es el vinculado de esta persona.
@@ -6778,11 +6937,15 @@ function ayudaMarcar(emp){
                                       deviceId: idDispositivo(), equipo: infoEquipo(), gpsEstado: GEO.estado || '',
                                       dist: GEO.dist==null ? '' : GEO.dist, precision: GEO.precision==null ? '' : GEO.precision,
                                       lat: GEO.lat==null ? '' : GEO.lat, lng: GEO.lng==null ? '' : GEO.lng,
-                                      sedeNombre: GEO.sedeNombre || ''}, {timeout:30000});
+                                      sedeNombre: GEO.sedeNombre || '', ...(inc ? {incidenciaMotivo: mot} : {})}, {timeout:30000});
       if(!r || !r.ok) return rechazo(r, 'No se pudo registrar tu llegada.');
       if(r.permiso) PERMISOS = PERMISOS.filter(p=>p.id!==r.permiso.id).concat([r.permiso]);
+      // Etapa 4: la foto va aparte, después; el pedido ya quedó y no depende de ella
+      const conFoto = !!(foto && r.permiso && r.permiso.pideEvidencia);
+      if(conFoto) encolarEvidencia({id: r.permiso.id, ident: emp.dni || emp.tel || emp.email || emp.id, deviceId: idDispositivo(),
+                                    foto: foto.data, meta: foto.meta, hasta: Date.now() + (Number(CTL.evidenciaPlazoH) > 0 ? Number(CTL.evidenciaPlazoH) : 24) * 3600000});
       // Con el control de incidencias, el servidor dice si la llegada cuenta ya o espera aprobación previa
-      m.remove(); toast(r.aviso || 'Llegada registrada. Al irte, marca tu salida.', r.aviso ? 7000 : 0); renderMark();
+      m.remove(); toast((r.aviso || 'Llegada registrada. Al irte, marca tu salida.') + (conFoto ? ' Tu foto se envía aparte.' : ''), r.aviso || conFoto ? 7000 : 0); renderMark();
     });
   };
   const r = m.querySelector('[data-ay="retry"]'), h = m.querySelector('[data-ay="help"]');
@@ -6809,6 +6972,10 @@ function pintarPermiso(emp){
          (p.fecha>hoyISO() || !jornadaDe(emp.id, p.fecha).entrada)
           ? '<br><span style="font-size:12.5px"><b>Marca tu entrada desde donde estés</b>, a partir de las '+esc(desdeGestion(p.hora))+'.</span>' : '')+
         (p.comentario ? '<br><span style="font-size:12.5px">'+esc(p.comentario)+'</span>' : '')+
+        (p.incidencia && ctlOn('controlIncidencias') && (p.tieneEvidencia || evidenciaPendiente(p.id))
+          ? '<br><span style="font-size:12.5px">📷 '+(p.tieneEvidencia ? 'Foto enviada' : 'Foto por enviar: sale sola cuando haya señal')+'</span>' : '')+
+        (p.requierePrevia && p.estado==='PENDIENTE' && ctlOn('controlIncidencias')
+          ? '<br><span style="font-size:12.5px">Espera aprobación de RR.HH. para contar.</span>' : '')+
       '</div>';
     }).join('')+
     '<button class="btn btn-line" id="btnMisMarcas" style="width:100%;margin-bottom:8px">📋 Ver mis marcas del mes</button>'+
@@ -7315,7 +7482,7 @@ function pintarBoton(emp){
       hint.textContent='Hasta mañana, '+nom.charAt(0).toUpperCase()+nom.slice(1);
       return;
     }
-    if(toMin(hhmm()) < toMin(sig.entrada) - 60){
+    if(toMin(hhmm()) < toMin(sig.entrada) - margenTramo()){
       btn.disabled = true; btn.className='markbtn mb-done';
       if(icn) icn.innerHTML = ico('check');
       lab.textContent='TRAMO TERMINADO';
@@ -8910,7 +9077,7 @@ function boot(){
   // Con servidor: traer padrón y reglas al vuelo, y reintentar lo que quedó en cola.
   // No bloquea la pantalla: si el servidor tarda o falla, se marca igual con lo local.
   if(hayServidor()){
-    enviarCola();
+    enviarCola(); enviarEvidencias();
     sincronizarArranque()
       .then(ok=>{
         if(!ok) return;
@@ -11413,7 +11580,7 @@ function tabPermisos(b){
   const todosRes = PERMISOS.filter(p=>p.estado!=='PENDIENTE');
   const meses = Array.from(new Set(todosRes.map(p=>String(p.fecha).slice(0,7)))).sort().reverse();
   const resueltos = agruparPermisos(todosRes.filter(p=>
-      (!f.tipo   || tipoReal(p).id===f.tipo) &&
+      (!f.tipo   || tipoReal(p).id===f.tipo || (f.tipo==='INCIDENCIAS' && !!p.incidencia)) &&
       (!f.estado || p.estado===f.estado) &&
       (!f.mes    || String(p.fecha).slice(0,7)===f.mes) &&
       (!f.por    || quienResolvio(p)===f.por) &&
@@ -11456,9 +11623,9 @@ function tabPermisos(b){
         (p.resueltoPor ? '<div style="font-size:11px;color:var(--muted)">'+esc(p.resueltoPor)+'</div>' : '')+
         (p.vistoJefePor && p.estado==='PENDIENTE' ? '<div style="font-size:11px;color:var(--muted)">Visto: '+esc(p.vistoJefePor)+'</div>' : '')+'</td>'+
       '<td class="'+(p.comentario?'tc-wide':'tc-hide')+'" data-l="Comentario" style="white-space:normal">'+esc(p.comentario||'')+'</td>'+
-      (!puedeResolverPermisos() || (soloVista() && !conBotones && !botonMemo(p)) ? '<td class="tc-hide"></td>'
+      (!puedeResolverPermisos() || (soloVista() && !conBotones && !botonMemo(p) && !botonFoto(p)) ? '<td class="tc-hide"></td>'
         : '<td class="tc-wide"><div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">'+
-            botonMemo(p)+
+            botonMemo(p)+botonFoto(p)+
             (conBotones
               ? '<button class="btn btn-sm" data-ok="'+ids+'">Aprobar</button>'+
                 '<button class="btn btn-sm btn-line" data-no="'+ids+'" style="color:var(--danger);border-color:var(--danger)">Rechazar</button>'
@@ -11501,6 +11668,7 @@ function tabPermisos(b){
     '<div class="filters" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">'+
       '<div>'+lbl('Buscar')+'<input class="sel" id="fpT" placeholder="Nombre o motivo" value="'+esc(f.texto)+'"></div>'+
       '<div>'+lbl('Tipo')+'<select class="sel" id="fpTi">'+opt('','Todos',f.tipo)+
+        (ctlOn('controlIncidencias') ? opt('INCIDENCIAS','Incidencias (todas)',f.tipo) : '')+
         tiposEnPanel().map(t=>opt(t.id,t.nombre,f.tipo)).join('')+'</select></div>'+
       '<div>'+lbl('Estado')+'<select class="sel" id="fpE">'+opt('','Todos',f.estado)+
         opt('APROBADO','Aprobados',f.estado)+opt('RECHAZADO','Rechazados',f.estado)+'</select></div>'+
@@ -11533,6 +11701,7 @@ function tabPermisos(b){
   Array.from(b.querySelectorAll('[data-no]')).forEach(x=>x.onclick=()=>resolverPermiso(ids(x.dataset.no),'RECHAZADO'));
   Array.from(b.querySelectorAll('[data-delp]')).forEach(x=>x.onclick=()=>borrarSolicitud(ids(x.dataset.delp), x));
   Array.from(b.querySelectorAll('[data-memo]')).forEach(x=>x.onclick=()=>memorandumEntregado(x.dataset.memo, x));
+  Array.from(b.querySelectorAll('[data-evid]')).forEach(x=>x.onclick=()=>verEvidencia(x.dataset.evid, x));
 
   // Selección múltiple
   const marcados = ()=>Array.from(b.querySelectorAll('.pSel:checked')).reduce((a,c)=>a.concat(ids(c.value)), []);
@@ -11590,7 +11759,38 @@ function etiquetasIncidencia(p){
   if(p.memorandum==='CORRESPONDE') t.push('<span class="tag tag-bad">CORRESPONDE MEMORÁNDUM</span>');
   else if(p.memorandum==='ENTREGADO') t.push('<span class="tag tag-ok">MEMORÁNDUM ENTREGADO</span>');
   else if(p.memorandum==='NO_APLICA') t.push('<span class="tag tag-neutral" title="No está en planilla">MEMORÁNDUM NO APLICA</span>');
+  // Etapa 4: la foto. Pasado el plazo sin foto, «sin evidencia» (el pedido vale igual)
+  if(p.tieneEvidencia) t.push('<span class="tag tag-ok">CON FOTO</span>');
+  else if(p.evidenciaBorrada) t.push('<span class="tag tag-neutral" title="Se guardan '+esc(CTL.evidenciaDias||90)+' días">FOTO BORRADA</span>');
+  else if(p.pedidoEl){
+    const h = Number(CTL.evidenciaPlazoH) > 0 ? Number(CTL.evidenciaPlazoH) : 24;
+    const vence = new Date(p.pedidoEl.replace(' ', 'T')+':00-05:00').getTime() + h * 3600000;
+    t.push(Date.now() > vence ? '<span class="tag tag-bad" title="La foto no llegó en '+h+' h">SIN EVIDENCIA</span>'
+                              : '<span class="tag tag-neutral" title="El celular la envía sola cuando tiene señal">FOTO EN CAMINO</span>');
+  }
   return t.length ? '<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px">'+t.join('')+'</div>' : '';
+}
+/* Etapa 4: la foto de la incidencia, solo para quien el servidor deja verla (MEMO.veEvidencia) */
+function botonFoto(p){
+  return p.tieneEvidencia && ctlOn('controlIncidencias') && !!MEMO && MEMO.veEvidencia
+    ? '<button class="btn btn-sm btn-line" data-evid="'+esc(p.id)+'">'+ico('clip')+' Ver foto</button>' : '';
+}
+function verEvidencia(id, bt){
+  const p = PERMISOS.find(x=>x.id===id) || {};
+  conBoton(bt, 'Abriendo…', async ()=>{
+    const r = await api('verevidencia', {id}, {timeout:45000});
+    if(!r || !r.ok) return rechazo(r, 'No se pudo abrir la foto.');
+    const m = document.createElement('div'); m.className = 'modal';
+    m.innerHTML = '<div class="box" style="max-height:92vh;overflow:auto"><h2>Foto de '+esc(p.nombre||'')+'</h2>'+
+      '<p style="font-size:13px;color:var(--muted);margin:0 0 8px">'+esc(fechaCorta(p.fecha||''))+' · enviada '+esc(r.el||'')+'</p>'+
+      '<img alt="Foto de la incidencia" style="width:100%;border-radius:12px;display:block" src="'+esc(r.foto)+'">'+
+      (r.meta ? '<p style="font-size:12.5px;margin:8px 0 0;'+(/FOTO VIEJA/.test(r.meta)?'color:var(--warn-text);font-weight:700':'color:var(--muted)')+'">'+esc(r.meta)+'</p>' : '')+
+      '<p style="font-size:11.5px;color:var(--muted);margin:8px 0 0;line-height:1.45">Es un dato personal: no la descargues ni la reenvíes. '+
+        'Queda anotado que la abriste.</p>'+
+      '<button class="btn btn-line" style="width:100%;margin-top:12px">Cerrar</button></div>';
+    document.body.appendChild(m);
+    m.querySelector('button').onclick = ()=>m.remove();
+  }, {clave:'evid-'+id, lee:true});
 }
 /* Solo a quien el servidor dejaría (manualUsuarios o, sin lista, administración) y nunca sobre lo propio */
 function botonMemo(p){
@@ -12874,7 +13074,7 @@ function listaUsuariosCtl(txt){
    vive en un campo oculto con el MISMO formato de siempre (lista separada por comas; en la copia, en orden
    y la primera es la destinataria), así guardar y el servidor no cambian. Sin la lista de usuarios (no se
    pudo traer) queda el campo de texto de antes. */
-const LISTAS_USUARIOS = ['manualUsuarios','casaAprobadores','aprobadoresSuplentes','llaveAprobadores','gestionAprobadores','copiaSolicitudes'];
+const LISTAS_USUARIOS = ['manualUsuarios','casaAprobadores','aprobadoresSuplentes','llaveAprobadores','gestionAprobadores','copiaSolicitudes','evidenciaLectores'];
 const CORREO_OK = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 function listaSel(k, txt){
   if(k !== 'copiaSolicitudes') return listaUsuariosCtl(txt);
@@ -13115,6 +13315,19 @@ async function tabControles(b){
           'Más lejos que eso, y sin que la sede quepa en el margen de error de la lectura, va a aprobación previa.')+
       '<div class="frow"><div><label>Cuenta desde</label><input id="ctl_incidenciasDesde" data-opt="incidenciasDesde" type="date" value="'+esc(v('incidenciasDesde'))+'">'+
         ayuda('Se llena sola al encender. Lo anterior a esta fecha no gasta del tope.')+'</div></div>'+
+      num('tramoMargenMin', 'Minutos antes del siguiente tramo en que ya se puede marcar', '60',
+          'Jornada partida: quien llega antes de su segundo tramo puede marcar su entrada desde ese margen. Vacío: 60, como siempre.')+
+      '<p class="hint" style="margin-top:18px">Foto de la incidencia. Después de registrar el pedido, el celular pide una foto del lugar o de la '+
+        'pantalla con el error y la envía aparte: si no sale, el pedido vale igual y la foto se reintenta sola. Se guarda en una carpeta privada '+
+        'de Drive, nunca va por correo y solo se ve desde aquí, con «Ver foto».</p>'+
+      (()=>{ const sel = (v('evidenciaExigida')||EVID_CODIGOS_DEF).split(/[,;|\s]+/).map(x=>x.trim().toUpperCase());
+        return '<div class="frow"><div><label>Qué pide foto</label><div style="display:flex;flex-wrap:wrap;gap:6px 16px">'+
+          EVID_CODIGOS.map(([k,t])=>'<label style="display:flex;gap:6px;align-items:center;font-weight:500;margin:0">'+
+            '<input type="checkbox" class="ctlEvidCod" value="'+k+'"'+(sel.indexOf(k)>=0?' checked':'')+'> '+esc(t)+'</label>').join('')+
+          '</div>'+ayuda('Sin ninguna marcada, la app no pide foto.')+'</div></div>'; })()+
+      num('evidenciaPlazoH', 'Horas para que llegue la foto', '24', 'Pasado ese plazo la foto ya no se recibe y el pedido queda «sin evidencia».')+
+      num('evidenciaDias', 'Días que se guarda la foto', '90', 'Después va a la papelera de Drive. No se borran las de pedidos pendientes ni las de un memorándum.')+
+      txt('evidenciaLectores', 'Quiénes ven las fotos', 'barbara', 'Separados por coma. Vacío: quienes aprueban trabajo desde casa y quienes cargan marcas manuales. Administración siempre.')+
       '<p class="hint" style="margin-top:18px">Olvidos de salida. Cada «Olvidé marcar mi salida» se cuenta por día: pedirlo varias veces '+
         'el mismo día cuenta uno, y uno rechazado también cuenta. Pasado este tope la solicitud se registra igual y queda marcada '+
         '<b>corresponde memorándum</b> (o <b>no aplica</b> si la persona no está en planilla), con un correo aparte a quien carga las '+
@@ -13169,7 +13382,7 @@ async function tabControles(b){
     CLAVES_CTL.forEach(k=>{ val[k] = ''; });
     b.querySelectorAll('[data-ctl]').forEach(s=>{ val[s.dataset.ctl] = s.value==='1' ? 'true' : ''; });
     b.querySelectorAll('[data-opt]').forEach(i=>{ val[i.dataset.opt] = String(i.value||'').trim(); });
-    ['manualUsuarios','casaAprobadores','aprobadoresSuplentes','llaveAprobadores','gestionAprobadores'].forEach(k=>{ val[k] = listaUsuariosCtl(val[k]).join(','); });
+    ['manualUsuarios','casaAprobadores','aprobadoresSuplentes','llaveAprobadores','gestionAprobadores','evidenciaLectores'].forEach(k=>{ val[k] = listaUsuariosCtl(val[k]).join(','); });
     val.llaveModo = llaveNorm(val.llaveModo) === 'apagado' ? '' : llaveNorm(val.llaveModo);
     if(val.llaveModo==='obligatorio' && llaveNorm(CTL.llaveModo)!=='obligatorio' && !confirm(
          'Huella obligatoria: desde ahora toda marca sin huella verificada queda POR REVISAR, y una firma que no corresponde se rechaza.\n\n'+
@@ -13183,6 +13396,11 @@ async function tabControles(b){
       const marc = tiposCopia.filter(c=>c.checked).map(c=>c.value);
       if(!marc.length && copiaLista.length) return err('Marca al menos una solicitud que lleve copia, o vacía la lista de quiénes la reciben.');
       val.copiaTipos = marc.join(',') === COPIA_TIPOS_DEF ? '' : marc.join(',');
+    }
+    const evidCods = Array.from(b.querySelectorAll('.ctlEvidCod'));
+    if(evidCods.length){
+      const marc = evidCods.filter(c=>c.checked).map(c=>c.value);
+      val.evidenciaExigida = marc.join(',') === EVID_CODIGOS_DEF ? '' : (marc.length ? marc.join(',') : 'NINGUNA');
     }
     const topeCods = Array.from(b.querySelectorAll('.ctlTopeCod'));
     if(topeCods.length){
@@ -13200,7 +13418,9 @@ async function tabControles(b){
     for(const [k, nombre, max] of [['casaHorasAnticipacion','Horas de anticipación',720],['casaDiasAnticipacion','Días hábiles de anticipación',30],['casaTopeMes','Tope de días desde casa',31],
                                    ['diferidoHorasMax','Horas de retraso',720],['diferidoMinRevisar','Minutos de retraso',240],
                                    ['incidenciaTopeMes','Incidencias sin aprobación previa',31],['incidenciaDistMax','Metros de la sede',50000],
-                                   ['olvidoSalidaTope','Olvidos de salida sin consecuencia',31]]){
+                                   ['olvidoSalidaTope','Olvidos de salida sin consecuencia',31],
+                                   ['evidenciaPlazoH','Horas para que llegue la foto',168],['evidenciaDias','Días que se guarda la foto',365],
+                                   ['tramoMargenMin','Minutos antes del siguiente tramo',240]]){
       if(val[k]==='') continue;
       if(!/^\d+$/.test(val[k]) || +val[k] > max) return err(esc(nombre)+': escribe un número entero entre 0 y '+max+'.');
     }
@@ -13211,7 +13431,7 @@ async function tabControles(b){
     if(malos.length) return err('Correo no válido: '+esc(malos.join(', '))+'.');
     if(us){
       const existen = new Set(us.map(u=>u.usuario));
-      const nombrados = listaUsuariosCtl([val.manualUsuarios, val.casaAprobadores, val.aprobadoresSuplentes, val.llaveAprobadores, val.gestionAprobadores].join(','))
+      const nombrados = listaUsuariosCtl([val.manualUsuarios, val.casaAprobadores, val.aprobadoresSuplentes, val.llaveAprobadores, val.gestionAprobadores, val.evidenciaLectores].join(','))
         .concat(copiaLista.filter(x=>x.indexOf('@')<0));
       const noExisten = nombrados.filter(u=>!existen.has(u));
       if(noExisten.length) return err('Estos usuarios no existen: <b>'+esc(noExisten.join(', '))+'</b>. '+

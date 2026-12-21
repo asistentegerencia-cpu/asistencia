@@ -1117,6 +1117,8 @@ function arranque(rol, p) {
   if (rol && incidenciasActivas(cfg)) {
     var yo = quienPide(p || {});
     r.memo = { registra: registraMemorandum(cfg, yo), empId: yo && yo.empId ? String(yo.empId) : '' };
+    // Etapa 4: si puede abrir las fotos (el panel esconde «Ver foto» a quien el servidor rechazaría)
+    r.memo.veEvidencia = puedeVerEvidencia(cfg, yo);
   }
   // El jefe de área recibe lo mismo, pero solo de la gente de sus áreas
   if (rol === 'area') {
@@ -3620,7 +3622,8 @@ function marcar(p, kio) {
         if (tipo === 'ENTRADA' && String(ult.tipo) === 'SALIDA') {
           var tramoSig = segmentoEn(prog, emp.id, fecha, hora, true);
           // Administración, que carga con su clave, puede registrar el otro tramo aunque no esté programado
-          permitido = manualAdmin || !!(tramoSig && aMin(tramoSig.entrada) >= aMin(horaTexto(ult.hora)) - 60);
+          permitido = manualAdmin || !!(tramoSig && aMin(tramoSig.entrada) >= aMin(horaTexto(ult.hora)) - 60) ||
+                      tramoEnMargen_(cfg, prog, emp.id, fecha, horaTexto(ult.hora), hora);
         }
         if (tipo === 'SALIDA' && String(ult.tipo) === 'ENTRADA') permitido = true;
       }
@@ -7695,6 +7698,16 @@ function kioscoBorrarFotos() {
                               manualUsuarios (siempre, además, administración)
      evidenciaDias      90    días que se guarda la foto
    ══════════════════════════════════════════════════════════════ */
+
+/* Etapa 5 (controlIncidencias): un tramo publicado que empieza después de la última salida y a
+   esta hora ya está dentro de tramoMargenMin (60). Apagado: false, la regla de siempre. */
+function tramoEnMargen_(cfg, prog, empId, fecha, ultHora, hora) {
+  if (!incidenciasActivas(cfg)) return false;
+  var margen = numeroCfg(cfg, 'tramoMargenMin', 60, false), m = aMin(hora), u = aMin(ultHora);
+  return segmentosDe(prog, empId, fecha).some(function (s) {
+    return s.estado !== 'BORRADOR' && aMin(s.entrada) > u && m >= aMin(s.entrada) - margen && m < aMin(s.salida);
+  });
+}
 
 var EVID_MAX_B64 = 409600;            // caracteres en base64 (~300 KB); el celular manda 80 a 150 KB
 var EVID_MIN_VIEJA = 10;              // minutos: más vieja que eso al enviarse, «foto vieja»
