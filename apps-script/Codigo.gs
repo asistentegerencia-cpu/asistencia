@@ -282,7 +282,8 @@ function enrutar(p) {
     // se publicaron como 27. 28 y 29 ya se usaron en el servidor de prueba.
     // 31: permiso «Gestión externa» (controlGestion, apagado de fábrica).
     // 32: 'resolver' acepta varios días de una vez (ids). Con un solo id, igual que antes.
-    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 34, ultimoCalentar: ultimoCalentar(),
+    // 35: incidencias con evidencia, etapas 4 a 7 (evidencia, B4/B7, B5 y consola) y aviso de casa en horas.
+    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 35, ultimoCalentar: ultimoCalentar(),
                                  hora: ahoraISO().hora, fecha: ahoraISO().fecha };
     case 'arranque':    rol = rolDe(p);
                         return arranque(rol === 'servicio' ? '' : rol, p);
@@ -5237,7 +5238,7 @@ var TEXTO_REVISION = {
   LLAVE_REVOCADA: 'marcó con una huella que Administración ya retiró',
   KIOSCO_SIN_FOTO: 'el equipo de recepción no pudo tomar la foto',
   KIOSCO_FOTO_FALLO: 'la foto del equipo de recepción no se pudo guardar',
-  KIOSCO_FOTO_OSCURA: 'la foto salió oscura o tapada',
+  KIOSCO_FOTO_OSCURA: 'la foto de recepción salió tapada o sin una cara a la vista',
   KIOSCO_DIFERIDO: 'entrada desde el celular enviada con retraso, cuando tocaba el equipo de recepción'
 };
 
