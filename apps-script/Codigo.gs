@@ -1535,6 +1535,7 @@ function leerPermisosDeHoja() {
       if (f.evidencia) { if (/^'?papelera/.test(String(f.evidencia))) o.evidenciaBorrada = true; else o.tieneEvidencia = true; }
       else if (Object.prototype.toString.call(f.ts_servidor) === '[object Date]') {
         o.pedidoEl = Utilities.formatDate(f.ts_servidor, TZ, 'yyyy-MM-dd HH:mm');
+        if (GESTION_FOTO_DESPUES && o.porMarcar) o.fotoHasta = o.fecha + ' 23:59';      // pedida antes de su hora (limiteFoto_)
       }
     }
     if (f.memorandum) o.memorandum = String(f.memorandum).split(' ')[0];
@@ -1570,6 +1571,9 @@ function pedirPermiso(p) {
   var fecha = fechaTexto(p.fecha || '');
   var hoy = ahoraISO().fecha;
   if (!fecha) return { ok: false, error: 'Indica la fecha del permiso.' };
+  // El mismo pedido otra vez, porque a la app no le llegó la respuesta: se le devuelve el suyo, con su foto por enviar
+  var otraVez = reintentoDePedido_(emp, tipo, fecha, p);
+  if (otraVez) return otraVez;
   // Los permisos se piden antes o el mismo día. La excepción es JORNADA, que es
   // justamente para el día que ya pasó y no se marcó: sirve para regularizarlo
   // sin que administración tenga que cargarlo a mano. Se limita a una semana para
@@ -1713,6 +1717,9 @@ function pedirPermiso(p) {
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
+    // Los dos intentos pueden venir casi juntos: el primero acaba de escribir mientras este esperaba el candado
+    otraVez = reintentoDePedido_(emp, tipo, fecha, p);
+    if (otraVez) return otraVez;
     // Una sola solicitud viva por persona, día y tipo: si no, se acumulan
     // duplicados de quien toca el botón dos veces y administración no sabe cuál resolver.
     // (Incidencias: con la hoja recién leída. La memoria se leyó antes del candado
@@ -1749,6 +1756,9 @@ function pedirPermiso(p) {
     var envCopia = conCopia ? envioCopia(plan) : null;
     var id = 'P' + new Date().getTime() + Math.floor(Math.random() * 900 + 100);
     var colsConst = conConstancia ? { requiere_motivo: 'CONSTANCIA', dispositivo: String(p.deviceId || '').slice(0, 60) } : {};
+    var pideFoto = conConstancia || !!(inc && inc.pideFoto);
+    // El identificador de este pedido (al azar, lo pone la app) espera en evidencia_meta hasta que llegue la foto
+    if (pideFoto && pidPedido_(p)) colsConst.evidencia_meta = 'pedido:' + pidPedido_(p);
     anexar(h, HOJA.per, COLS.per, mezclar(mezclar(colsDeInc, colsConst), {
       // En una gestión, el momento del pedido decide si se adelantó (gestionAdelantada)
       ts_servidor: gestion ? gestion.pedida : new Date(), id: id, emp_id: emp.id, nombre: emp.nombre, tipo: tipo,
@@ -1756,7 +1766,8 @@ function pedirPermiso(p) {
       hora_fin: "'" + horaTexto(p.horaFin || ''), motivo: motivo,
       estado: 'PENDIENTE', resuelto_por: '', resuelto_el: '', comentario: '',
       adjunto: adjuntoUrl, visto_jefe: '', visto_jefe_por: '', visto_jefe_el: '',
-      constancia_celular: constancia || '',
+      // Con foto, también la emergencia en casa anota si el celular es el vinculado de la persona
+      constancia_celular: constancia || (inc && inc.pideFoto ? constanciaCelular(emp, p) : ''),
       sin_aviso: casa ? (casa.sinAviso ? 'SI' : 'NO') : '', dias_aviso: casa ? casa.dias : '',
       copias: envCopia ? envCopia.texto : ''
     }));
@@ -1866,6 +1877,46 @@ function pedirPermiso(p) {
     lock.releaseLock();
     correos.forEach(function (enviar) { try { enviar(); } catch (e) { } });
   }
+}
+
+/* Identificador al azar del pedido, puesto por la app (sin adivinarlo no sirve de nada), o ''. */
+function pidPedido_(p) { var v = String(p.pid || ''); return /^[A-Za-z0-9]{20,64}$/.test(v) ? v : ''; }
+
+/**
+ * El celular repite un pedido con foto porque no le llegó la primera respuesta: se le devuelve el que ya
+ * se registró, para que suba la foto. Solo si coinciden la persona, el tipo, el día, el celular y el
+ * identificador al azar que puso la app; con cualquier otra cosa, null y siguen las reglas de siempre.
+ */
+function reintentoDePedido_(emp, tipo, fecha, p) {
+  var pid = pidPedido_(p), dev = String(p.deviceId || '');
+  if (!pid || !dev) return null;
+  var h = hoja(HOJA.per, COLS.per), ultima = h.getLastRow();
+  if (ultima < 2) return null;
+  var datos = h.getRange(1, 1, ultima, anchoSeguro(h, 1)).getValues();
+  var cab = datos[0].map(function (c) { return String(c == null ? '' : c).trim(); });
+  var c = function (k, i) { var j = cab.indexOf(k); return j < 0 ? '' : datos[i][j]; };
+  for (var i = datos.length - 1; i >= 1; i--) {
+    if (String(c('evidencia_meta', i)) !== 'pedido:' + pid || String(c('emp_id', i)) !== String(emp.id) ||
+        String(c('tipo', i)) !== tipo || fechaTexto(c('fecha', i)) !== fecha || !mismoCelular_(c('dispositivo', i), dev)) continue;
+    var id = String(c('id', i));
+    var x = leerPermisosDeHoja().filter(function (q) { return String(q.id) === id; })[0];
+    if (!x) return null;
+    x = sinConstancia(x);
+    x.pideEvidencia = true;
+    return { ok: true, duplicado: true, reintento: true, permiso: x,
+             aviso: tipo === 'ENTRADA_FALLIDA'
+               ? 'Tu llegada quedó registrada' + (x.hora ? ' a las ' + x.hora : '') + '.' + (x.requierePrevia ? ' RR.HH. tiene que aprobarla para que cuente.' : '')
+               : tipo === 'CASA'
+               ? 'Tu pedido quedó registrado.' + (x.requierePrevia ? ' RR.HH. tiene que aprobarlo antes de que marques desde casa.' : '')
+               : 'Tu solicitud quedó registrada.' };
+  }
+  return null;
+}
+
+/* ¿El celular escrito en la hoja es ese? (la celda puede llevar delante el apóstrofo de texto) */
+function mismoCelular_(celda, dev) {
+  var limpio = function (v) { return String(v == null ? '' : v).replace(/^'/, ''); };
+  return !!dev && limpio(celda) === limpio(String(dev));
 }
 
 /** Copia del permiso sin la constancia del celular: es para Administración, no para el celular. */
@@ -4435,6 +4486,19 @@ var GESTION_MARGEN_MIN = 60;
 /* ¿La gestión pide la foto de la constancia? Solo con controlGestion y gestionFoto = OBLIGATORIA. */
 function gestionFotoObligatoria(cfg) {
   return controlActivo(cfg, 'controlGestion') && String((cfg && cfg.gestionFoto) || '').trim().toUpperCase() === 'OBLIGATORIA';
+}
+
+/* REGLA POR CONFIRMAR (21/12/2026): si la gestión se pidió ANTES de su hora, la foto no se exige al pedirla y se recibe
+   hasta el final del día de la gestión; si la hora ya pasó, la app la exige al pedirla y rige evidenciaPlazoH.
+   Para volver a exigirla siempre al pedirla: false aquí y en GESTION_FOTO_DESPUES de index.html. */
+var GESTION_FOTO_DESPUES = true;
+
+/* Hasta cuándo se recibe la foto de esa fila: un Date, o null si la fila no dice cuándo se pidió. */
+function limiteFoto_(f, plazoH) {
+  var ts = f.ts_servidor, fecha = fechaTexto(f.fecha);
+  if (Object.prototype.toString.call(ts) !== '[object Date]' || isNaN(ts.getTime())) return null;
+  if (GESTION_FOTO_DESPUES && pideConstanciaFila_(f) && gestionAdelantada(ts, fecha, horaTexto(f.hora))) return new Date(fecha + 'T23:59:59-05:00');
+  return new Date(ts.getTime() + plazoH * 3600000);
 }
 
 /* ¿Esa fila de Permisos es una gestión que pidió constancia? */
@@ -8008,14 +8072,16 @@ function evidenciaSubir(p) {
   if (!esConstancia && !pidioFotoFila_(x.f) && (!codigo || !evidenciaActiva(cfg) || evidenciaExigidaCfg(cfg).indexOf(codigo) < 0)) {
     return { ok: false, motivo: 'evidencia_no_aplica', error: 'Esa solicitud no lleva foto.' };
   }
-  if (!dev || String(x.f.dispositivo || '') !== dev) {
+  if (!mismoCelular_(x.f.dispositivo, dev)) {
     return { ok: false, motivo: 'evidencia_ajena', error: 'La foto se envía desde el mismo celular con el que hiciste el pedido.' };
   }
   if (x.f.evidencia) return { ok: true, duplicado: true, id: id };
-  var ahora = new Date(), ts = x.f.ts_servidor, plazo = evidenciaPlazoHCfg(cfg);
-  if (Object.prototype.toString.call(ts) === '[object Date]' && ahora.getTime() - ts.getTime() > plazo * 3600000) {
+  var ahora = new Date(), plazo = evidenciaPlazoHCfg(cfg), limite = limiteFoto_(x.f, plazo);
+  if (limite && ahora.getTime() > limite.getTime()) {
     return { ok: false, motivo: 'evidencia_fuera_de_plazo',
-             error: 'Pasaron más de ' + plazo + ' horas desde el pedido: la foto ya no se recibe. RR.HH. ve tu pedido sin foto.' };
+             error: esConstancia && GESTION_FOTO_DESPUES && limite.getTime() !== x.f.ts_servidor.getTime() + plazo * 3600000
+               ? 'La constancia se recibía hasta el final del día de la gestión. Avisa a quien la aprueba.'
+               : 'Pasaron más de ' + plazo + ' horas desde el pedido: la foto ya no se recibe. RR.HH. ve tu pedido sin foto.' };
   }
   var malo = evidenciaInvalida_(p.foto);
   if (malo) return { ok: false, motivo: 'evidencia_invalida', error: malo };
@@ -8096,6 +8162,7 @@ function evidenciaVer(p) {
   var t = ahoraISO();
   anotarVista_(fila.f.id, t.fecha + ' ' + t.hora + ' ' + x.usuario);
   return { ok: true, id: String(fila.f.id), foto: foto, meta: String(fila.f.evidencia_meta || ''),
+           celular: String(fila.f.constancia_celular || '').split(' · ')[0],
            el: String(fila.f.evidencia_el || '').replace(/^'/, '') };
 }
 
