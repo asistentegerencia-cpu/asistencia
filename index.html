@@ -3810,6 +3810,7 @@ async function enviarCola(){
   colaEnCurso = true;
   try{
     for(const item of COLA.slice()){
+      if(EN_VUELO.has(item.cid)) continue;   // B8: marcar() la está enviando ahora mismo
       try{
         // La hora la pone el servidor, y para un marcaje que sale de la cola eso
         // está mal: la persona marcó a las 9 y el envío puede lograrse a mediodía.
@@ -4364,7 +4365,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.8';
+const APP_VERSION = '2026-12-21.9';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -4680,6 +4681,7 @@ async function sincronizarMios(emp, desde, hasta, forzar){
   MAR = MAR.filter(m=>{
     if(m.empId !== emp.id) return true;                      // de otra persona: no me meto
     if(m.fecha < desde || m.fecha > hasta) return true;      // fuera del rango consultado
+    if(m.cid && enCola.has(m.cid) && delServidor.has(m.cid)) return false;   // B8: ya llegó al servidor: manda la suya
     if(m.cid && enCola.has(m.cid)) return true;              // sin enviar todavía: se queda
     // Confirmada después de pedir: esta respuesta es de antes y todavía no la trae
     if(m.cid && (CONFIRMADAS[m.cid]||0) > confirmadasAlPedir && !delServidor.has(m.cid)) return true;
@@ -7955,6 +7957,44 @@ function confirmarEntradaTardia(emp, fecha, hora){
   });
 }
 
+/* ---- B8: una marca no se pierde aunque cierren la app en «REGISTRANDO…» ----
+   Se guarda en la cola (COLA) y en el celular (MAR, pendiente) ANTES de enviarse, igual que una
+   marca sin señal y con el mismo cid. Si el servidor la registra (o ya la tenía) sale de la cola;
+   si la rechaza por una regla, sale de las dos; sin respuesta, queda como sin conexión, igual que
+   siempre. Mientras marcar() espera, enviarCola no la manda (EN_VUELO). Al reabrir la app sale de la
+   cola como cualquier otra y el servidor no la duplica (deduplica por cid). Los intentos que el
+   celular ya ve fuera de la zona (consulta) no se guardan, como antes. Sin interruptor. */
+const EN_VUELO = new Set();
+let MARCANDO = false;
+function b8Poner(datos, reg, fecha, hora, anoche){
+  const item = Object.assign({}, datos, {confirmar:true, fecha, hora, diferido:true},
+                 anoche ? {motivo:'Salida marcada a las '+hora+' del '+fecha+': '+CIERRE_NOCHE+'. Enviado con retraso'} : {});
+  COLA = COLA.filter(x=>x.cid!==item.cid).concat([item]); saveCola();
+  MAR = MAR.filter(x=>x.cid!==reg.cid).concat([Object.assign({}, reg, {pendiente:true})]); saveMar();
+  EN_VUELO.add(item.cid);
+  return item.cid;
+}
+/* El servidor la tiene: sale de la cola (la del celular la reemplaza integrarMarcaje, por cid) */
+function b8Listo(cid){
+  if(!cid) return;
+  EN_VUELO.delete(cid);
+  COLA = COLA.filter(x=>x.cid!==cid); saveCola();
+}
+/* No hay marca (rechazo, o la persona no confirmó): sale de la cola y del celular */
+function b8Quitar(cid){
+  if(!cid) return;
+  EN_VUELO.delete(cid);
+  COLA = COLA.filter(x=>x.cid!==cid); saveCola();
+  MAR = MAR.filter(x=>!(x.cid===cid && !x.srv)); saveMar();
+}
+/* Un doble toque no marca dos veces: mientras una marca está en curso, el botón no hace nada */
+function marcarUnaVez(){
+  if(MARCANDO) return;
+  MARCANDO = true;
+  let p;
+  try{ p = marcar(); }catch(e){ MARCANDO = false; throw e; }
+  Promise.resolve(p).catch(()=>{}).then(()=>{ MARCANDO = false; });
+}
 async function marcar(){
   const emp = EMP.find(e=>e.id===DEV.empId);
   if(!emp) return;
@@ -8034,6 +8074,8 @@ async function marcar(){
     if(firmado) Object.assign(datosMarcaje, firmado);     // {llave} o {llaveError}
     // Cómo estaba el GPS al tocar el botón, por si el servidor rechaza por la ubicación
     Object.assign(datosMarcaje, datosLectura());
+    // B8: a la cola del celular ANTES de enviarla (si cierran la app en «REGISTRANDO…», no se pierde)
+    let b8 = consulta ? null : b8Poner(datosMarcaje, reg, fecha, hora, anoche);
     try{
       let r = await api('marcar', datosMarcaje, {timeout:45000});
 
@@ -8041,6 +8083,7 @@ async function marcar(){
       // No se bloquea —a veces es un celular prestado de verdad— pero queda
       // constancia y le llega un aviso a administración.
       if(r && r.motivo==='celular_compartido'){
+        b8Quitar(b8);   // B8: el servidor no la registró; si no confirma, no hay marca
         const otros = (r.otros||[]).join(', ');
         // Son dos situaciones distintas y conviene decirle a la persona cuál es:
         // que este celular ya marcó hoy por alguien, o que este celular es de alguien.
@@ -8056,10 +8099,12 @@ async function marcar(){
           btn.disabled=false; $('#mkBtnLabel').textContent = etiquetaPrevia;
           return renderMark();
         }
+        b8 = consulta ? null : b8Poner(datosMarcaje, reg, fecha, hora, anoche);   // B8: confirmó: a la cola antes de enviarla
         r = await api('marcar', Object.assign({}, datosMarcaje, {confirmar:true}), {timeout:45000});
       }
 
       if(r && r.ok && r.marcaje){
+        b8Listo(b8);   // B8: registrada (o ya estaba): sale de la cola
         llaveTrasMarca(emp, r);
         reg = Object.assign({}, reg, r.marcaje, {ts: new Date(r.marcaje.fecha+'T'+r.marcaje.hora+':00').getTime(), srv:true});
         fecha = reg.fecha; hora = reg.hora;
@@ -8089,6 +8134,7 @@ async function marcar(){
         if(RECHAZOS.indexOf(r.motivo) < 0){
           throw new Error('servidor ocupado');   // lo recoge el catch y lo encola
         }
+        b8Quitar(b8);   // B8: rechazada por una regla: no hay marca que guardar
         ULTIMO_PROBLEMA = {hora: hhmm(new Date()), tipo, motivo: r.motivo, error: r.error || ''};
         btn.disabled=false; $('#mkBtnLabel').textContent = etiquetaPrevia;
         // El rechazo por dispositivo merece una explicación en pantalla, no un aviso que se va
@@ -8150,6 +8196,7 @@ async function marcar(){
         return renderMark();
       }
       // Sin conexión: se guarda localmente y se reintenta después
+      b8Quitar(b8);   // B8: la guardada antes de enviar sale; abajo entra como siempre, con el mismo cid
       ULTIMO_PROBLEMA = {hora: hhmm(new Date()), tipo, motivo: 'sin_conexion',
                          error: 'No se pudo conectar con el servidor; quedó guardado para enviarse después.'};
       pendiente = true;
@@ -8243,7 +8290,7 @@ $('#inpId').addEventListener('input', e=>{
 });
 $('#inpId').addEventListener('keydown', e=>{ if(e.key==='Enter') intentarId(); });
 $('#btnId').addEventListener('click', intentarId);
-$('#btnMark').addEventListener('click', marcar);
+$('#btnMark').addEventListener('click', marcarUnaVez);   // B8: un doble toque no marca dos veces
 $('#lnkBack').addEventListener('click', e=>{
   e.preventDefault();
   CFG.modoRecepcion ? soltarRecepcion() : renderMark();
