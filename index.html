@@ -3851,6 +3851,7 @@ async function nuevaConstancia(emp, input){
   let data;
   try{ data = await fotoEvidencia(f); }catch(e){ toast('No se pudo leer esa foto. Prueba con otra.'); return; }
   const p = PERMISOS.find(q=>q.id===id) || {};
+  if(LISTA_VISTA['ca_evid']) LISTA_VISTA['ca_evid'].delete(id);
   EVID = EVID.filter(y=>y.id!==id).concat([{id, ident: emp.dni || emp.tel || emp.email || emp.id, deviceId: idDispositivo(), foto: data,
     meta: {tam: data.length, tomada: Number(f.lastModified) || 0}, hasta: p.porMarcar && GESTION_FOTO_DESPUES ? finDelDia(p.fecha) : Date.now() + plazoEvidMs()}]).slice(-EVID_MAX);
   guardarEvid();
@@ -3876,6 +3877,7 @@ async function fotoEvidencia(file){
   } finally { URL.revokeObjectURL(url); }
 }
 function encolarEvidencia(x){
+  if(LISTA_VISTA['ca_evid']) LISTA_VISTA['ca_evid'].delete(x.id);      // es nueva: que otra ventana no la tenga no quiere decir que ya se envió
   EVID = EVID.filter(y=>y.id!==x.id).concat([x]).slice(-EVID_MAX);
   guardarEvid();
   enviarEvidencias();
@@ -4506,7 +4508,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.16';
+const APP_VERSION = '2026-12-21.17';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
