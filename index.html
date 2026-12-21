@@ -4508,7 +4508,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.17';
+const APP_VERSION = '2026-12-21.18';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -13801,8 +13801,9 @@ async function tabControles(b){
       '<div class="frow"><div><label>Foto de la constancia</label><select id="ctl_gestionFoto" data-opt="gestionFoto">'+
         [['','No se pide'],['OBLIGATORIA','Obligatoria']]
           .map(([k,t])=>'<option value="'+k+'"'+(v('gestionFoto').trim().toUpperCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select>'+
-        ayuda('Obligatoria: la app no envía el pedido sin la foto de la constancia (notaría, banco o trámite). La foto se sube después del pedido; '+
-              'si no llega, el pedido queda con <b>constancia pendiente</b> y la persona la reintenta desde su celular. La ven Administración y quien aprueba la gestión, '+
+        ayuda('Obligatoria: si la hora de la gestión ya pasó, la app no envía el pedido sin la foto de la constancia (notaría, banco o trámite). '+
+              (GESTION_FOTO_DESPUES ? 'Si se pide antes de la hora, se envía sin foto y la constancia se recibe hasta el final del día de la gestión. ' : '')+
+              'La foto se sube después del pedido; si no llega, el pedido queda con <b>constancia pendiente</b> y la persona la reintenta desde su celular. La ven Administración y quien aprueba la gestión, '+
               'nunca va por correo y se borra a los '+esc(CTL.evidenciaDias||90)+' días.')+'</div></div>'+
     '</div>'+
 
@@ -13907,7 +13908,7 @@ async function tabControles(b){
           EVID_CODIGOS.map(([k,t])=>'<label style="display:flex;gap:6px;align-items:center;font-weight:500;margin:0">'+
             '<input type="checkbox" class="ctlEvidCod" value="'+k+'"'+(sel.indexOf(k)>=0?' checked':'')+'> '+esc(t)+'</label>').join('')+
           '</div>'+ayuda('Sin ninguna marcada, la app no pide foto.')+'</div></div>'; })()+
-      num('evidenciaPlazoH', 'Horas para que llegue la foto', '24', 'Pasado ese plazo la foto ya no se recibe y el pedido queda «sin evidencia».')+
+      num('evidenciaPlazoH', 'Horas para que llegue la foto', '24', 'Pasado ese plazo la foto ya no se recibe y el pedido queda «sin evidencia». Vale también para la constancia de una gestión pedida después de su hora.')+
       num('evidenciaDias', 'Días que se guarda la foto', '90', 'Después va a la papelera de Drive. No se borran las de pedidos pendientes ni las de un memorándum.')+
       txt('evidenciaLectores', 'Quiénes ven las fotos', 'barbara', 'Separados por coma. Vacío: quienes aprueban trabajo desde casa y quienes cargan marcas manuales. Administración siempre.')+
       num('tramoMargenMin', 'Minutos antes del siguiente tramo en que ya se puede marcar', '60',
