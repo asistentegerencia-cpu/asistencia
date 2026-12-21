@@ -7799,21 +7799,26 @@ function kioscoAvisoFoto_(cfg, emp, error) {
 function kioscoTirarFoto_(id) { try { DriveApp.getFileById(id).setTrashed(true); } catch (e) { } }
 
 /* La carpeta recordada en esa propiedad; null solo si de verdad hay que crear otra: está en la
-   papelera, o Drive lleva más de un día sin encontrarla. Un tropiezo pasajero de Drive no es lo
-   mismo que una carpeta borrada, y el texto del error no los distingue: se reintenta una vez y, si
-   sigue, se lanza el error (la foto vuelve a intentarse o la marca queda sin foto y por revisar). */
-var CARPETA_ESPERA_MS = 24 * 3600000;
+   papelera, o Drive lleva más de CARPETA_ESPERA_MS sin abrirla ni una vez. Un tropiezo pasajero de
+   Drive no es lo mismo que una carpeta borrada, y el texto del error no los distingue: se reintenta
+   una vez y, si sigue, se lanza el error (la foto vuelve a intentarse o la marca queda sin foto y por
+   revisar). Antes de darla por perdida se insiste dos veces más, con pausas más largas: dos tropiezos
+   sueltos separados por más de una hora no crean otra. */
+var CARPETA_ESPERA_MS = 3600000;      // una hora
 function carpetaPorId_(pr, prop, id) {
-  var error = null;
-  for (var v = 0; v < 2; v++) {
+  var error = null, ahora = new Date().getTime(), f = null, vencida = false;
+  for (var v = 0; v < (vencida ? 4 : 2); v++) {
     try {
       var c = DriveApp.getFolderById(id), tirada = c.isTrashed();
       if (pr.getProperty(prop + '_FALLA')) pr.deleteProperty(prop + '_FALLA');
       return tirada ? null : c;
-    } catch (e) { error = e; if (!v) Utilities.sleep(300); }
+    } catch (e) {
+      error = e;
+      if (!f) { f = String(pr.getProperty(prop + '_FALLA') || '').split('|'); vencida = f[0] === id && ahora - Number(f[1]) > CARPETA_ESPERA_MS; }
+      if (v < (vencida ? 3 : 1)) Utilities.sleep(v ? 1000 * v : 300);
+    }
   }
-  var ahora = new Date().getTime(), f = String(pr.getProperty(prop + '_FALLA') || '').split('|');
-  if (f[0] === id && ahora - Number(f[1]) > CARPETA_ESPERA_MS) { pr.deleteProperty(prop + '_FALLA'); return null; }
+  if (vencida) return null;      // el aviso queda hasta que la nueva funcione: si crearla falla, no se espera otra hora
   if (f[0] !== id) pr.setProperty(prop + '_FALLA', id + '|' + ahora);
   throw new Error('Drive no abrió la carpeta de las fotos: ' + String((error && error.message) || error).slice(0, 120));
 }
