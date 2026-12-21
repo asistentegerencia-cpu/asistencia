@@ -3017,6 +3017,10 @@ const DEF_CFG = {
   sigla:'GR',
   lat:-12.046374, lng:-77.042793,   // PLACEHOLDER — reemplazar con "Capturar ubicación actual"
   radio:150,
+  /* Trabajo desde casa (controlCasa): horas corridas de aviso que confirmó Gerencia. Es solo
+     el valor que el panel propone en Controles de marcas: mientras no se guarde, el servidor
+     sigue con los días hábiles (casaDiasAnticipacion). */
+  casaHorasAnticipacion:48,
   ubicacionOk:false,
   gpsModo:'advertir',               // 'bloquear' | 'advertir' | 'off'
   tolerancia:10,
@@ -3199,7 +3203,8 @@ function motivoSinMarca(p){
   const m = t.marca ? String(p.motivo||'').slice(t.marca.length).trim() : String(p.motivo||'');
   // El rango "(del … al …)" solo sirve para agrupar: las fechas ya se muestran aparte
   // «[Sin aviso] » lo antepone el servidor (v27); se muestra como etiqueta aparte
-  return m.replace(/^\[Sin aviso\]\s*/, '').replace(/\s*\(del [0-9/]+ al [0-9/]+\)$/, '');
+  // Con el aviso en horas el servidor agrega «[47 h de aviso] » (ver horasAvisoDe)
+  return m.replace(/^\[Sin aviso\]\s*/, '').replace(/^\[\d+ h de aviso\]\s*/, '').replace(/\s*\(del [0-9/]+ al [0-9/]+\)$/, '');
 }
 
 /* En el tablero del día no cabe "Trabajar desde casa" dentro de una etiqueta, y
@@ -3842,7 +3847,7 @@ const tagKiosco = m=> m.origen==='KIOSCO' ? '<span class="tag tag-neutral" style
    así los demás guardados de Configuración no los mandan (el servidor conserva lo
    que no llega) y solo los cambia la sección «Controles de marcas». */
 const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlDiferidos','servicioN8n',
-  'manualUsuarios','aprobadoresSuplentes','casaAprobadores','casaDiasAnticipacion','casaJefe','casaTopeMes',
+  'manualUsuarios','aprobadoresSuplentes','casaAprobadores','casaDiasAnticipacion','casaHorasAnticipacion','casaJefe','casaTopeMes',
   'correoGerencia','diferidoHorasMax','diferidoMinRevisar','llaveModo','llaveAprobadores',
   // Incidencias con evidencia (interruptor controlIncidencias): solo las que ya actúan.
   // Las de etapas posteriores las conserva el servidor aunque el panel no las mande.
@@ -3883,6 +3888,28 @@ const algunCtl = ()=>['controlCelulares','controlManuales','controlCasa','contro
 function minimoCasa(){
   const v = CTL.casaDiasAnticipacion, n = Number(v);
   return (v === undefined || v === '' || isNaN(n) || n < 0) ? 2 : n;
+}
+/* Horas de aviso para trabajar desde casa (casaHorasAnticipacion), las que tiene el servidor.
+   0 o sin guardar: la regla de días hábiles. */
+function horasCasa(){
+  const v = CTL.casaHorasAnticipacion, n = Number(v);
+  return (v === undefined || v === '' || isNaN(n) || n < 0) ? 0 : n;
+}
+/* Horas corridas desde ahora hasta la hora de entrada de ese día (la programada o la de su
+   turno; sin horario, las 00:00). La misma cuenta del servidor: los feriados no importan. */
+function horasHastaCasa(emp, fecha){
+  const h = horarioDe(emp, fecha), desde = h && h.in ? String(h.in).slice(0,5).padStart(5,'0') : '00:00';
+  return {ms: new Date(fecha+'T'+desde+':00-05:00').getTime() - Date.now(), desde};
+}
+/* ¿Le falta anticipación? Con horas o con días hábiles, según lo que diga el servidor. */
+function faltaAvisoCasa(emp, hoy, fecha){
+  const hm = horasCasa();
+  return hm > 0 ? horasHastaCasa(emp, fecha).ms < hm*3600000 : diasHabilesEntre(hoy, fecha) < minimoCasa();
+}
+/* Las horas de aviso que el servidor anotó en el motivo, o null */
+function horasAvisoDe(p){
+  const m = String(p && p.motivo || '').match(/^(?:\[Sin aviso\]\s*)?\[(\d+) h de aviso\]/);
+  return m ? Number(m[1]) : null;
 }
 /* Días hábiles (lunes a viernes, sin feriados) ESTRICTAMENTE entre hoy y la fecha,
    la misma cuenta del servidor: pedido el lunes, para el jueves hay 2. */
@@ -4057,7 +4084,10 @@ function guardarCfg(hacer){
     const cambios = hacer();
     CFG_ESCR++;
     try{
-      const r = await enviarDatos('config', Object.assign({}, CFG, cambios));
+      // Las horas de aviso de casa de DEF_CFG son solo la propuesta del panel: este guardado no las manda
+      // (el servidor conserva lo que haya), así cambiar una tolerancia no cambia la regla de casa
+      const datosCfg = Object.assign({}, CFG, cambios); delete datosCfg.casaHorasAnticipacion;
+      const r = await enviarDatos('config', datosCfg);
       if(r === true){ Object.assign(CFG, cambios); saveCfg(); }
       return r;
     }finally{ CFG_ESCR++; }
@@ -6948,6 +6978,16 @@ function solicitarPermiso(emp, tipoInicial, pre){
     if(m.querySelector('#pkT').value!=='CASA' || !ctlOn('controlCasa')){ box.style.display = 'none'; eb.style.display = 'none'; return; }
     const min = minimoCasa(), f = m.querySelector('#pkF').value || hoy, n = diasHabilesEntre(hoy, f);
     box.style.display = '';
+    const hm = horasCasa();
+    if(hm > 0){
+      // Regla de Gerencia: horas corridas hasta la hora de entrada de ese día
+      const x = horasHastaCasa(emp, f), hs = Math.floor(Math.max(0, x.ms)/3600000);
+      const reglaH = 'Trabajar desde casa se pide con <b>'+hm+' hora'+(hm===1?'':'s')+'</b> de anticipación, contadas hasta tu hora de entrada de ese día. ';
+      if(x.ms >= hm*3600000){ box.innerHTML = reglaH+'Para el '+esc(fechaCorta(f))+' (entras a las '+esc(x.desde)+') faltan '+hs+' horas: llegas a tiempo.'; eb.style.display = 'none'; }
+      else{ box.innerHTML = reglaH+'Para el '+esc(fechaCorta(f))+' (entras a las '+esc(x.desde)+') faltan '+(hs===0?'menos de una hora':'solo '+hs+' hora'+(hs===1?'':'s'))+
+                            '. Si es una emergencia, márcalo abajo y se envía igual.'; eb.style.display = 'flex'; }
+      return;
+    }
     const regla = 'Trabajar desde casa se pide con <b>'+min+' día'+(min===1?'':'s')+' hábil'+(min===1?'':'es')+'</b> de anticipación '+
                   '(de lunes a viernes, sin feriados, sin contar hoy ni ese día). ';
     if(n >= min){ box.innerHTML = regla+'Para el '+esc(fechaCorta(f))+' hay '+n+': llegas a tiempo.'; eb.style.display = 'none'; }
@@ -7049,9 +7089,9 @@ function solicitarPermiso(emp, tipoInicial, pre){
       // v27 (controlCasa): con menos anticipación de la que pide la regla, solo como emergencia
       let emergencia;
       if(t.id==='CASA' && ctlOn('controlCasa')){
-        const faltan = diasHabilesEntre(hoy, dias[0]) < minimoCasa();
+        const faltan = faltaAvisoCasa(emp, hoy, dias[0]);
         emergencia = faltan && m.querySelector('#pkEmer').checked;
-        if(faltan && !emergencia){ toast('Faltan días de anticipación: marca que es una emergencia o elige una fecha posterior'); return; }
+        if(faltan && !emergencia){ toast((horasCasa() > 0 ? 'Faltan horas' : 'Faltan días')+' de anticipación: marca que es una emergencia o elige una fecha posterior'); return; }
       }
       let adjunto = '', adjuntoUrl = '';
       if(t.id==='MEDICO'){
@@ -11390,7 +11430,8 @@ function tabPermisos(b){
       (conBotones && puedeResolverPermisos() ? '<td class="tc-wide"><input type="checkbox" class="pSel" value="'+ids+'"></td>' : '')+
       '<td class="name">'+esc(p.nombre)+'</td>'+
       '<td data-l="Tipo"><span class="tag tag-info">'+esc(t.nombre)+'</span>'+
-        (p.sinAviso ? '<div style="margin-top:4px"><span class="tag tag-bad" title="Pedido con '+esc(p.diasAviso==null?'':p.diasAviso)+' día(s) hábiles de anticipación">SIN AVISO</span></div>' : '')+
+        (p.sinAviso ? '<div style="margin-top:4px"><span class="tag tag-bad" title="Pedido con '+(horasAvisoDe(p)!=null ? esc(horasAvisoDe(p))+' hora(s)'
+                                                                                                    : esc(p.diasAviso==null?'':p.diasAviso)+' día(s) hábiles')+' de anticipación">SIN AVISO</span></div>' : '')+
         etiquetasIncidencia(p)+'</td>'+
       '<td class="num" data-l="Días">'+rango(g)+
         (vencido && p.estado==='PENDIENTE' ? '<div style="font-size:11px;color:var(--danger)">ya empezó</div>' : '')+'</td>'+
@@ -11624,8 +11665,9 @@ function resolverPermiso(ids, decision){
       ? '<div class="alert alert-warn" style="margin-bottom:12px;text-align:left">⚠ El jefe de área todavía no lo revisa. '+
         'Puedes resolverlo igual.</div>' : '')+
     (ps.some(p=>p.sinAviso)
-      ? '<div class="alert alert-warn" style="margin-bottom:12px;text-align:left">Pedido <b>sin aviso</b>: llegó con menos días hábiles de anticipación '+
-        'de los que pide la regla y se envió como emergencia.</div>' : '')+
+      ? '<div class="alert alert-warn" style="margin-bottom:12px;text-align:left">Pedido <b>sin aviso</b>: llegó con menos '+
+        (ps.some(p=>horasAvisoDe(p)!=null) ? 'horas de anticipación ('+ps.filter(p=>horasAvisoDe(p)!=null).map(p=>horasAvisoDe(p)+' h').slice(0,1).join('')+')' : 'días hábiles de anticipación')+
+        ' de los que pide la regla y se envió como emergencia.</div>' : '')+
     (aprobar && ps.some(p=>p.tipo==='GESTION')
       ? '<div class="alert alert-info" style="margin-bottom:12px;text-align:left">'+(ps.length===1
           ? esc(efectoGestion(ps[0]))+(/SIN UBICACIÓN/.test(ps[0].constancia||'') ? ' La pidió <b>sin ubicación</b>.' : '')
@@ -12876,10 +12918,17 @@ async function tabControles(b){
     '</div>'+
 
     '<div class="cfg" style="grid-column:1/-1"><h3>Trabajo desde casa'+estado('controlCasa')+'</h3>'+
-      '<p class="hint">El permiso «Trabajar desde casa» se pide con anticipación. Con menos días, la app lo deja enviar solo como emergencia '+
+      '<p class="hint">El permiso «Trabajar desde casa» se pide con anticipación. Con menos, la app lo deja enviar solo como emergencia '+
         'y queda marcado <b>sin aviso</b>. Lo resuelve quien diga la lista y avisa por correo a quien aprueba y a Gerencia.</p>'+
       sw('controlCasa')+
-      num('casaDiasAnticipacion', 'Días hábiles de anticipación', '2', 'Lunes a viernes sin feriados, sin contar hoy ni el día pedido. Pedido el lunes, para el jueves hay 2.')+
+      // Gerencia: 48 horas de anticipación. Sin la fila en Config se propone el valor de fábrica (DEF_CFG) y se guarda con el botón
+      '<div class="frow"><div><label>Horas de anticipación</label>'+
+        '<input id="ctl_casaHorasAnticipacion" data-opt="casaHorasAnticipacion" type="number" min="0" step="1" value="'+
+          esc(CTL.casaHorasAnticipacion == null ? String(DEF_CFG.casaHorasAnticipacion) : v('casaHorasAnticipacion'))+'" placeholder="48">'+
+        ayuda('48 horas de anticipación: horas corridas desde que llega el pedido hasta su hora de entrada de ese día (la programada o la de su turno; sin horario, las 00:00). '+
+              'Los feriados no cambian la cuenta. 0: se usan los días hábiles de abajo.'+
+              (CTL.casaHorasAnticipacion == null ? ' <b>Todavía no está guardado:</b> hasta que pulses Guardar rigen los días hábiles.' : ''))+'</div></div>'+
+      num('casaDiasAnticipacion', 'Días hábiles de anticipación (solo con 0 horas)', '2', 'Lunes a viernes sin feriados, sin contar hoy ni el día pedido. Pedido el lunes, para el jueves hay 2.')+
       txt('casaAprobadores', 'Usuarios que aprueban o rechazan', 'barbara', 'Separados por coma. Vacío: administradores y quienes aprueban permisos.')+
       '<div class="frow"><div><label>Jefe de área</label><select id="ctl_casaJefe" data-opt="casaJefe">'+
         [['','Como hoy: su visto bueno es opcional'],['visto','Sin el visto bueno del jefe no se aprueba'],['aviso','El jefe solo recibe el correo']]
@@ -13039,7 +13088,9 @@ async function tabControles(b){
     if(copiaMalos.length) return err('Quiénes reciben la copia: correo no válido: '+esc(copiaMalos.join(', '))+'.');
     val.correoGerencia = val.correoGerencia.split(/[,;\s]+/).filter(Boolean).join(', ');
 
-    for(const [k, nombre, max] of [['casaDiasAnticipacion','Días hábiles de anticipación',30],['casaTopeMes','Tope de días desde casa',31],
+    // Horas de aviso de casa vacías: se guarda 0 (sin la fila, el panel volvería a proponer 48)
+    if(val.casaHorasAnticipacion==='') val.casaHorasAnticipacion = '0';
+    for(const [k, nombre, max] of [['casaHorasAnticipacion','Horas de anticipación',720],['casaDiasAnticipacion','Días hábiles de anticipación',30],['casaTopeMes','Tope de días desde casa',31],
                                    ['diferidoHorasMax','Horas de retraso',720],['diferidoMinRevisar','Minutos de retraso',240],
                                    ['incidenciaTopeMes','Incidencias sin aprobación previa',31],['incidenciaDistMax','Metros de la sede',50000],
                                    ['olvidoSalidaTope','Olvidos de salida sin consecuencia',31]]){

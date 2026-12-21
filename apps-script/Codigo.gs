@@ -1633,6 +1633,8 @@ function pedirPermiso(p) {
   if (cfgPer && controlActivo(cfgPer, 'controlCasa')) {
     casa = reglaCasa(emp, fecha, hoy, p, cfgPer);
     if (casa.error) return { ok: false, motivo: casa.motivo, error: casa.error };
+    // Con el aviso en horas, cuántas hubo queda escrito delante del motivo (sin columnas nuevas)
+    motivo = etiquetaHorasCasa(casa) + motivo;
     if (casa.sinAviso) motivo = '[Sin aviso] ' + motivo;
   }
 
@@ -1744,8 +1746,8 @@ function pedirPermiso(p) {
         }
         // La alerta de casa sin aviso queda igual que con avisarCasa
         if (casa && casa.sinAviso) {
-          registrarAlerta('CASA SIN AVISO', emp, 'Pidió trabajar desde casa el ' + fecha + ' con ' + casa.dias +
-                          ' día(s) hábiles de anticipación (emergencia).', {}, res.texto);
+          registrarAlerta('CASA SIN AVISO', emp, 'Pidió trabajar desde casa el ' + fecha + ' con ' + textoAvisoCasa(casa) +
+                          ' de anticipación (emergencia).', {}, res.texto);
         }
       });
     } else {
@@ -4506,22 +4508,55 @@ function reglaCasa(emp, fecha, hoy, p, cfg) {
   var minimo = numeroCfg(cfg, 'casaDiasAnticipacion', 2, false);
   var dias = diasHabilesEntre(hoy, fecha, cfg);
   var sinAviso = false;
-  if (dias < minimo) {
+  // Aviso en horas corridas (casaHorasAnticipacion > 0, la regla de Gerencia): desde que el
+  // pedido llega al servidor hasta la hora de entrada de ese día. Manda sobre los días hábiles.
+  var horasMin = horasCasaCfg(cfg), horas = horasMin > 0 ? horasDeAvisoCasa(emp, fecha, cfg) : null;
+  var falta = horasMin > 0 ? horas.ms < horasMin * 3600000 : dias < minimo;
+  if (falta) {
     var em = p.emergencia;
     var declara = em === true || String(em).toLowerCase() === 'true';
     var noLoManda = em === undefined || em === null || em === '';
     if (!declara && !noLoManda) {
       return { motivo: 'poca_anticipacion',
-               error: 'Trabajar desde casa se pide con al menos ' + minimo + ' días hábiles de anticipación. ' +
+               error: 'Trabajar desde casa se pide con al menos ' + textoAnticipacionCasa(horasMin, minimo) + ' de anticipación. ' +
                       'Si es una emergencia, márcalo como emergencia: quedará registrado como pedido sin aviso.' };
     }
     sinAviso = true;
   }
   var errTope = topeCasa(emp, fecha, cfg, leerPermisos());
   if (errTope) return { motivo: 'tope_casa', error: errTope };
-  return { sinAviso: sinAviso, dias: dias, minimo: minimo,
-           aviso: sinAviso ? 'Quedó como pedido sin aviso: tiene menos de ' + minimo + ' días hábiles de anticipación.' : '' };
+  var r = { sinAviso: sinAviso, dias: dias, minimo: minimo,
+            aviso: sinAviso ? 'Quedó como pedido sin aviso: tiene menos de ' + textoAnticipacionCasa(horasMin, minimo) + ' de anticipación.' : '' };
+  if (horasMin > 0) { r.horas = horas.h; r.horasMin = horasMin; r.desde = horas.desde; }
+  return r;
 }
+
+/* Horas de anticipación exigidas para trabajar desde casa (casaHorasAnticipacion). 0 o
+   vacío: la regla de días hábiles de siempre (casaDiasAnticipacion), sin cambios. */
+function horasCasaCfg(cfg) { return numeroCfg(cfg, 'casaHorasAnticipacion', 0, false); }
+
+/* «48 horas» o «2 días hábiles», para los textos. */
+function textoAnticipacionCasa(horasMin, minimo) {
+  return horasMin > 0 ? horasMin + ' hora' + (horasMin === 1 ? '' : 's')
+                      : minimo + ' día' + (minimo === 1 ? '' : 's') + ' hábil' + (minimo === 1 ? '' : 'es');
+}
+
+/* Horas corridas entre ahora (la llegada del pedido, su ts_servidor) y la hora de entrada
+   de ese día: la de su programación o su turno (en jornada partida, la del primer tramo);
+   sin horario ese día, las 00:00. Los feriados no cuentan aparte: son horas corridas.
+   {ms, h (horas enteras, hacia abajo), desde ('09:00')} */
+function horasDeAvisoCasa(emp, fecha, cfg) {
+  var h = null;
+  try { h = horarioDe(emp, fecha, cfg, leerProgramacion()); } catch (e) { h = null; }
+  var desde = h && h.in && /^\d{1,2}:\d{2}/.test(String(h.in)) ? String(h.in).slice(0, 5) : '00:00';
+  if (desde.length === 4) desde = '0' + desde;
+  var inicio = new Date(fecha + 'T' + desde + ':00-05:00').getTime();      // Lima, sin horario de verano
+  var ms = inicio - new Date().getTime();
+  return { ms: ms, h: Math.floor(Math.max(0, ms) / 3600000), desde: desde };
+}
+
+/* La etiqueta de las horas de aviso al inicio del motivo, para quien revisa: «[71 h de aviso] ». */
+function etiquetaHorasCasa(casa) { return casa && casa.horasMin > 0 ? '[' + casa.horas + ' h de aviso] ' : ''; }
 
 /* '' o el error si con este día pasa el tope del mes (casaTopeMes; 0 = sin tope).
    Se mira dos veces: antes, para responder rápido, y dentro del candado con la
@@ -4556,7 +4591,9 @@ function avisarCasa(cfg, emp, fecha, motivo, casa) {
         subject: '[Asistencia Grupo Robles] ' + (casa.sinAviso ? 'SIN AVISO: ' : '') + emp.nombre +
                  ' pide trabajar desde casa el ' + fecha,
         body: emp.nombre + ' (' + emp.area + ') pidió trabajar desde casa.\n\n' +
-              'Fecha: ' + fecha + '\nDías hábiles de anticipación: ' + casa.dias + ' (se piden ' + casa.minimo + ')\n' +
+              'Fecha: ' + fecha + '\n' + (casa.horasMin > 0
+                ? 'Horas de anticipación: ' + casa.horas + ' hasta su entrada de las ' + casa.desde + ' (se piden ' + casa.horasMin + ')\n'
+                : 'Días hábiles de anticipación: ' + casa.dias + ' (se piden ' + casa.minimo + ')\n') +
               (casa.sinAviso ? 'Pedido SIN AVISO (emergencia).\n' : '') +
               'Motivo: ' + motivo + '\n\n' +
               'Sin el permiso aprobado tiene que marcar en la oficina. Apruébalo o recházalo en el panel, pestaña Permisos.' +
@@ -4566,10 +4603,15 @@ function avisarCasa(cfg, emp, fecha, motivo, casa) {
     } catch (e) { envio = 'falló: ' + (e && e.message ? e.message : e); }
   }
   if (casa.sinAviso) {
-    registrarAlerta('CASA SIN AVISO', emp, 'Pidió trabajar desde casa el ' + fecha + ' con ' + casa.dias +
-                    ' día(s) hábiles de anticipación (emergencia).', {}, envio);
+    registrarAlerta('CASA SIN AVISO', emp, 'Pidió trabajar desde casa el ' + fecha + ' con ' + textoAvisoCasa(casa) +
+                    ' de anticipación (emergencia).', {}, envio);
   }
   return envio;
+}
+
+/* «47 hora(s)» con el aviso en horas; «1 día(s) hábiles» con la regla de siempre (mismo texto que antes). */
+function textoAvisoCasa(casa) {
+  return casa.horasMin > 0 ? casa.horas + ' hora(s)' : casa.dias + ' día(s) hábiles';
 }
 
 /* ══════════════════════════════════════════════════════════════
