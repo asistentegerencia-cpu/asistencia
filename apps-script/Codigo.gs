@@ -6825,7 +6825,7 @@ function llaveReverificar() {
       var res = hechos[String(o.id)];
       if (!res || String(o.llave) !== 'SIN_COMPROBAR') return;
       m2.h.getRange(o._fila, col('llave')).setValue(res.resultado);
-      m2.h.getRange(o._fila, col('llave_detalle')).setValue(String(res.detalle || '').slice(0, 280) + ' (reverificada)');
+      m2.h.getRange(o._fila, col('llave_detalle')).setValue(celda_(String(res.detalle || '').slice(0, 280) + ' (reverificada)'));
       var cods = String(o.revision_motivo || '').split(',').filter(function (c) { return c; });
       var i = cods.indexOf(LLAVE_CODIGO.SIN_COMPROBAR);
       if (String(o.revision) === 'POR_REVISAR' && i >= 0 && col('revision_motivo')) {
@@ -7798,11 +7798,32 @@ function kioscoAvisoFoto_(cfg, emp, error) {
 
 function kioscoTirarFoto_(id) { try { DriveApp.getFileById(id).setTrashed(true); } catch (e) { } }
 
+/* La carpeta recordada en esa propiedad; null solo si de verdad hay que crear otra: está en la
+   papelera, o Drive lleva más de un día sin encontrarla. Un tropiezo pasajero de Drive no es lo
+   mismo que una carpeta borrada, y el texto del error no los distingue: se reintenta una vez y, si
+   sigue, se lanza el error (la foto vuelve a intentarse o la marca queda sin foto y por revisar). */
+var CARPETA_ESPERA_MS = 24 * 3600000;
+function carpetaPorId_(pr, prop, id) {
+  var error = null;
+  for (var v = 0; v < 2; v++) {
+    try {
+      var c = DriveApp.getFolderById(id), tirada = c.isTrashed();
+      if (pr.getProperty(prop + '_FALLA')) pr.deleteProperty(prop + '_FALLA');
+      return tirada ? null : c;
+    } catch (e) { error = e; if (!v) Utilities.sleep(300); }
+  }
+  var ahora = new Date().getTime(), f = String(pr.getProperty(prop + '_FALLA') || '').split('|');
+  if (f[0] === id && ahora - Number(f[1]) > CARPETA_ESPERA_MS) { pr.deleteProperty(prop + '_FALLA'); return null; }
+  if (f[0] !== id) pr.setProperty(prop + '_FALLA', id + '|' + ahora);
+  throw new Error('Drive no abrió la carpeta de las fotos: ' + String((error && error.message) || error).slice(0, 120));
+}
+
 /* La carpeta raíz. Se recuerda por su id y NO se busca por nombre: la copia de
    prueba puede vivir en la misma cuenta, y por el nombre escribiría en la otra. */
 function kioscoCarpeta_() {
   var pr = PropertiesService.getScriptProperties(), id = pr.getProperty('KIOSCO_CARPETA');
-  if (id) { try { var c = DriveApp.getFolderById(id); if (!c.isTrashed()) return c; } catch (e) { /* la borraron */ } }
+  var c = id ? carpetaPorId_(pr, 'KIOSCO_CARPETA', id) : null;
+  if (c) return c;
   var lock = LockService.getScriptLock();
   lock.waitLock(10000);
   try {
@@ -8000,6 +8021,8 @@ function tramoEnMargen_(cfg, prog, empId, fecha, ultHora, hora) {
 var EVID_MAX_B64 = 409600;            // caracteres en base64 (~300 KB); el celular manda 80 a 150 KB
 var EVID_MIN_VIEJA = 10;              // minutos: más vieja que eso al enviarse, «foto vieja»
 var EVID_MAX_PURGA = 20;              // archivos a la papelera por vuelta de calentar
+var EVID_MAX_INTENTOS = 3;            // días que se intenta con un archivo que Drive no deja borrar
+var EVID_MAX_SEGUIDOS = 5;            // si fallan estos y no sale ninguno, Drive está caído: mañana se sigue
 var EVID_CODIGOS = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
 
 function accionDesconocida_(accion) { return { ok: false, error: 'Acción desconocida: ' + accion }; }
@@ -8071,7 +8094,8 @@ function metaEvidencia_(meta, b64, ahora) {
 /* La carpeta privada de las evidencias. Por su id, nunca buscada por nombre. */
 function evidenciaCarpeta_() {
   var pr = PropertiesService.getScriptProperties(), id = pr.getProperty('EVID_CARPETA');
-  if (id) { try { var c = DriveApp.getFolderById(id); if (!c.isTrashed()) return c; } catch (e) { /* la borraron */ } }
+  var c = id ? carpetaPorId_(pr, 'EVID_CARPETA', id) : null;
+  if (c) return c;
   var lock = LockService.getScriptLock();
   lock.waitLock(10000);
   try {
@@ -8231,13 +8255,17 @@ function anotarVista_(id, texto) {
  * pendientes y las de un memorándum por entregar o entregado. La celda queda «papelera
  * FECHA». Funciona también apagado: lo ya guardado se tiene que borrar igual. Sin la
  * carpeta (nunca se guardó una foto) no hace nada. Nunca lanza.
+ * Termina siempre, diga lo que diga el error de Drive: cada archivo que falla se intenta una vez
+ * al día y EVID_MAX_INTENTOS días; después la celda queda «papelera FECHA sin borrar ID» y sale
+ * una sola alerta para que alguien lo borre a mano.
  */
 function evidenciaPurgar_() {
   var pr = PropertiesService.getScriptProperties();
   if (!pr.getProperty('EVID_CARPETA')) return null;
   var t = ahoraISO();
   if (pr.getProperty('EVID_PURGA_DIA') === t.fecha) return null;
-  var n = 0, problema = '', quedan = false;
+  var n = 0, problema = '', quedan = false, fallos = {}, fallaron = 0, cambio = false, perdidos = [], sinHoja = false;
+  try { fallos = JSON.parse(pr.getProperty('EVID_PURGA_FALLOS') || '{}') || {}; } catch (e) { fallos = {}; }
   try {
     var cfg = leerConfig(), corte = diaDespues(t.fecha, -evidenciaDiasCfg(cfg));
     var h = hoja(HOJA.per, COLS.per), ultima = h.getLastRow();
@@ -8250,26 +8278,52 @@ function evidenciaPurgar_() {
       if (!ev || /^papelera/.test(ev) || !(fechaTexto(datos[i][cF]) < corte)) continue;
       if (String(datos[i][cS] || 'PENDIENTE') === 'PENDIENTE') continue;
       if (cM >= 0 && /^(CORRESPONDE|ENTREGADO)/.test(String(datos[i][cM] || ''))) continue;
-      if (borradas.length >= EVID_MAX_PURGA) { quedan = true; break; }
+      var fa = fallos[ev];
+      if (fa && fa.d === t.fecha) continue;                      // hoy ya se intentó
+      if (borradas.length + fallaron >= EVID_MAX_PURGA) { quedan = true; break; }
+      var nota = '';
       try { DriveApp.getFileById(ev).setTrashed(true); }
-      catch (e) { if (!/no existe|not found|no item/i.test(String(e && e.message))) { problema = String((e && e.message) || e).slice(0, 160); continue; } }
-      borradas.push({ fila: i + 1, id: ev });
+      catch (e) {
+        // Si el texto dice que ya no existe, listo (alguien lo borró a mano). Con cualquier otro, se cuenta el intento
+        if (!/no existe|not found|no item|no se ha encontrado|no se encontr/i.test(String(e && e.message))) {
+          problema = String((e && e.message) || e).slice(0, 160); fallaron++; cambio = true;
+          var va = (fa ? Number(fa.n) || 0 : 0) + 1;
+          if (va < EVID_MAX_INTENTOS) {
+            fallos[ev] = { n: va, d: t.fecha };
+            if (fallaron >= EVID_MAX_SEGUIDOS && !borradas.length) break;
+            continue;
+          }
+          nota = ' sin borrar ' + ev;
+        }
+      }
+      if (fa) { delete fallos[ev]; cambio = true; }
+      borradas.push({ fila: i + 1, id: ev, nota: nota });
     }
     if (borradas.length) {
       var lock = LockService.getScriptLock();
       if (lock.tryLock(5000)) {
         try {
           borradas.forEach(function (b) {
-            if (String(h.getRange(b.fila, cE + 1).getValue()).replace(/^'/, '') === b.id) { h.getRange(b.fila, cE + 1).setValue('papelera ' + t.fecha); n++; }
+            if (String(h.getRange(b.fila, cE + 1).getValue()).replace(/^'/, '') === b.id) { h.getRange(b.fila, cE + 1).setValue('papelera ' + t.fecha + b.nota); if (b.nota) perdidos.push(b.id); else n++; }
           });
         } finally { lock.releaseLock(); }
         olvidar();
       } else quedan = true;                                     // los archivos ya están en la papelera; la celda, en la próxima vuelta
     }
-  } catch (e) { problema = String((e && e.message) || e).slice(0, 160); }
-  if (!quedan && !problema) pr.setProperty('EVID_PURGA_DIA', t.fecha);
-  if (problema) registrarAlerta('EVIDENCIAS · LIMPIEZA', null, 'No se pudieron borrar todas las fotos de más de ' +
-                                'los días configurados: ' + problema, {}, '');
+  } catch (e) { problema = String((e && e.message) || e).slice(0, 160); sinHoja = true; quedan = false; }
+  try {
+    if (cambio) pr.setProperty('EVID_PURGA_FALLOS', JSON.stringify(fallos));
+    if (!quedan) pr.setProperty('EVID_PURGA_DIA', t.fecha);
+    if (perdidos.length) {
+      registrarAlerta('EVIDENCIAS · LIMPIEZA', null, 'Drive no dejó borrar ' + perdidos.length + ' foto(s) de más de los días configurados en ' +
+                      EVID_MAX_INTENTOS + ' días de intentos. Bórralas a mano en Drive: ' + perdidos.slice(0, 10).join(', ') + '. Último error: ' + problema, {}, '');
+    }
+    // La limpieza entera no pudo correr (la hoja, los permisos de Drive): se dice una vez, no cada día
+    if (sinHoja && !pr.getProperty('EVID_PURGA_AVISO')) {
+      registrarAlerta('EVIDENCIAS · LIMPIEZA', null, 'La limpieza de fotos no pudo correr: ' + problema + '. Se vuelve a intentar cada día.', {}, '');
+      pr.setProperty('EVID_PURGA_AVISO', t.fecha);
+    } else if (!sinHoja && pr.getProperty('EVID_PURGA_AVISO')) pr.deleteProperty('EVID_PURGA_AVISO');
+  } catch (e) { }
   return { borradas: n, problema: problema };
 }
 
