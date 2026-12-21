@@ -3741,7 +3741,12 @@ function guardarEvid(){
 }
 function evidenciaPendiente(id){ return EVID.some(x=>x.id===id); }
 const plazoEvidMs = ()=>(Number(CTL.evidenciaPlazoH) > 0 ? Number(CTL.evidenciaPlazoH) : 24) * 3600000;
-/* Gestión externa con constancia (gestionFoto = OBLIGATORIA, con controlGestion). Con «No se pide», nada de esto aparece. */
+/* Etapas 4 a 7 (foto, motivo, margen del tramo, casa por emergencia y consola): su interruptor es controlEvidencia y
+   requiere además controlIncidencias. Apagado no se pide ni se abre nada nuevo; lo ya creado se sigue viendo por lo que
+   trae cada pedido (tieneEvidencia, pedidoEl), igual que en el servidor (evidenciaActiva). */
+const evidOn = ()=>ctlOn('controlIncidencias') && ctlOn('controlEvidencia');
+/* Gestión externa con constancia (gestionFoto = OBLIGATORIA, con controlGestion): si los pedidos NUEVOS la piden. No depende
+   de los controles de incidencias. Lo que ya se pidió se ve y se termina de enviar aunque luego se ponga «No se pide». */
 function gestionFotoOn(){ return ctlOn('controlGestion') && String(CTL.gestionFoto||'').trim().toUpperCase()==='OBLIGATORIA'; }
 const avisoConstancia = ()=>'La foto de la constancia sirve solo para revisar esta gestión. La ven Administración y quien aprueba la gestión, desde el panel; '+
   'nunca va por correo. Se borra a los '+(Number(CTL.evidenciaDias) > 0 ? Math.round(Number(CTL.evidenciaDias)) : 90)+' días. Para verla o pedir que se borre, escribe a RR.HH. '+
@@ -3749,13 +3754,13 @@ const avisoConstancia = ()=>'La foto de la constancia sirve solo para revisar es
 function constanciaFalta(p){ return p.tipo==='GESTION' && !!p.pideConstancia && !p.tieneEvidencia && !p.evidenciaBorrada; }
 /* Dentro del plazo para mandarla (el pedido recién hecho no trae pedidoEl: está dentro) */
 function constanciaPorReintentar(p){
-  if(!gestionFotoOn() || !constanciaFalta(p) || p.estado==='RECHAZADO') return false;
+  if(!constanciaFalta(p) || p.estado==='RECHAZADO') return false;
   if(!p.pedidoEl) return true;
   return Date.now() < new Date(p.pedidoEl.replace(' ', 'T')+':00-05:00').getTime() + plazoEvidMs();
 }
 /* Lo que ve la persona en su pedido: enviada, por enviar (con «Reintentar envío») o pendiente (con «Enviar la constancia») */
 function lineaConstancia(p){
-  if(p.tipo!=='GESTION' || !p.pideConstancia || !gestionFotoOn()) return '';
+  if(p.tipo!=='GESTION' || !p.pideConstancia) return '';
   const id = esc(p.id);
   return '<br><span style="font-size:12.5px">'+
     (p.tieneEvidencia ? '📷 Constancia enviada'
@@ -3848,7 +3853,7 @@ const AVISO_FOTO = 'La foto sirve solo para revisar esta marca. La ve RR.HH. (y,
   'nunca va por correo. Se borra a los 90 días. Para verla o pedir que se borre, escribe a RR.HH. '+
   'Fotografía el lugar o la pantalla con el error: tu cara no hace falta.';
 function evidenciaExigida(codigo){
-  return ctlOn('controlIncidencias') &&
+  return evidOn() &&
     String(CTL.evidenciaExigida || EVID_CODIGOS_DEF).split(/[,;|\s]+/).map(x=>x.trim().toUpperCase()).indexOf(codigo) >= 0;
 }
 
@@ -3994,7 +3999,9 @@ const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlD
   // Incidencias, etapa 4: la foto (qué la pide, plazo, quién la ve y cuántos días se guarda)
   'evidenciaExigida','evidenciaPlazoH','evidenciaLectores','evidenciaDias',
   // Etapa 5: minutos antes del siguiente tramo de una jornada partida en que ya se puede marcar
-  'tramoMargenMin'];
+  'tramoMargenMin',
+  // Etapas 4 a 7: su interruptor (requiere además controlIncidencias; ver evidOn)
+  'controlEvidencia'];
 const EVID_CODIGOS = [['NO_PUDE_MARCAR','No pude marcar mi llegada'],['CASA_EMERGENCIA','Trabajo desde casa por emergencia']];
 const EVID_CODIGOS_DEF = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
 /* «Desde el cuarto…» */
@@ -4035,6 +4042,11 @@ function minimoCasa(){
 function horasCasa(){
   const v = CTL.casaHorasAnticipacion, n = Number(v);
   return (v === undefined || v === '' || isNaN(n) || n < 0) ? 0 : n;
+}
+/* La anticipación que rige con esos controles, en palabras: «48 horas corridas» o «2 días hábiles» */
+function reglaCasa(c){
+  const h = Number(c.casaHorasAnticipacion), t = c.casaDiasAnticipacion, d = (t === undefined || t === null || String(t) === '' || isNaN(Number(t)) || Number(t) < 0) ? 2 : Number(t);
+  return h > 0 ? h+' hora'+(h===1?'':'s')+' corridas' : d+' día'+(d===1?'':'s')+' hábil'+(d===1?'':'es');
 }
 /* Horas corridas desde ahora hasta la hora de entrada de ese día (la programada o la de su
    turno; sin horario, las 00:00). La misma cuenta del servidor: los feriados no importan. */
@@ -4421,7 +4433,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.12';
+const APP_VERSION = '2026-12-21.13';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -5138,7 +5150,7 @@ let MIS_PERIODO = 'mes';
 /* Etapa 7 (B3): «Mis incidencias» con lo que llega en «mios» (campos compactos: sin fotos ni ubicación).
    Apagado, nada. */
 function misIncidencias(emp, per){
-  if(!ctlOn('controlIncidencias')) return '';
+  if(!evidOn()) return '';
   const cod = p=>p.incidencia || (p.tipo==='CASA' ? (p.sinAviso ? 'CASA_EMERGENCIA' : '') : INC_POR_TIPO_APP[p.tipo] || '');
   const inicio = String(CTL.incidenciasDesde || '');
   const lista = PERMISOS.filter(p=>p.empId===emp.id && cod(p) && p.fecha>=per.desde && p.fecha<=per.hasta && (!inicio || p.fecha>=inicio))
@@ -6907,12 +6919,12 @@ function intentosDe(p){
 /* Emergencia en casa que pasó el tope y espera aprobación previa: el botón no abre, pero cada
    intento llega al servidor y queda anotado para que RR.HH. pueda registrar la jornada al aprobar. */
 function casaEmergenciaPrevia(empId, f){
-  return !!empId && ctlOn('controlIncidencias') && ctlOn('controlCasa') &&
+  return !!empId && evidOn() && ctlOn('controlCasa') &&
     PERMISOS.some(p=>p.empId===empId && p.fecha===f && p.tipo==='CASA' && p.estado==='PENDIENTE' &&
                      p.incidencia==='CASA_EMERGENCIA' && p.requierePrevia);
 }
 function casaEmergenciaAbre(empId, f){
-  return ctlOn('controlIncidencias') && ctlOn('controlCasa') &&
+  return evidOn() && ctlOn('controlCasa') &&
     PERMISOS.some(p=>p.empId===empId && p.fecha===f && p.tipo==='CASA' && p.estado==='PENDIENTE' &&
                      p.incidencia==='CASA_EMERGENCIA' && !p.requierePrevia);
 }
@@ -6952,11 +6964,11 @@ function textoTopeIncidencias(emp){
 }
 /* Minutos antes del siguiente tramo en que ya se puede marcar su entrada (tramoMargenMin; 60 como siempre) */
 function margenTramo(){
-  if(!ctlOn('controlIncidencias')) return 60;
+  if(!evidOn()) return 60;
   const v = CTL.tramoMargenMin, n = Number(v);
   return (v === undefined || v === '' || isNaN(n) || n < 0) ? 60 : n;
 }
-/* El formulario de la incidencia dentro de «¿Problemas para marcar?» (solo con controlIncidencias) */
+/* El formulario de la incidencia dentro de «¿Problemas para marcar?» (solo con controlEvidencia) */
 function formIncidencia(emp, pideFoto){
   const cuenta = textoTopeIncidencias(emp);
   return '<div style="font-size:13px;line-height:1.45;margin:4px 0 10px">Registra tu llegada: queda la hora de ahora ('+hhmm(new Date())+') '+
@@ -6994,8 +7006,8 @@ function puedeRegistrarLlegada(emp){
 
 function ayudaMarcar(emp){
   const items = diagnosticoMarcaje(emp);
-  // Etapa 5: con el control de incidencias, motivo, foto y contador (apagado, como siempre)
-  const inc = ctlOn('controlIncidencias'), pideFoto = inc && evidenciaExigida('NO_PUDE_MARCAR');
+  // Etapa 5: con controlEvidencia, motivo, foto y contador (apagado, como siempre)
+  const inc = evidOn(), pideFoto = inc && evidenciaExigida('NO_PUDE_MARCAR');
   let foto = null;
   const problemas = items.filter(x=>!x.ok);
   const sop = numeroWhatsApp(CFG.whatsappSoporte);
@@ -7086,9 +7098,9 @@ function pintarPermiso(emp){
          (p.fecha>hoyISO() || !jornadaDe(emp.id, p.fecha).entrada)
           ? '<br><span style="font-size:12.5px"><b>Marca tu entrada desde donde estés</b>, a partir de las '+esc(desdeGestion(p.hora))+'.</span>' : '')+
         (p.comentario ? '<br><span style="font-size:12.5px">'+esc(p.comentario)+'</span>' : '')+
-        (p.incidencia && ctlOn('controlIncidencias') && (p.tieneEvidencia || evidenciaPendiente(p.id))
+        (p.incidencia && (p.tieneEvidencia || evidenciaPendiente(p.id))
           ? '<br><span style="font-size:12.5px">📷 '+(p.tieneEvidencia ? 'Foto enviada' : 'Foto por enviar: sale sola cuando haya señal')+'</span>' : '')+
-        (p.requierePrevia && p.estado==='PENDIENTE' && ctlOn('controlIncidencias')
+        (p.requierePrevia && p.estado==='PENDIENTE' && evidOn()
           ? '<br><span style="font-size:12.5px">Espera aprobación de RR.HH. para contar.</span>' : '')+
         lineaConstancia(p)+
       '</div>';
@@ -7180,7 +7192,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
       '<input type="checkbox" id="pkEmer" style="margin-top:3px;width:18px;height:18px;flex:none">'+
       '<span>Es una emergencia: enviarlo igual. Quedará registrado como pedido <b>sin aviso</b>.</span></label>'+
     // Incidencias, etapa 6: la foto de la emergencia (la constancia o la situación) y el contador
-    (!(ctlOn('controlIncidencias') && ctlOn('controlCasa')) ? '' : '<div id="pkEvid" style="display:none;margin:4px 0 6px">'+
+    (!(evidOn() && ctlOn('controlCasa')) ? '' : '<div id="pkEvid" style="display:none;margin:4px 0 6px">'+
       '<label for="pkEvFoto" style="font-size:13px;font-weight:700;display:block">Foto de la constancia o de la situación</label>'+
       '<input type="file" id="pkEvFoto" accept="image/*" capture="environment" style="display:block;margin:4px 0 6px;width:100%">'+
       '<div id="pkEvPrev" style="font-size:12px;color:var(--muted)"></div>'+
@@ -7454,7 +7466,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
                                           adjunto: conFoto ? adjunto : '', adjuntoUrl,
                                           sinCorreo: f !== dias[0]},
                                           emergencia === undefined ? {} : {emergencia},
-                                          emergencia && ctlOn('controlIncidencias') ? {deviceId: idDispositivo(), equipo: infoEquipo()} : {},
+                                          emergencia && evidOn() ? {deviceId: idDispositivo(), equipo: infoEquipo()} : {},
                                           avisoFoto ? {fotoFallida:true} : {}),
                               conFoto ? {timeout:90000, soloPost:true} : {timeout:20000});
           if(r && r.ok){
@@ -10761,7 +10773,7 @@ function fichaReporte(id, ahora, verMarcajes){
       '<button class="btn btn-sm" id="fMar">Ver sus marcajes</button>'+
       '<button class="btn btn-sm btn-line" id="fRep">Ver su reporte día por día</button>'+
       '<button class="btn btn-sm btn-line" id="fWa">'+ico('chat')+' Enviarle su reporte</button>'+
-      (ctlOn('controlIncidencias') ? '<button class="btn btn-sm btn-line" id="fInc">Incidencias</button>' : '')+'</div></div>';
+      (evidOn() ? '<button class="btn btn-sm btn-line" id="fInc">Incidencias</button>' : '')+'</div></div>';
   document.body.appendChild(m);
   m.querySelector('#fX').onclick = ()=>m.remove();
   m.onclick = ev=>{ if(ev.target===m) m.remove(); };
@@ -11877,7 +11889,7 @@ function tabPermisos(b){
         ' solicitud'+(pend.length===1?'':'es')+' esperando tu respuesta.</b> '+
         'Mientras no las resuelvas, esos días se cuentan como cualquier otro.</div>'
       : '<div class="alert alert-ok" style="margin-bottom:16px">✓ No hay solicitudes pendientes.</div>')+
-    (ctlOn('controlIncidencias') ? '<div style="margin:-6px 0 14px"><button class="btn btn-sm btn-line" id="pIncEq">Incidencias del equipo</button></div>' : '')+
+    (evidOn() ? '<div style="margin:-6px 0 14px"><button class="btn btn-sm btn-line" id="pIncEq">Incidencias del equipo</button></div>' : '')+
 
     (pend.length
       ? '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 8px">'+
@@ -11896,7 +11908,7 @@ function tabPermisos(b){
     '<div class="filters" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">'+
       '<div>'+lbl('Buscar')+'<input class="sel" id="fpT" placeholder="Nombre o motivo" value="'+esc(f.texto)+'"></div>'+
       '<div>'+lbl('Tipo')+'<select class="sel" id="fpTi">'+opt('','Todos',f.tipo)+
-        (ctlOn('controlIncidencias') ? opt('INCIDENCIAS','Incidencias (todas)',f.tipo) : '')+
+        (evidOn() ? opt('INCIDENCIAS','Incidencias (todas)',f.tipo) : '')+
         tiposEnPanel().map(t=>opt(t.id,t.nombre,f.tipo)).join('')+'</select></div>'+
       '<div>'+lbl('Estado')+'<select class="sel" id="fpE">'+opt('','Todos',f.estado)+
         opt('APROBADO','Aprobados',f.estado)+opt('RECHAZADO','Rechazados',f.estado)+'</select></div>'+
@@ -12050,7 +12062,7 @@ function consolaPersona(empId){
           (x.requierePrevia ? '<span class="tag tag-warn">APROBACIÓN PREVIA</span>' : '')+
           (x.memorandum==='CORRESPONDE' ? '<span class="tag tag-bad">CORRESPONDE MEMORÁNDUM</span>' : x.memorandum==='ENTREGADO' ? '<span class="tag tag-ok">MEMORÁNDUM ENTREGADO</span>' : '')+
           (x.evidencia==='CON_FOTO' ? '<span class="tag tag-ok">CON FOTO</span>' : x.evidencia==='BORRADA' ? '<span class="tag tag-neutral">FOTO BORRADA</span>' :
-            (x.incidencia==='NO_PUDE_MARCAR' || x.incidencia==='CASA_EMERGENCIA') && evidenciaExigida(x.incidencia) ? '<span class="tag tag-neutral">SIN FOTO</span>' : '')+
+            x.pidioFoto ? '<span class="tag tag-neutral">SIN FOTO</span>' : '')+
           (x.evidencia==='CON_FOTO' && r.veFoto ? '<button class="btn btn-sm btn-line" data-cnfoto="'+esc(x.id)+'">'+ico('clip')+' Ver foto</button>' : '')+
         '</div></div>';
     };
@@ -12118,9 +12130,9 @@ function consolaEquipo(){
 /* Etapa 4: la foto de la incidencia, solo para quien el servidor deja verla (VE_EVID) */
 function botonFoto(p){
   if(p.tipo==='GESTION' && p.pideConstancia)
-    return p.tieneEvidencia && gestionFotoOn() && VE_CONST
+    return p.tieneEvidencia && VE_CONST
       ? '<button class="btn btn-sm btn-line" data-evid="'+esc(p.id)+'">'+ico('clip')+' Ver constancia</button>' : '';
-  return p.tieneEvidencia && ctlOn('controlIncidencias') && VE_EVID
+  return p.tieneEvidencia && VE_EVID
     ? '<button class="btn btn-sm btn-line" data-evid="'+esc(p.id)+'">'+ico('clip')+' Ver foto</button>' : '';
 }
 function verEvidencia(id, bt){
@@ -12202,7 +12214,7 @@ function conMapa(p, html){
 /* Gestión con constancia: antes de resolver, la foto (si llegó y quien resuelve puede verla) o el aviso de que falta */
 function avisoConstanciaResolver(ps){
   const g = ps.filter(p=>p.tipo==='GESTION' && p.pideConstancia);
-  if(!g.length || !gestionFotoOn()) return '';
+  if(!g.length) return '';
   const sin = g.filter(p=>!p.tieneEvidencia), con = g.filter(p=>p.tieneEvidencia);
   return (sin.length ? '<div class="alert alert-warn" id="rsConstFalta" style="margin-bottom:12px;text-align:left">⚠ <b>Falta la constancia</b>'+
             (g.length>1 ? ' en '+sin.length+' de '+g.length : '')+': '+
@@ -13592,13 +13604,18 @@ async function tabControles(b){
       '<p class="hint">El permiso «Trabajar desde casa» se pide con anticipación. Con menos, la app lo deja enviar solo como emergencia '+
         'y queda marcado <b>sin aviso</b>. Lo resuelve quien diga la lista y avisa por correo a quien aprueba y a Gerencia.</p>'+
       sw('controlCasa')+
-      // Gerencia: 48 horas de anticipación. Sin la fila en Config se propone el valor de fábrica (DEF_CFG) y se guarda con el botón
+      // Gerencia: 48 horas de anticipación. Sin la fila en Config y con el control APAGADO se propone el valor de fábrica (DEF_CFG)
+      // y se guarda con el botón (no cambia nada hasta encenderlo). Con el control ENCENDIDO el campo queda vacío: guardar otra cosa
+      // no cambia la regla que rige; para pasar a 48 horas hay que ponerlas a propósito y confirmarlo
       '<div class="frow"><div><label>Horas de anticipación</label>'+
         '<input id="ctl_casaHorasAnticipacion" data-opt="casaHorasAnticipacion" type="number" min="0" step="1" value="'+
-          esc(CTL.casaHorasAnticipacion == null ? String(DEF_CFG.casaHorasAnticipacion) : v('casaHorasAnticipacion'))+'" placeholder="48">'+
+          esc(v('casaHorasAnticipacion') === '' && !ctlOn('controlCasa') ? String(DEF_CFG.casaHorasAnticipacion) : v('casaHorasAnticipacion'))+'" placeholder="Sin horas: rigen los días hábiles">'+
+        (v('casaHorasAnticipacion') === '' && ctlOn('controlCasa')
+          ? '<div class="alert alert-warn" id="ctlHorasNota" style="margin:8px 0 0;text-align:left"><b>Hoy rige: '+esc(reglaCasa(CTL))+'.</b> Gerencia pidió 48 horas. '+
+            'Guardar otros cambios no toca esta regla. <button type="button" class="btn btn-sm btn-line" id="ctlHoras48" style="margin-top:6px">Usar 48 horas</button></div>' : '')+
         ayuda('48 horas de anticipación: horas corridas desde que llega el pedido hasta su hora de entrada de ese día (la programada o la de su turno; sin horario, las 00:00). '+
-              'Los feriados no cambian la cuenta. 0: se usan los días hábiles de abajo.'+
-              (CTL.casaHorasAnticipacion == null ? ' <b>Todavía no está guardado:</b> hasta que pulses Guardar rigen los días hábiles.' : ''))+'</div></div>'+
+              'Los feriados no cambian la cuenta. 0 o vacío: se usan los días hábiles de abajo.'+
+              (v('casaHorasAnticipacion') === '' && !ctlOn('controlCasa') ? ' <b>Todavía no está guardado:</b> se guarda con el botón y rige cuando enciendas este control.' : ''))+'</div></div>'+
       num('casaDiasAnticipacion', 'Días hábiles de anticipación (solo con 0 horas)', '2', 'Lunes a viernes sin feriados, sin contar hoy ni el día pedido. Pedido el lunes, para el jueves hay 2.')+
       txt('casaAprobadores', 'Usuarios que aprueban o rechazan', 'barbara', 'Separados por coma. Vacío: administradores y quienes aprueban permisos.')+
       '<div class="frow"><div><label>Jefe de área</label><select id="ctl_casaJefe" data-opt="casaJefe">'+
@@ -13689,9 +13706,26 @@ async function tabControles(b){
           'Más lejos que eso, y sin que la sede quepa en el margen de error de la lectura, va a aprobación previa.')+
       '<div class="frow"><div><label>Cuenta desde</label><input id="ctl_incidenciasDesde" data-opt="incidenciasDesde" type="date" value="'+esc(v('incidenciasDesde'))+'">'+
         ayuda('Se llena sola al encender. Lo anterior a esta fecha no gasta del tope.')+'</div></div>'+
-      num('tramoMargenMin', 'Minutos antes del siguiente tramo en que ya se puede marcar', '60',
-          'Jornada partida: quien llega antes de su segundo tramo puede marcar su entrada desde ese margen. Vacío: 60, como siempre.')+
-      '<p class="hint" style="margin-top:18px">Foto de la incidencia. Después de registrar el pedido, el celular pide una foto del lugar o de la '+
+      '<p class="hint" style="margin-top:18px">Olvidos de salida. Cada «Olvidé marcar mi salida» se cuenta por día: pedirlo varias veces '+
+        'el mismo día cuenta uno, y uno rechazado también cuenta. Pasado este tope la solicitud se registra igual y queda marcada '+
+        '<b>corresponde memorándum</b> (o <b>no aplica</b> si la persona no está en planilla), con un correo aparte a quien carga las '+
+        'marcas manuales. Es un tope aparte del de arriba.</p>'+
+      num('olvidoSalidaTope', 'Olvidos de salida al mes sin consecuencia', '3', '0: sin tope.')+
+      '<div class="frow"><div><label>Memorándum</label><select id="ctl_memorandumModo" data-opt="memorandumModo">'+
+        [['','Avisar: marca la solicitud y manda el correo'],['apagado','Apagado: solo el aviso de siempre desde el tercer olvido']]
+          .map(([k,t])=>'<option value="'+k+'"'+(v('memorandumModo').toLowerCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select>'+
+        ayuda('El documento del memorándum se prepara aparte; aquí solo se registra que corresponde y cuándo se entregó.')+'</div></div>'+
+    '</div>'+
+
+    '<div class="cfg" style="grid-column:1/-1"><h3>Evidencia de las incidencias'+estado('controlEvidencia')+'</h3>'+
+      '<p class="hint">En «No pude marcar» y en el trabajo desde casa por emergencia, la app pide el motivo y una <b>foto</b>, y dice cuántas incidencias '+
+        'lleva la persona. Una emergencia dentro del tope deja marcar desde casa y esas marcas quedan <b>por revisar</b> con su pedido (con <b>Trabajo desde casa</b> encendido). '+
+        'Cada persona ve «Mis incidencias» en su celular y aquí aparece la consola por persona y del equipo. '+
+        'Si lo apagas, no se pide nada nuevo y lo ya registrado se conserva y se termina de revisar.</p>'+
+      '<div class="alert alert-warn" id="ctlEvidNec" style="margin-bottom:12px;text-align:left'+(ctlOn('controlIncidencias')?';display:none':'')+'">Necesita <b>Incidencias y copias de solicitudes</b>, '+
+        'que está apagado: mientras siga así, este control no hace nada aunque lo enciendas.</div>'+
+      sw('controlEvidencia')+
+      '<p class="hint" style="margin-top:18px">La foto. Después de registrar el pedido, el celular pide una foto del lugar o de la '+
         'pantalla con el error y la envía aparte: si no sale, el pedido vale igual y la foto se reintenta sola. Se guarda en una carpeta privada '+
         'de Drive, nunca va por correo y solo se ve desde aquí, con «Ver foto».</p>'+
       (()=>{ const sel = (v('evidenciaExigida')||EVID_CODIGOS_DEF).split(/[,;|\s]+/).map(x=>x.trim().toUpperCase());
@@ -13702,15 +13736,8 @@ async function tabControles(b){
       num('evidenciaPlazoH', 'Horas para que llegue la foto', '24', 'Pasado ese plazo la foto ya no se recibe y el pedido queda «sin evidencia».')+
       num('evidenciaDias', 'Días que se guarda la foto', '90', 'Después va a la papelera de Drive. No se borran las de pedidos pendientes ni las de un memorándum.')+
       txt('evidenciaLectores', 'Quiénes ven las fotos', 'barbara', 'Separados por coma. Vacío: quienes aprueban trabajo desde casa y quienes cargan marcas manuales. Administración siempre.')+
-      '<p class="hint" style="margin-top:18px">Olvidos de salida. Cada «Olvidé marcar mi salida» se cuenta por día: pedirlo varias veces '+
-        'el mismo día cuenta uno, y uno rechazado también cuenta. Pasado este tope la solicitud se registra igual y queda marcada '+
-        '<b>corresponde memorándum</b> (o <b>no aplica</b> si la persona no está en planilla), con un correo aparte a quien carga las '+
-        'marcas manuales. Es un tope aparte del de arriba.</p>'+
-      num('olvidoSalidaTope', 'Olvidos de salida al mes sin consecuencia', '3', '0: sin tope.')+
-      '<div class="frow"><div><label>Memorándum</label><select id="ctl_memorandumModo" data-opt="memorandumModo">'+
-        [['','Avisar: marca la solicitud y manda el correo'],['apagado','Apagado: solo el aviso de siempre desde el tercer olvido']]
-          .map(([k,t])=>'<option value="'+k+'"'+(v('memorandumModo').toLowerCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select>'+
-        ayuda('El documento del memorándum se prepara aparte; aquí solo se registra que corresponde y cuándo se entregó.')+'</div></div>'+
+      num('tramoMargenMin', 'Minutos antes del siguiente tramo en que ya se puede marcar', '60',
+          'Jornada partida: quien llega antes de su segundo tramo puede marcar su entrada desde ese margen. Vacío: 60, como siempre.')+
     '</div>'+
 
     seccionKiosco(estado('controlKiosco'), sw)+
@@ -13736,6 +13763,10 @@ async function tabControles(b){
 
   pintarKioscos(b);
   pintarSelectores(b, us); atarSelectores(b, us);
+  // La evidencia necesita Incidencias: el aviso sigue a los dos interruptores antes de guardar
+  const swInc = b.querySelector('#ctl_controlIncidencias'), avEvid = ()=>{ b.querySelector('#ctlEvidNec').style.display = swInc.value==='1' ? 'none' : ''; };
+  swInc.addEventListener('change', avEvid);
+  if(b.querySelector('#ctlHoras48')) b.querySelector('#ctlHoras48').onclick = ()=>{ const i = b.querySelector('#ctl_casaHorasAnticipacion'); i.value = '48'; i.dispatchEvent(new Event('input', {bubbles:true})); };
   const bar = b.querySelector('#ctlBar');
   const sucio = ()=>{ bar.classList.add('sucio'); b.querySelector('#ctlTxt').textContent = '✏️ Tienes cambios sin guardar'; };
   b.addEventListener('input', ev=>{ if(!ev.target.closest('#ctlBar')) sucio(); });
@@ -13745,7 +13776,7 @@ async function tabControles(b){
   if(CTL_BORRADOR){                       // un guardado que falló después de salir de la pestaña
     const l = campos(), d = CTL_BORRADOR;
     CTL_BORRADOR = null;
-    if(l.length === d.length){ l.forEach((x, i)=>{ if(x.type==='checkbox') x.checked = d[i]; else x.value = d[i]; }); sucio(); pintarSelectores(b, us); }
+    if(l.length === d.length){ l.forEach((x, i)=>{ if(x.type==='checkbox') x.checked = d[i]; else x.value = d[i]; }); sucio(); pintarSelectores(b, us); avEvid(); }
   }
 
   b.querySelector('#ctlG').onclick = async ()=>{
@@ -13787,8 +13818,6 @@ async function tabControles(b){
     if(copiaMalos.length) return err('Quiénes reciben la copia: correo no válido: '+esc(copiaMalos.join(', '))+'.');
     val.correoGerencia = val.correoGerencia.split(/[,;\s]+/).filter(Boolean).join(', ');
 
-    // Horas de aviso de casa vacías: se guarda 0 (sin la fila, el panel volvería a proponer 48)
-    if(val.casaHorasAnticipacion==='') val.casaHorasAnticipacion = '0';
     for(const [k, nombre, max] of [['casaHorasAnticipacion','Horas de anticipación',720],['casaDiasAnticipacion','Días hábiles de anticipación',30],['casaTopeMes','Tope de días desde casa',31],
                                    ['diferidoHorasMax','Horas de retraso',720],['diferidoMinRevisar','Minutos de retraso',240],
                                    ['incidenciaTopeMes','Incidencias sin aprobación previa',31],['incidenciaDistMax','Metros de la sede',50000],
@@ -13798,6 +13827,9 @@ async function tabControles(b){
       if(val[k]==='') continue;
       if(!/^\d+$/.test(val[k]) || +val[k] > max) return err(esc(nombre)+': escribe un número entero entre 0 y '+max+'.');
     }
+    // Con Trabajo desde casa ya encendido, un cambio de la regla de anticipación nunca pasa sin decirlo
+    if(ctlOn('controlCasa') && val.controlCasa==='true' && reglaCasa(val) !== reglaCasa(CTL) && !confirm(
+         'Trabajo desde casa: hoy rige una anticipación de '+reglaCasa(CTL)+'. Al guardar pasará a '+reglaCasa(val)+' para todos los pedidos nuevos.\n\n¿Guardar?')) return;
     if(val.diferidoHorasMax==='0') return err('Horas de retraso: tiene que ser 1 o más.');
     if(val.diferidoMinRevisar!=='' && !isNaN(tol) && +val.diferidoMinRevisar > tol)
       return err('Minutos de retraso: no puede pasar la tolerancia ('+tol+' min). Si fuera más, atrasar el reloj menos que ese margen borraría una tardanza sin revisión.');
