@@ -353,6 +353,8 @@ function enrutar(p) {
     case 'memorandum':  return rolDe(p) ? entregarMemorandum(p) : NO_AUTORIZADO;
     // Incidencias, etapa 4: ver la foto (administración y la lista evidenciaLectores). Apagado: desconocida.
     case 'verevidencia': return evidenciaVer(p);
+    // Incidencias, etapa 7: la consola por persona y del equipo (admin, vista y área con su gente). Apagado: desconocida.
+    case 'consola':     return consola(p);
     case 'programar':   return puedeProgramar(p) ? guardarProgramacion(p)    : NO_AUTORIZADO;
     case 'notasprog':   return rolDe(p) === 'admin' ? guardarNotasProg(p)     : NO_AUTORIZADO;
     case 'reparar':     return rolDe(p) === 'admin' ? repararTodo()           : NO_AUTORIZADO;
@@ -8075,4 +8077,113 @@ function evidenciaPurgar_() {
   if (problema) registrarAlerta('EVIDENCIAS · LIMPIEZA', null, 'No se pudieron borrar todas las fotos de más de ' +
                                 'los días configurados: ' + problema, {}, '');
   return { borradas: n, problema: problema };
+}
+
+/* ===================== Incidencias, etapa 7 (B3): la consola ===================== */
+/* Por persona ({empId, desde, hasta}): sus solicitudes del periodo leídas de la fila completa
+   (sin coordenadas ni la foto: la foto se abre aparte con verevidencia), sus marcas por revisar
+   y los contadores que usa el servidor para los topes. Sin empId, la vista del equipo: quién
+   está en el tope, quién lo estuvo dos periodos seguidos y los memorándums por entregar.
+   Administración y vista ven a todos; el jefe de área, solo su gente. Faltas y tardanzas no
+   se calculan aquí: el panel usa el mismo cálculo de sus reportes. Apagado: desconocida. */
+var CONSOLA_MAX_DIAS = 400;
+
+function consola(p) {
+  var cfg = leerConfig();
+  if (!incidenciasActivas(cfg)) return accionDesconocida_('consola');
+  var rol = rolDe(p);
+  if (rol !== 'admin' && rol !== 'vista' && rol !== 'area') return NO_AUTORIZADO;
+  var amb = rol === 'area' ? ambitoDe(p) : null;
+  var x = quienPide(p), veFoto = !!x && puedeVerEvidencia(cfg, x);
+  var hoy = ahoraISO().fecha, emps = leerPersonal(), perm = leerPermisos();
+  var t = { inc: numeroCfg(cfg, 'incidenciaTopeMes', 3, false), olv: numeroCfg(cfg, 'olvidoSalidaTope', 3, false),
+            casa: numeroCfg(cfg, 'casaTopeMes', 0, false), cod: listaCodigosCfg(cfg, 'incidenciaTopeCodigos', INC_TOPE_CODIGOS) };
+  if (!p.empId) return consolaEquipo_(cfg, amb, emps, perm, hoy, t);
+  var emp = emps.filter(function (e) { return e.id === String(p.empId); })[0];
+  if (!emp) return { ok: false, error: 'No encontré a esa persona.' };
+  if (amb && !amb.ids[emp.id]) return { ok: false, motivo: 'no_autorizado', error: 'Solo ves lo de tu equipo.' };
+  var desde = String(p.desde || hoy.slice(0, 8) + '01'), hasta = String(p.hasta || hoy);
+  var RE = /^\d{4}-\d{2}-\d{2}$/;
+  if (!RE.test(desde) || !RE.test(hasta) || desde > hasta || diaDespues(desde, CONSOLA_MAX_DIAS) < hasta) {
+    return { ok: false, error: 'Revisa el periodo: desde y hasta, de como máximo ' + CONSOLA_MAX_DIAS + ' días.' };
+  }
+  var ref = hasta < hoy ? hasta : hoy;
+  var ci = contarIncidencias(emp, ref, t.cod, cfg, perm), co = contarIncidencias(emp, ref, ['OLVIDO_SALIDA'], cfg, perm, true);
+  var casa = { conAviso: {}, sinAviso: {}, mes: {} };
+  var lista = filas(HOJA.per, COLS.per).filter(function (f) {
+    var d = fechaTexto(f.fecha);
+    return f.id && String(f.emp_id) === emp.id && d >= desde && d <= hasta;
+  }).map(function (f) {
+    var o = consolaFila_(f);
+    if (o.tipo === 'CASA' && o.estado !== 'RECHAZADO') (o.sinAviso ? casa.sinAviso : casa.conAviso)[o.fecha] = true;
+    return o;
+  }).sort(function (a, b) { return a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : 0; });
+  perm.forEach(function (q) {
+    if (q.empId === emp.id && q.tipo === 'CASA' && q.estado !== 'RECHAZADO' && q.fecha.slice(0, 7) === ref.slice(0, 7)) casa.mes[q.fecha] = true;
+  });
+  var revisar = filasDesde(HOJA.mar, COLS.mar, desde).filter(function (m) {
+    var d = fechaTexto(m.fecha);
+    return String(m.emp_id) === emp.id && d >= desde && d <= hasta && String(m.revision || '') === 'POR_REVISAR';
+  }).map(function (m) {
+    return { id: String(m.id), fecha: fechaTexto(m.fecha), hora: horaTexto(m.hora), tipo: String(m.tipo || ''),
+             motivo: String(m.revision_motivo || '') };
+  });
+  return {
+    ok: true, empId: emp.id, nombre: emp.nombre, desde: desde, hasta: hasta, ref: ref, veFoto: veFoto,
+    periodo: ventana30Inc(cfg) ? '30dias' : 'mes',
+    contadores: {
+      incidencias: ci.n, incidenciasTope: t.inc, olvidos: co.n, olvidosTope: t.olv,
+      memorandums: lista.filter(function (o) { return o.memorandum === 'CORRESPONDE'; }).length,
+      casaConAviso: Object.keys(casa.conAviso).length, casaSinAviso: Object.keys(casa.sinAviso).length,
+      casaMes: Object.keys(casa.mes).length, casaTope: t.casa, porRevisar: revisar.length
+    },
+    solicitudes: lista, porRevisar: revisar
+  };
+}
+
+/* Una fila de Permisos para la consola: lo que sirve para revisar, sin coordenadas ni el archivo. */
+function consolaFila_(f) {
+  var limpio = function (v) { return String(v == null ? '' : v).replace(/^'/, ''); };
+  var ev = limpio(f.evidencia), sinAviso = String(f.sin_aviso || '').toUpperCase() === 'SI';
+  var o = {
+    id: String(f.id), fecha: fechaTexto(f.fecha), tipo: String(f.tipo || ''), estado: String(f.estado || 'PENDIENTE'),
+    hora: horaTexto(f.hora), horaFin: horaTexto(f.hora_fin), motivo: String(f.motivo || '').slice(0, 200),
+    comentario: String(f.comentario || '').slice(0, 200), resueltoPor: String(f.resuelto_por || ''),
+    llegada: Object.prototype.toString.call(f.ts_servidor) === '[object Date]' ? Utilities.formatDate(f.ts_servidor, TZ, 'yyyy-MM-dd HH:mm') : '',
+    sinAviso: sinAviso
+  };
+  o.incidencia = String(f.incidencia || '') || (o.tipo === 'CASA' ? (sinAviso ? 'CASA_EMERGENCIA' : '') : (INC_POR_TIPO[o.tipo] || ''));
+  if (f.incidencia_motivo) o.incidenciaMotivo = String(f.incidencia_motivo);
+  if (String(f.cuenta_tope || '').toUpperCase() === 'SI') o.cuentaTope = true;
+  if (f.tope_n) o.topeN = limpio(f.tope_n);
+  if (String(f.requiere_previa || '').toUpperCase() === 'SI') o.requierePrevia = true;
+  if (f.requiere_motivo) o.requiereMotivo = String(f.requiere_motivo);
+  if (f.dist !== '' && f.dist != null && !isNaN(Number(f.dist))) o.dist = Math.round(Number(f.dist));
+  if (f.dispositivo) o.celular = '…' + String(f.dispositivo).slice(-6);
+  if (ev) o.evidencia = /^papelera/.test(ev) ? 'BORRADA' : 'CON_FOTO';
+  if (f.evidencia_el) o.evidenciaEl = limpio(f.evidencia_el);
+  if (f.evidencia_vista) o.vistas = String(f.evidencia_vista).split('; ').length;
+  if (f.intentos) o.intentos = limpio(f.intentos).slice(0, 60);
+  if (f.marca_ids) o.marcas = String(f.marca_ids).split(',').filter(function (s) { return s; }).length;
+  if (f.memorandum) o.memorandum = String(f.memorandum).split(' ')[0];
+  return o;
+}
+
+/* La vista del equipo: con la memoria de Permisos (compacta), sin leer la hoja entera. */
+function consolaEquipo_(cfg, amb, emps, perm, hoy, t) {
+  var antes = ventana30Inc(cfg) ? diaDespues(hoy, -30) : diaDespues(hoy.slice(0, 8) + '01', -1);
+  var out = [];
+  emps.forEach(function (e) {
+    if (!e.activo || (amb && !amb.ids[e.id])) return;
+    var n = contarIncidencias(e, hoy, t.cod, cfg, perm).n, a = contarIncidencias(e, antes, t.cod, cfg, perm).n;
+    var o = contarIncidencias(e, hoy, ['OLVIDO_SALIDA'], cfg, perm, true).n;
+    var memos = perm.filter(function (q) { return q.empId === e.id && q.memorandum === 'CORRESPONDE'; }).length;
+    if (!n && !a && !o && !memos) return;
+    out.push({ empId: e.id, nombre: e.nombre, area: e.area, incidencias: n, anterior: a, olvidos: o, memorandums: memos,
+               enTope: t.inc > 0 && n >= t.inc, dosSeguidos: t.inc > 0 && n >= t.inc && a >= t.inc,
+               olvidosPasados: t.olv > 0 && o > t.olv });
+  });
+  out.sort(function (x, y) { return (y.incidencias - x.incidencias) || (y.memorandums - x.memorandums) || x.nombre.localeCompare(y.nombre); });
+  return { ok: true, equipo: out, hoy: hoy, antes: antes, periodo: ventana30Inc(cfg) ? '30dias' : 'mes',
+           incidenciasTope: t.inc, olvidosTope: t.olv };
 }

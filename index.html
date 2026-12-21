@@ -4019,6 +4019,7 @@ const RE_CASA = /\b(casa|home ?office|teletrabaj\w*|remot[oa]s?|domicilio)\b/i;
 /* Por qué quedó una marca por revisar, en palabras */
 const RAZON_REVISION = {
   CELULAR_NUEVO:'Celular nuevo, pendiente de aprobación',
+  INCIDENCIA_CASA:'Marcó desde casa con un pedido de emergencia; se resuelve con el pedido',
   CELULAR_COMPARTIDO:'Ese celular ya marcó hoy por otra persona',
   DIFERIDO_TARDE:'Enviada con muchas horas de retraso; vale la hora del celular',
   DIFERIDO_HORA:'Enviada con retraso; con la hora de llegada tendría tardanza',
@@ -4363,7 +4364,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.6';
+const APP_VERSION = '2026-12-21.8';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -5076,6 +5077,36 @@ function dibujarReportePersona(r, periodo){
    botón para pedir la corrección; los más antiguos, ya no se pueden pedir desde
    la app y se ven así. */
 let MIS_PERIODO = 'mes';
+/* Etapa 7 (B3): «Mis incidencias» con lo que llega en «mios» (campos compactos: sin fotos ni ubicación).
+   Apagado, nada. */
+function misIncidencias(emp, per){
+  if(!ctlOn('controlIncidencias')) return '';
+  const cod = p=>p.incidencia || (p.tipo==='CASA' ? (p.sinAviso ? 'CASA_EMERGENCIA' : '') : INC_POR_TIPO_APP[p.tipo] || '');
+  const inicio = String(CTL.incidenciasDesde || '');
+  const lista = PERMISOS.filter(p=>p.empId===emp.id && cod(p) && p.fecha>=per.desde && p.fecha<=per.hasta && (!inicio || p.fecha>=inicio))
+                        .sort((a,b)=>b.fecha.localeCompare(a.fecha));
+  const conRech = String(CTL.incidenciaCuentaRechazadas || '').toUpperCase() !== 'NO';
+  const codigos = String(CTL.incidenciaTopeCodigos || TOPE_CODIGOS_DEF).split(/[,;|\s]+/).map(x=>x.trim().toUpperCase());
+  const n = new Set(lista.filter(p=>codigos.indexOf(cod(p))>=0 && (conRech || p.estado!=='RECHAZADO')).map(p=>p.fecha+'|'+cod(p))).size;
+  const o = new Set(lista.filter(p=>cod(p)==='OLVIDO_SALIDA').map(p=>p.fecha)).size;
+  const tope = topeIncidencias(), topeO = CTL.olvidoSalidaTope == null || String(CTL.olvidoSalidaTope) === '' ? 3 : (Number(CTL.olvidoSalidaTope) || 0);
+  if(!lista.length) return '<div style="font-size:13px;margin:-4px 0 12px;color:var(--muted)">Mis incidencias: ninguna en este periodo.</div>';
+  const que = p=>{
+    if(p.estado==='RECHAZADO') return 'Rechazada'+(p.comentario ? ': «'+p.comentario+'»' : '');
+    if(p.estado==='APROBADO') return 'Aprobada';
+    return p.requierePrevia ? 'Espera aprobación de RR.HH. antes de contar' : 'Pendiente: RR.HH. la revisa';
+  };
+  return '<div style="margin:-2px 0 12px;padding:10px;border-radius:12px;background:var(--surface-2)">'+
+    '<div style="font-weight:800;font-size:14px;margin-bottom:6px">Mis incidencias</div>'+
+    '<div style="font-size:12.5px;margin-bottom:6px">Incidencias: <b>'+n+(tope ? ' de '+tope : '')+'</b> · Olvidos de salida: <b>'+o+(topeO ? ' de '+topeO : '')+'</b>'+
+      (String(CTL.incidenciaVentana||'').toLowerCase()==='30dias' ? '<br><span style="color:var(--muted)">El tope se cuenta en 30 días corridos.</span>' : '')+'</div>'+
+    lista.map(p=>'<div style="padding:6px 0;border-top:1px solid var(--line);font-size:12.5px" data-minc="'+esc(p.id)+'">'+
+      '<b>'+esc(diaCorto(p.fecha))+'</b> · '+esc(INC_NOMBRES[cod(p)] || tipoPermiso(p.tipo).nombre)+
+      '<div style="color:'+(p.estado==='RECHAZADO'?'var(--danger-text)':p.estado==='APROBADO'?'var(--ok-text)':'var(--muted)')+';font-weight:700">'+esc(que(p))+'</div>'+
+      (p.tieneEvidencia ? '<div style="color:var(--muted)">📷 Evidencia enviada</div>' : evidenciaPendiente(p.id) ? '<div style="color:var(--muted)">📷 Foto por enviar (sale sola con señal)</div>' : '')+
+      (p.memorandum==='CORRESPONDE' ? '<div style="color:var(--danger-text)">Pasaste el tope de olvidos: RR.HH. evalúa un memorándum.</div>' : '')+
+    '</div>').join('')+'</div>';
+}
 async function verMisMarcas(emp){
   const m = document.createElement('div'); m.className = 'modal';
   document.body.appendChild(m);
@@ -5115,6 +5146,7 @@ async function verMisMarcas(emp){
         stat('Asistencia', r.pa==null?'—':r.pa+'%')+stat('Tardanzas', a.tardanzas)+stat('Faltas', a.faltas)+stat('Sin salida', r.olvidos)+'</div>'+
       (a.diasConJornada ? '<div style="font-size:13px;margin:-4px 0 12px;line-height:1.45">🕒 Horas trabajadas: <b>'+esc(horasTexto(a.trabajados))+'</b>'+
         (a.refrigerio ? '<br><span style="color:var(--muted);font-size:12px">'+esc(horasTexto(a.enEmpresa))+' en la empresa − '+esc(horasTexto(a.refrigerio))+' de refrigerio</span>' : '')+'</div>' : '')+
+      misIncidencias(emp, per)+
       (r.dias.length ? r.dias.slice().reverse().map(x=>
         '<div style="display:flex;gap:10px;align-items:flex-start;padding:9px 2px;border-top:1px solid var(--line)">'+
           '<div style="width:74px;flex:none;font-weight:800;font-size:13.5px">'+esc(diaCorto(x.f))+'</div>'+
@@ -10596,13 +10628,15 @@ function fichaReporte(id, ahora, verMarcajes){
     '<div style="display:flex;gap:8px;flex-wrap:wrap">'+
       '<button class="btn btn-sm" id="fMar">Ver sus marcajes</button>'+
       '<button class="btn btn-sm btn-line" id="fRep">Ver su reporte día por día</button>'+
-      '<button class="btn btn-sm btn-line" id="fWa">'+ico('chat')+' Enviarle su reporte</button></div></div>';
+      '<button class="btn btn-sm btn-line" id="fWa">'+ico('chat')+' Enviarle su reporte</button>'+
+      (ctlOn('controlIncidencias') ? '<button class="btn btn-sm btn-line" id="fInc">Incidencias</button>' : '')+'</div></div>';
   document.body.appendChild(m);
   m.querySelector('#fX').onclick = ()=>m.remove();
   m.onclick = ev=>{ if(ev.target===m) m.remove(); };
   m.querySelector('#fMar').onclick = ()=>{ m.remove(); REP_SUB='mar'; REP_DIAS=null; verMarcajes(id); };
   m.querySelector('#fRep').onclick = ()=>{ m.remove(); REP_SUB='res'; verMarcajes(id); };
   m.querySelector('#fWa').onclick = ()=>{ m.remove(); reporteWhatsApp(id); };
+  if(m.querySelector('#fInc')) m.querySelector('#fInc').onclick = ()=>{ m.remove(); consolaPersona(id); };
 }
 
 /* La tabla de siempre, con todas las columnas, para quien la necesite completa. */
@@ -11711,6 +11745,7 @@ function tabPermisos(b){
         ' solicitud'+(pend.length===1?'':'es')+' esperando tu respuesta.</b> '+
         'Mientras no las resuelvas, esos días se cuentan como cualquier otro.</div>'
       : '<div class="alert alert-ok" style="margin-bottom:16px">✓ No hay solicitudes pendientes.</div>')+
+    (ctlOn('controlIncidencias') ? '<div style="margin:-6px 0 14px"><button class="btn btn-sm btn-line" id="pIncEq">Incidencias del equipo</button></div>' : '')+
 
     (pend.length
       ? '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 8px">'+
@@ -11751,6 +11786,7 @@ function tabPermisos(b){
   const ref = ()=>renderTab();
   const fpT = $('#fpT');
   if(fpT) fpT.onchange = ()=>{ FLT_PERM.texto = fpT.value.trim(); ref(); };
+  if($('#pIncEq')) $('#pIncEq').onclick = ()=>consolaEquipo();
   [['fpTi','tipo'],['fpE','estado'],['fpM','mes'],['fpR','por']].forEach(([id,k])=>{
     const el = $('#'+id); if(el) el.onchange = ()=>{ FLT_PERM[k] = el.value; ref(); };
   });
@@ -11830,6 +11866,115 @@ function etiquetasIncidencia(p){
                               : '<span class="tag tag-neutral" title="El celular la envía sola cuando tiene señal">FOTO EN CAMINO</span>');
   }
   return t.length ? '<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px">'+t.join('')+'</div>' : '';
+}
+/* ---- Incidencias, etapa 7 (B3): consola por persona y del equipo (acción consola) ----
+   Faltas y tardanzas salen del mismo cálculo de los reportes (acumuladosDe); lo demás, del servidor. */
+const INC_NOMBRES = {NO_PUDE_MARCAR:'No pude marcar', CASA_EMERGENCIA:'Casa por emergencia', OLVIDO_SALIDA:'Olvido de salida',
+                     OLVIDO_ENTRADA:'Olvido de entrada', JORNADA_SIN_MARCAR:'Trabajé y no marqué'};
+let CONSOLA_PER = 'mes';
+function consolaPersona(empId){
+  const e = EMP.find(x=>x.id===empId); if(!e) return;
+  const m = document.createElement('div'); m.className = 'modal';
+  document.body.appendChild(m);
+  m.onclick = ev=>{ if(ev.target===m) m.remove(); };
+  const pintar = async ()=>{
+    const ahora = new Date(), per = rangoPreset(CONSOLA_PER === 'ant' ? 'ant' : 'mes', ahora);
+    m.innerHTML = '<div class="box"><p style="color:var(--muted)">Cargando las incidencias de '+esc(nombrePropio(e.nombre))+'…</p></div>';
+    let r;
+    try{ r = await api('consola', {empId, desde:per.desde, hasta:per.hasta}, {timeout:45000}); }catch(err){ r = null; }
+    try{ await sincronizarMarcajes(per.desde, per.hasta); }catch(err){}
+    if(!m.isConnected) return;
+    if(!r || !r.ok){
+      m.innerHTML = '<div class="box"><h2>Incidencias</h2><div class="alert alert-bad" style="text-align:left">'+esc(textoDe(rechazo(r, 'No se pudo traer la consola.')))+'</div>'+
+        '<div style="display:flex;gap:10px;margin-top:12px"><button class="btn btn-line" id="cnX">Cerrar</button><button class="btn" id="cnR">Reintentar</button></div></div>';
+      m.querySelector('#cnX').onclick = ()=>m.remove(); m.querySelector('#cnR').onclick = pintar; return;
+    }
+    const a = acumuladosDe(e, per.desde, per.hasta, ahora), c = r.contadores;
+    const de = (n, t)=>t > 0 ? n+' de '+t : String(n);
+    const chip = (t, v, mal, id)=>'<div'+(id?' data-cn="'+id+'"':'')+' style="flex:1;min-width:120px;background:'+(mal?'var(--danger-bg)':'var(--surface-2)')+';border-radius:10px;padding:8px 10px">'+
+      '<div style="font-size:11.5px;color:var(--muted);font-weight:700">'+t+'</div><div style="font-size:17px;font-weight:800">'+v+'</div></div>';
+    const fila = x=>{
+      const t = tipoPermiso(x.tipo), inc = INC_NOMBRES[x.incidencia] || '';
+      const mot = x.incidenciaMotivo ? ((INC_MOTIVOS_APP.find(y=>y[0]===x.incidenciaMotivo)||[])[1] || x.incidenciaMotivo) : '';
+      const det = [x.hora ? 'vale '+x.hora+(x.horaFin?' a '+x.horaFin:'') : '', x.llegada ? 'llegó '+x.llegada.slice(5).replace('-','/') : '',
+                   x.dist != null ? 'a '+(x.dist >= 1000 ? (x.dist/1000).toFixed(1)+' km' : x.dist+' m') : '', x.celular ? 'celular '+x.celular : '',
+                   x.intentos ? 'intentos '+x.intentos : '', x.marcas ? x.marcas+' marca'+(x.marcas===1?'':'s')+' por revisar con este pedido' : ''].filter(Boolean);
+      return '<div style="padding:10px 2px;border-top:1px solid var(--line)" data-cnid="'+esc(x.id)+'">'+
+        '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><b>'+esc(fechaCorta(x.fecha))+' · '+esc(inc || (t.id===x.tipo ? t.nombre : x.tipo))+'</b>'+
+          '<span class="tag '+(x.estado==='APROBADO'?'tag-ok':x.estado==='RECHAZADO'?'tag-bad':'tag-warn')+'">'+esc(x.estado)+'</span></div>'+
+        (mot ? '<div style="font-size:12.5px">'+esc(mot)+'</div>' : '')+
+        (x.motivo ? '<div style="font-size:12.5px;color:var(--muted)">'+esc(x.motivo)+'</div>' : '')+
+        (det.length ? '<div style="font-size:12px;color:var(--muted)">'+esc(det.join(' · '))+'</div>' : '')+
+        (x.resueltoPor ? '<div style="font-size:12px;color:var(--muted)">Resolvió '+esc(x.resueltoPor)+(x.comentario?': «'+esc(x.comentario)+'»':'')+'</div>' : '')+
+        '<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px;align-items:center">'+
+          (x.topeN ? '<span class="tag tag-neutral">'+(x.incidencia==='OLVIDO_SALIDA'?'OLVIDO ':'INCIDENCIA ')+esc(x.topeN)+'</span>' : '')+
+          (x.requierePrevia ? '<span class="tag tag-warn">APROBACIÓN PREVIA</span>' : '')+
+          (x.memorandum==='CORRESPONDE' ? '<span class="tag tag-bad">CORRESPONDE MEMORÁNDUM</span>' : x.memorandum==='ENTREGADO' ? '<span class="tag tag-ok">MEMORÁNDUM ENTREGADO</span>' : '')+
+          (x.evidencia==='CON_FOTO' ? '<span class="tag tag-ok">CON FOTO</span>' : x.evidencia==='BORRADA' ? '<span class="tag tag-neutral">FOTO BORRADA</span>' :
+            (x.incidencia==='NO_PUDE_MARCAR' || x.incidencia==='CASA_EMERGENCIA') && evidenciaExigida(x.incidencia) ? '<span class="tag tag-neutral">SIN FOTO</span>' : '')+
+          (x.evidencia==='CON_FOTO' && r.veFoto ? '<button class="btn btn-sm btn-line" data-cnfoto="'+esc(x.id)+'">'+ico('clip')+' Ver foto</button>' : '')+
+        '</div></div>';
+    };
+    const revisar = r.porRevisar.map(x=>'<div style="padding:8px 2px;border-top:1px solid var(--line);font-size:13px"><b>'+esc(fechaCorta(x.fecha))+' '+esc(x.hora)+'</b> · '+
+      esc(x.tipo==='ENTRADA'?'Entrada':'Salida')+' · <span style="color:var(--muted)">'+esc(RAZON_REVISION[x.motivo] || x.motivo || 'Por revisar')+'</span></div>').join('');
+    m.innerHTML = '<div class="box" style="max-width:640px;max-height:92vh;overflow:auto">'+
+      '<div style="display:flex;justify-content:space-between;gap:10px"><div><h2 style="margin:0">Incidencias de '+esc(nombrePropio(e.nombre))+'</h2>'+
+        '<div class="rd">'+esc(textoRango(r.desde, r.hasta))+(r.periodo==='30dias' ? ' · topes en 30 días corridos' : '')+'</div></div>'+
+        '<button id="cnX" style="font-size:22px;color:var(--muted);align-self:flex-start">✕</button></div>'+
+      '<select class="sel" id="cnP" style="margin:10px 0"><option value="mes"'+(CONSOLA_PER==='mes'?' selected':'')+'>Este mes</option>'+
+        '<option value="ant"'+(CONSOLA_PER==='ant'?' selected':'')+'>Mes anterior</option></select>'+
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">'+
+        chip('Incidencias', de(c.incidencias, c.incidenciasTope), c.incidenciasTope > 0 && c.incidencias >= c.incidenciasTope, 'inc')+
+        chip('Olvidos de salida', de(c.olvidos, c.olvidosTope)+(c.memorandums ? ' · memorándum: corresponde' : ''), c.memorandums > 0, 'olv')+
+        chip('Días en casa', c.casaConAviso+' con aviso · '+c.casaSinAviso+' sin aviso'+(c.casaTope > 0 ? ' · mes '+c.casaMes+' de '+c.casaTope : ''), c.casaTope > 0 && c.casaMes > c.casaTope, 'casa')+
+        chip('Faltas', a.faltas, a.faltas > 0, 'fal')+
+        chip('Tardanzas', a.tardanzas+(a.minutos ? ' · '+a.minutos+' min' : ''), a.tardanzas > 0, 'tar')+
+        chip('Marcas por revisar', c.porRevisar, c.porRevisar > 0, 'rev')+'</div>'+
+      '<h3 style="margin:8px 0 4px;font-size:14px">Solicitudes del periodo</h3>'+
+      (r.solicitudes.length ? r.solicitudes.map(fila).join('') : '<div class="alert alert-info">Sin solicitudes en este periodo.</div>')+
+      (revisar ? '<h3 style="margin:14px 0 4px;font-size:14px">Marcas por revisar</h3>'+revisar : '')+
+      '<p style="font-size:11.5px;color:var(--muted);margin:12px 0 0;line-height:1.45">Faltas y tardanzas: el mismo cálculo de los reportes. '+
+        'Las fotos se abren una por una y queda anotado quién las vio.</p></div>';
+    m.querySelector('#cnX').onclick = ()=>m.remove();
+    m.querySelector('#cnP').onchange = ev=>{ CONSOLA_PER = ev.target.value; pintar(); };
+    m.querySelectorAll('[data-cnfoto]').forEach(bt=>bt.onclick = ()=>verEvidencia(bt.dataset.cnfoto, bt));
+  };
+  pintar();
+}
+function consolaEquipo(){
+  const m = document.createElement('div'); m.className = 'modal';
+  document.body.appendChild(m);
+  m.onclick = ev=>{ if(ev.target===m) m.remove(); };
+  const pintar = async ()=>{
+    m.innerHTML = '<div class="box"><p style="color:var(--muted)">Cargando las incidencias del equipo…</p></div>';
+    let r;
+    try{ r = await api('consola', {}, {timeout:45000}); }catch(err){ r = null; }
+    if(!m.isConnected) return;
+    if(!r || !r.ok){
+      m.innerHTML = '<div class="box"><h2>Incidencias del equipo</h2><div class="alert alert-bad" style="text-align:left">'+esc(textoDe(rechazo(r, 'No se pudo traer la consola.')))+'</div>'+
+        '<div style="display:flex;gap:10px;margin-top:12px"><button class="btn btn-line" id="ceX">Cerrar</button><button class="btn" id="ceR">Reintentar</button></div></div>';
+      m.querySelector('#ceX').onclick = ()=>m.remove(); m.querySelector('#ceR').onclick = pintar; return;
+    }
+    const per = r.periodo==='30dias' ? 'últimos 30 días' : 'este mes', ant = r.periodo==='30dias' ? 'los 30 días anteriores' : 'el mes anterior';
+    const tope = r.equipo.filter(x=>x.enTope).length, dos = r.equipo.filter(x=>x.dosSeguidos).length, memos = r.equipo.reduce((s,x)=>s+x.memorandums, 0);
+    m.innerHTML = '<div class="box" style="max-width:640px;max-height:92vh;overflow:auto">'+
+      '<div style="display:flex;justify-content:space-between;gap:10px"><h2 style="margin:0">Incidencias del equipo</h2>'+
+        '<button id="ceX" style="font-size:22px;color:var(--muted);align-self:flex-start">✕</button></div>'+
+      '<p class="rd" style="margin:4px 0 12px">'+tope+' en el tope '+per+' · '+dos+' también en '+ant+' · '+memos+' memorándum'+(memos===1?'':'s')+' por entregar</p>'+
+      (r.equipo.length ? r.equipo.map(x=>'<div style="padding:10px 2px;border-top:1px solid var(--line);cursor:pointer" data-ce="'+esc(x.empId)+'">'+
+          '<div style="display:flex;justify-content:space-between;gap:8px"><b>'+esc(nombrePropio(x.nombre))+'</b>'+
+            '<span>'+x.incidencias+(r.incidenciasTope > 0 ? ' de '+r.incidenciasTope : '')+'</span></div>'+
+          '<div style="font-size:12px;color:var(--muted)">'+esc(nombrePropio(x.area||''))+' · '+ant.replace(/^los |^el /,'')+': '+x.anterior+' · olvidos de salida: '+x.olvidos+'</div>'+
+          '<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">'+
+            (x.enTope ? '<span class="tag tag-warn">EN EL TOPE</span>' : '')+(x.dosSeguidos ? '<span class="tag tag-bad">DOS PERIODOS SEGUIDOS</span>' : '')+
+            (x.memorandums ? '<span class="tag tag-bad">'+x.memorandums+' MEMORÁNDUM POR ENTREGAR</span>' : '')+(x.olvidosPasados ? '<span class="tag tag-warn">OLVIDOS SOBRE EL TOPE</span>' : '')+
+          '</div></div>').join('')
+        : '<div class="alert alert-ok">Nadie tiene incidencias en este periodo.</div>')+
+      '<p style="font-size:11.5px;color:var(--muted);margin:12px 0 0">Toca a una persona para ver su consola.</p></div>';
+    m.querySelector('#ceX').onclick = ()=>m.remove();
+    m.querySelectorAll('[data-ce]').forEach(d=>d.onclick = ()=>consolaPersona(d.dataset.ce));
+  };
+  pintar();
 }
 /* Etapa 4: la foto de la incidencia, solo para quien el servidor deja verla (VE_EVID) */
 function botonFoto(p){
