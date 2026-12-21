@@ -4150,6 +4150,8 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       'casaHorasAnticipacion', 'tramoMargenMin',
                       // Etapas 4 a 7: su propio interruptor (requiere además controlIncidencias)
                       'controlEvidencia',
+                      // B8: la app guarda la marca en el celular ANTES de enviarla (solo lo usa la web)
+                      'controlColaPrevia',
                       // Permiso «Gestión externa» y quién lo aprueba (vacía: quien aprueba permisos)
                       'controlGestion', 'gestionAprobadores',
                       // Constancia de la gestión: '' (no se pide, de fábrica) u OBLIGATORIA
