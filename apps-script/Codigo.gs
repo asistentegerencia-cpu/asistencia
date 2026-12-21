@@ -122,7 +122,8 @@ var COLS_INC = {
   //   cuenta_tope       → SI | NO (si entra en el tope de su grupo)
   //   tope_n            → número de esa incidencia en el periodo al pedirla, p. ej. 4/3
   //   requiere_previa   → SI: no tiene efecto hasta que RR.HH. la apruebe
-  //   requiere_motivo   → TOPE, LEJOS, SIN_UBICACION, CELULAR (y notas como HORARIO_SIN_TRAMO)
+  //   requiere_motivo   → TOPE, LEJOS, SIN_UBICACION, CELULAR (y notas como HORARIO_SIN_TRAMO;
+  //                       FOTO: se pidió evidencia; CONSTANCIA: gestión con foto de la constancia)
   //   memorandum        → '' | CORRESPONDE | ENTREGADO | NO_APLICA (olvidos de salida)
   //   copias            → resultado del correo de copia (enviado a 4, cuota baja, falló: …)
   per: ['incidencia', 'incidencia_motivo', 'cuenta_tope', 'tope_n', 'requiere_previa', 'requiere_motivo',
@@ -1119,10 +1120,14 @@ function arranque(rol, p) {
   if (rol && incidenciasActivas(cfg)) {
     var yo = quienPide(p || {});
     r.memo = { registra: registraMemorandum(cfg, yo), empId: yo && yo.empId ? String(yo.empId) : '' };
-    // Etapa 4: si puede abrir las fotos (el panel esconde «Ver foto» a quien el servidor rechazaría)
-    r.veEvidencia = puedeVerEvidencia(cfg, yo);
   }
-  if (rol && gestionFotoObligatoria(cfg)) r.veConstancia = puedeVerConstancia(cfg, quienPide(p || {}), null);
+  // Etapa 4 y constancias: si puede abrir las fotos (el panel esconde «Ver foto» a quien el servidor
+  // rechazaría). Apagados, solo viaja si ya hay fotos guardadas: se siguen pudiendo ver.
+  if (rol) {
+    var conFoto = leerPermisos().filter(function (x) { return x.tieneEvidencia; });
+    if (evidenciaActiva(cfg) || conFoto.some(function (x) { return !x.pideConstancia; })) r.veEvidencia = puedeVerEvidencia(cfg, quienPide(p || {}));
+    if (gestionFotoObligatoria(cfg) || conFoto.some(function (x) { return x.pideConstancia; })) r.veConstancia = puedeVerConstancia(cfg, quienPide(p || {}), null);
+  }
   // El jefe de área recibe lo mismo, pero solo de la gente de sus áreas
   if (rol === 'area') {
     var amb = ambitoDe(p || {});
@@ -1519,7 +1524,7 @@ function leerPermisosDeHoja() {
       // La foto de más de evidenciaDias va a la papelera y la celda dice «papelera FECHA»
       if (f.evidencia) { if (/^'?papelera/.test(String(f.evidencia))) o.evidenciaBorrada = true; else o.tieneEvidencia = true; }
       // Sin foto todavía: cuándo se pidió, para que el panel diga «sin evidencia» pasado el plazo
-      else if ((o.incidencia === 'NO_PUDE_MARCAR' || o.incidencia === 'CASA_EMERGENCIA') &&
+      else if (pidioFotoFila_(f) &&
                Object.prototype.toString.call(f.ts_servidor) === '[object Date]') {
         o.pedidoEl = Utilities.formatDate(f.ts_servidor, TZ, 'yyyy-MM-dd HH:mm');
       }
@@ -1845,12 +1850,12 @@ function pedirPermiso(p) {
       if (inc.topeN) permiso.topeN = inc.topeN;
       if (inc.previa) permiso.requierePrevia = true;
       // Etapa 4: la app manda la foto DESPUÉS, con su propio pedido (accion 'evidencia')
-      if (evidenciaExigidaCfg(cfgInc).indexOf(inc.codigo) >= 0) permiso.pideEvidencia = true;
+      if (inc.pideFoto) permiso.pideEvidencia = true;
     }
     var resp = { ok: true, permiso: permiso,
                  aviso: inc && inc.previa ? avisoPrevia(inc, tipo, horaTexto(p.hora || ''))
                       : inc && inc.codigo === 'OLVIDO_SALIDA' ? avisoOlvidoSalida(inc)
-                      : inc && inc.codigo === 'CASA_EMERGENCIA' && controlActivo(cfgInc, 'controlCasa')
+                      : inc && inc.codigo === 'CASA_EMERGENCIA' && evidenciaActiva(cfgInc) && controlActivo(cfgInc, 'controlCasa')
                         ? 'Pedido de emergencia registrado. Puedes marcar desde casa; RR.HH. lo revisará.'
                       : casa && casa.sinAviso ? casa.aviso
                       : gestion ? gestion.aviso : undefined };
@@ -2252,13 +2257,13 @@ function resolverPermiso(p) {
         }
         var resp = { ok: true, id: id, estado: decision, marcajesCreados: creados, avisado: avisado };
         if (ges) resp.aviso = ges.aviso;
-        // Etapa 6 (B5): la emergencia en casa resuelve sus marcas
+        // Etapa 6 (B5): la emergencia en casa resuelve sus marcas (también si se apagó después de crearlas)
         var cInc = cab.indexOf('incidencia');
-        if (tipoP === 'CASA' && cInc >= 0 && String(datos[i][cInc]) === 'CASA_EMERGENCIA' && incidenciasActivas(cfgR)) {
+        if (tipoP === 'CASA' && cInc >= 0 && String(datos[i][cInc]) === 'CASA_EMERGENCIA') {
           var empC = { id: String(datos[i][cEmp]), nombre: String(datos[i][cNom] || '') }, fechaC = fechaTexto(datos[i][cFecha]);
           var firmaC = quien ? firmaDe(quien) : String(p.resueltoPor || 'Administración');
           var nCasa = resolverMarcasCasa_(empC, fechaC, decision, firmaC);
-          if (decision === 'APROBADO') resp.marcasAprobadas = nCasa; else resp.marcasBorradas = nCasa;
+          if (nCasa || evidenciaActiva(cfgR)) resp[decision === 'APROBADO' ? 'marcasAprobadas' : 'marcasBorradas'] = nCasa;
           // Pasó el tope y la persona no pudo marcar: con jornadaIntentos, la jornada con el primer y el último intento
           var cInt = cab.indexOf('intentos');
           var ints = cInt >= 0 ? String(datos[i][cInt] || '').replace(/^'/, '').split(',').filter(function (s) { return /^\d{1,2}:\d{2}$/.test(s); }).sort() : [];
@@ -4143,6 +4148,8 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       'memorandumModo', 'copiaSolicitudes', 'copiaTipos', 'copiaJefe', 'copiaAlertas', 'evidenciaExigida',
                       'evidenciaPlazoH', 'evidenciaLectores', 'evidenciaDias', 'casaAvisoModo',
                       'casaHorasAnticipacion', 'tramoMargenMin',
+                      // Etapas 4 a 7: su propio interruptor (requiere además controlIncidencias)
+                      'controlEvidencia',
                       // Permiso «Gestión externa» y quién lo aprueba (vacía: quien aprueba permisos)
                       'controlGestion', 'gestionAprobadores',
                       // Constancia de la gestión: '' (no se pide, de fábrica) u OBLIGATORIA
@@ -4752,6 +4759,11 @@ var INC_POR_TIPO = { ENTRADA_FALLIDA: 'NO_PUDE_MARCAR', SALIDA_OLVIDO: 'OLVIDO_S
 var INC_MOTIVOS = ['UBICACION', 'HORARIO', 'CELULAR', 'APP', 'OTRO'];
 
 function incidenciasActivas(cfg) { return controlActivo(cfg, 'controlIncidencias'); }
+/* Etapas 4 a 7 (foto, motivo, margen del tramo, casa por emergencia, consola): interruptor propio,
+   controlEvidencia, apagado de fábrica, y además controlIncidencias. Apagarlo deja de PEDIR y de ABRIR;
+   lo que ya se creó encendido (fotos, marcas de casa por revisar, intentos) se termina de revisar igual,
+   porque eso se decide por lo que trae cada fila y no por el interruptor. */
+function evidenciaActiva(cfg) { return incidenciasActivas(cfg) && controlActivo(cfg, 'controlEvidencia'); }
 
 /* Una lista de códigos de Config (separados por coma), en mayúsculas. */
 function listaCodigosCfg(cfg, k, porDefecto) {
@@ -5015,12 +5027,14 @@ function cerrarIncidencia(cfg, emp, fecha, inc, permisos) {
     if (tope > 0 && inc.n > tope) inc.motivos.unshift('TOPE');
   }
   inc.previa = inc.motivos.length > 0;
+  // Etapa 4: queda escrito en la fila que se le pidió la foto (FOTO en requiere_motivo)
+  inc.pideFoto = evidenciaActiva(cfg) && evidenciaExigidaCfg(cfg).indexOf(inc.codigo) >= 0;
   return {
     incidencia: inc.codigo, incidencia_motivo: inc.motivoInc,
     cuenta_tope: inc.cuenta ? 'SI' : 'NO',
     tope_n: inc.topeN ? "'" + inc.topeN : '',                         // texto: «3/3» no es una fecha
     requiere_previa: inc.previa ? 'SI' : '',
-    requiere_motivo: inc.motivos.concat(inc.notas).join(','),
+    requiere_motivo: inc.motivos.concat(inc.notas, inc.pideFoto ? ['FOTO'] : []).join(','),
     lat: inc.ubic.lat, lng: inc.ubic.lng, precision: inc.ubic.precision, dist: inc.ubic.dist,
     dispositivo: inc.dispositivo, memorandum: inc.memorandum
   };
@@ -5466,7 +5480,10 @@ function revisarMarcas(p) {
       if (ids.indexOf(String(o.id)) < 0 || String(o.revision) !== 'POR_REVISAR') return;
       if (mismaPersona(x, { id: String(o.emp_id), nombre: String(o.nombre || '') })) { propias++; return; }
       // Etapa 6: las de casa por emergencia se resuelven en su pedido (una sola puerta)
-      if (String(o.revision_motivo || '').split(',').indexOf('INCIDENCIA_CASA') >= 0) { noAplica.push(String(o.id)); deCasa++; return; }
+      // (si el pedido ya no está pendiente, porque lo borraron, se revisan aquí como cualquiera)
+      if (String(o.revision_motivo || '').split(',').indexOf('INCIDENCIA_CASA') >= 0 && emergenciaPendiente_(o.emp_id, fechaTexto(o.fecha))) {
+        noAplica.push(String(o.id)); deCasa++; return;
+      }
       var nota;
       if (decision === 'RECHAZADA') {
         var cods = String(o.revision_motivo || '').split(',').filter(function (c) { return c; });
@@ -7776,7 +7793,7 @@ function kioscoBorrarFotos() {
 
 
 /* ══════════════════════════════════════════════════════════════
-   INCIDENCIAS, ETAPA 4: EVIDENCIA (interruptor controlIncidencias)
+   INCIDENCIAS, ETAPA 4: EVIDENCIA (interruptores controlIncidencias y controlEvidencia)
    La foto de «No pude marcar» y de la emergencia en casa. Dos pasos: el pedido (que
    nunca depende de la foto) y después la foto, con su propio pedido (accion
    'evidencia'), guardada en Drive FUERA del candado; el candado se toma solo para
@@ -7795,7 +7812,7 @@ function kioscoBorrarFotos() {
 
 /* ══════════════════════════════════════════════════════════════
    INCIDENCIAS, ETAPA 6: B5, TRABAJO DESDE CASA POR EMERGENCIA
-   Con controlIncidencias y controlCasa: el pedido de casa sin aviso (CASA_EMERGENCIA),
+   Con controlIncidencias, controlEvidencia y controlCasa: el pedido de casa sin aviso (CASA_EMERGENCIA),
    pendiente y SIN aprobación previa, abre ese día la marca desde casa a su hora. Cada
    marca hecha fuera de la sede (o sin ubicación) queda POR_REVISAR con INCIDENCIA_CASA y
    su id va a marca_ids del pedido. Aprobar el pedido aprueba esas marcas; rechazarlo
@@ -7804,7 +7821,12 @@ function kioscoBorrarFotos() {
    escribir la jornada con el primer y el último intento. Apagado: null en todo.
    ══════════════════════════════════════════════════════════════ */
 function casaEmergenciaVigente(cfg, empId, fecha, permisos) {
-  if (!incidenciasActivas(cfg) || !controlActivo(cfg, 'controlCasa')) return null;
+  if (!evidenciaActiva(cfg) || !controlActivo(cfg, 'controlCasa')) return null;
+  return emergenciaPendiente_(empId, fecha, permisos);
+}
+
+/* El pedido de casa por emergencia pendiente de esa persona y día, sin mirar interruptores. */
+function emergenciaPendiente_(empId, fecha, permisos) {
   var todos = permisos || leerPermisos();
   for (var i = todos.length - 1; i >= 0; i--) {
     var x = todos[i];
@@ -7854,10 +7876,10 @@ function resolverMarcasCasa_(emp, fecha, decision, firma) {
   return rastro.length;
 }
 
-/* Etapa 5 (controlIncidencias): un tramo publicado que empieza después de la última salida y a
+/* Etapa 5 (controlEvidencia): un tramo publicado que empieza después de la última salida y a
    esta hora ya está dentro de tramoMargenMin (60). Apagado: false, la regla de siempre. */
 function tramoEnMargen_(cfg, prog, empId, fecha, ultHora, hora) {
-  if (!incidenciasActivas(cfg)) return false;
+  if (!evidenciaActiva(cfg)) return false;
   var margen = numeroCfg(cfg, 'tramoMargenMin', 60, false), m = aMin(hora), u = aMin(ultHora);
   return segmentosDe(prog, empId, fecha).some(function (s) {
     return s.estado !== 'BORRADOR' && aMin(s.entrada) > u && m >= aMin(s.entrada) - margen && m < aMin(s.salida);
@@ -7870,6 +7892,8 @@ var EVID_MAX_PURGA = 20;              // archivos a la papelera por vuelta de ca
 var EVID_CODIGOS = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
 
 function accionDesconocida_(accion) { return { ok: false, error: 'Acción desconocida: ' + accion }; }
+/* ¿A esa fila se le pidió la foto de la incidencia? (escrito al pedirla, ver cerrarIncidencia) */
+function pidioFotoFila_(f) { return !!f && !!f.incidencia && /(^|,)FOTO(,|$)/.test(String(f.requiere_motivo || '')); }
 function evidenciaExigidaCfg(cfg) { return listaCodigosCfg(cfg, 'evidenciaExigida', EVID_CODIGOS); }
 function evidenciaPlazoHCfg(cfg) { return numeroCfg(cfg, 'evidenciaPlazoH', 24, true); }
 function evidenciaDiasCfg(cfg) { return numeroCfg(cfg, 'evidenciaDias', 90, true); }
@@ -7970,15 +7994,16 @@ function evidenciaAvisoFallo_(cfg, emp, error) {
  */
 function evidenciaSubir(p) {
   var cfg = leerConfig();
-  if (!incidenciasActivas(cfg) && !gestionFotoObligatoria(cfg)) return accionDesconocida_('evidencia');
   olvidar();
+  var x = permisoPorId_(String(p.id || ''));
+  // Una foto que se pidió encendido y quedó en el celular todavía entra (dentro del plazo) si se apagó después
+  if (!evidenciaActiva(cfg) && !gestionFotoObligatoria(cfg) && !(x && (pidioFotoFila_(x.f) || pideConstanciaFila_(x.f)))) return accionDesconocida_('evidencia');
   var emp = buscarEmp(leerPersonal(), p.ident || p.dni || '');
   if (!emp) return { ok: false, motivo: 'no_encontrado', error: 'No encontramos ese dato en el registro de personal.' };
   var id = String(p.id || ''), dev = String(p.deviceId || '');
-  var x = permisoPorId_(id);
   if (!x || String(x.f.emp_id) !== String(emp.id)) return { ok: false, motivo: 'evidencia_ajena', error: 'Esa solicitud no es tuya.' };
   var codigo = String(x.f.incidencia || ''), esConstancia = pideConstanciaFila_(x.f);
-  if (!esConstancia && (!codigo || !incidenciasActivas(cfg) || evidenciaExigidaCfg(cfg).indexOf(codigo) < 0)) {
+  if (!esConstancia && !pidioFotoFila_(x.f) && (!codigo || !evidenciaActiva(cfg) || evidenciaExigidaCfg(cfg).indexOf(codigo) < 0)) {
     return { ok: false, motivo: 'evidencia_no_aplica', error: 'Esa solicitud no lleva foto.' };
   }
   if (!dev || String(x.f.dispositivo || '') !== dev) {
@@ -8037,13 +8062,15 @@ function puedeVerEvidencia(cfg, x) {
 /** El panel pide ver la foto de una solicitud. Queda anotado quién y cuándo (evidencia_vista). */
 function evidenciaVer(p) {
   var cfg = leerConfig();
-  if (!incidenciasActivas(cfg) && !gestionFotoObligatoria(cfg)) return accionDesconocida_('verevidencia');
+  var fila = permisoPorId_(String(p.id || ''));
+  // Apagados, una foto ya guardada se sigue pudiendo ver (con las mismas reglas de quién)
+  var guardada = !!fila && !!fila.f.evidencia;
+  if (!evidenciaActiva(cfg) && !gestionFotoObligatoria(cfg) && !guardada) return accionDesconocida_('verevidencia');
   var x = quienPide(p);
   if (!x) return NO_AUTORIZADO;
-  var veInc = incidenciasActivas(cfg) && puedeVerEvidencia(cfg, x);
+  var veInc = (evidenciaActiva(cfg) || guardada) && puedeVerEvidencia(cfg, x);
   var noVe = { ok: false, motivo: 'no_autorizado', error: 'Las fotos de las incidencias las ve RR.HH. (o quien indique Configuración).' };
-  if (!veInc && !(gestionFotoObligatoria(cfg) && puedeVerConstancia(cfg, x, null))) return noVe;
-  var fila = permisoPorId_(String(p.id || ''));
+  if (!veInc && !((gestionFotoObligatoria(cfg) || guardada) && puedeVerConstancia(cfg, x, null))) return noVe;
   if (!fila) return { ok: false, error: 'No encontré esa solicitud.' };
   if (pideConstanciaFila_(fila.f)) {
     if (!puedeVerConstancia(cfg, x, { id: String(fila.f.emp_id), nombre: String(fila.f.nombre || '') })) {
@@ -8143,7 +8170,7 @@ var CONSOLA_MAX_DIAS = 400;
 
 function consola(p) {
   var cfg = leerConfig();
-  if (!incidenciasActivas(cfg)) return accionDesconocida_('consola');
+  if (!evidenciaActiva(cfg)) return accionDesconocida_('consola');
   var rol = rolDe(p);
   if (rol !== 'admin' && rol !== 'vista' && rol !== 'area') return NO_AUTORIZADO;
   var amb = rol === 'area' ? ambitoDe(p) : null;
@@ -8214,6 +8241,7 @@ function consolaFila_(f) {
   if (f.dist !== '' && f.dist != null && !isNaN(Number(f.dist))) o.dist = Math.round(Number(f.dist));
   if (f.dispositivo) o.celular = '…' + String(f.dispositivo).slice(-6);
   if (ev) o.evidencia = /^papelera/.test(ev) ? 'BORRADA' : 'CON_FOTO';
+  if (pidioFotoFila_(f)) o.pidioFoto = true;
   if (f.evidencia_el) o.evidenciaEl = limpio(f.evidencia_el);
   if (f.evidencia_vista) o.vistas = String(f.evidencia_vista).split('; ').length;
   if (f.intentos) o.intentos = limpio(f.intentos).slice(0, 60);
