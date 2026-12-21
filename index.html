@@ -3740,6 +3740,57 @@ function guardarEvid(){
   catch(e){ EVID = EVID.slice(-1); try{ localStorage.setItem('ca_evid', JSON.stringify(EVID)); }catch(e2){} }
 }
 function evidenciaPendiente(id){ return EVID.some(x=>x.id===id); }
+const plazoEvidMs = ()=>(Number(CTL.evidenciaPlazoH) > 0 ? Number(CTL.evidenciaPlazoH) : 24) * 3600000;
+/* Gestión externa con constancia (gestionFoto = OBLIGATORIA, con controlGestion). Con «No se pide», nada de esto aparece. */
+function gestionFotoOn(){ return ctlOn('controlGestion') && String(CTL.gestionFoto||'').trim().toUpperCase()==='OBLIGATORIA'; }
+const avisoConstancia = ()=>'La foto de la constancia sirve solo para revisar esta gestión. La ven Administración y quien aprueba la gestión, desde el panel; '+
+  'nunca va por correo. Se borra a los '+(Number(CTL.evidenciaDias) > 0 ? Math.round(Number(CTL.evidenciaDias)) : 90)+' días. Para verla o pedir que se borre, escribe a RR.HH. '+
+  'Fotografía la constancia, el ticket o el cargo del trámite: tu cara no hace falta.';
+function constanciaFalta(p){ return p.tipo==='GESTION' && !!p.pideConstancia && !p.tieneEvidencia && !p.evidenciaBorrada; }
+/* Dentro del plazo para mandarla (el pedido recién hecho no trae pedidoEl: está dentro) */
+function constanciaPorReintentar(p){
+  if(!gestionFotoOn() || !constanciaFalta(p) || p.estado==='RECHAZADO') return false;
+  if(!p.pedidoEl) return true;
+  return Date.now() < new Date(p.pedidoEl.replace(' ', 'T')+':00-05:00').getTime() + plazoEvidMs();
+}
+/* Lo que ve la persona en su pedido: enviada, por enviar (con «Reintentar envío») o pendiente (con «Enviar la constancia») */
+function lineaConstancia(p){
+  if(p.tipo!=='GESTION' || !p.pideConstancia || !gestionFotoOn()) return '';
+  const id = esc(p.id);
+  return '<br><span style="font-size:12.5px">'+
+    (p.tieneEvidencia ? '📷 Constancia enviada'
+     : evidenciaPendiente(p.id) ? '📷 Constancia por enviar: sale sola cuando haya señal. '+
+         '<button class="btn btn-sm btn-line" data-gcr="'+id+'" style="margin-top:6px">Reintentar envío</button>'
+     : constanciaPorReintentar(p) ? '⚠️ <b>Constancia pendiente</b>: la foto no llegó. '+
+         '<button class="btn btn-sm btn-line" data-gce="'+id+'" style="margin-top:6px">Enviar la constancia</button>'+
+         '<input type="file" accept="image/*" data-gcf="'+id+'" class="hidden">'
+     : p.evidenciaBorrada ? '' : '⚠️ Constancia pendiente')+'</span>';
+}
+/* «Reintentar envío»: manda ya lo que esté en la cola y dice qué pasó */
+async function reintentarConstancia(emp, id, bt){
+  if(bt){ bt.disabled = true; bt.textContent = 'Enviando…'; }
+  for(let i = 0; EVID_ENVIANDO && i < 120; i++) await new Promise(ok=>setTimeout(ok, 500));
+  await enviarEvidencias();
+  const p = PERMISOS.find(q=>q.id===id);
+  if(p && p.tieneEvidencia) toast('Constancia enviada.', 5000);
+  else if(evidenciaPendiente(id)) toast('Todavía no se pudo enviar la constancia. Se vuelve a intentar sola cuando haya señal; también puedes reintentar.', 7000);
+  else {
+    const l = LOG.find(x=>x.tipo==='FOTO_RECHAZADA' && x.cid===id);
+    toast('La constancia no se recibió: '+((l && l.valor) || 'sin respuesta'), 8000);
+  }
+  if($('#mkPermiso')) pintarPermiso(emp);
+}
+/* «Enviar la constancia» cuando la foto ya no estaba en el celular: otra foto, a la cola y a enviar */
+async function nuevaConstancia(emp, input){
+  const id = input.dataset.gcf, f = input.files && input.files[0];
+  if(!f) return;
+  let data;
+  try{ data = await fotoEvidencia(f); }catch(e){ toast('No se pudo leer esa foto. Prueba con otra.'); return; }
+  EVID = EVID.filter(y=>y.id!==id).concat([{id, ident: emp.dni || emp.tel || emp.email || emp.id, deviceId: idDispositivo(), foto: data,
+    meta: {tam: data.length, tomada: Number(f.lastModified) || 0}, hasta: Date.now() + plazoEvidMs()}]).slice(-EVID_MAX);
+  guardarEvid();
+  await reintentarConstancia(emp, id, null);
+}
 /* Foto de la cámara para la incidencia: lado mayor 1024 px y JPEG 0,6 (80 a 150 KB). Si
    aun así pasa de 280 KB, otra vuelta más chica: el servidor no recibe más de 400 KB. */
 async function fotoEvidencia(file){
@@ -3792,6 +3843,7 @@ async function enviarEvidencias(){
   if(yo) pintarPermiso(yo);
 }
 /* El texto del aviso de privacidad de la foto (Ley 29733). */
+const avisoFoto = ()=>AVISO_FOTO.replace('90 días', (Number(CTL.evidenciaDias) > 0 ? Math.round(Number(CTL.evidenciaDias)) : 90)+' días');
 const AVISO_FOTO = 'La foto sirve solo para revisar esta marca. La ve RR.HH. (y, si hace falta, Auditoría) desde el panel; '+
   'nunca va por correo. Se borra a los 90 días. Para verla o pedir que se borre, escribe a RR.HH. '+
   'Fotografía el lugar o la pantalla con el error: tu cara no hace falta.';
@@ -3871,6 +3923,7 @@ async function sincronizarArranqueAhora(){
   LLAVES = Array.isArray(r.llaves) ? r.llaves : [];
   MEMO = r.memo && typeof r.memo === 'object' ? r.memo : null;
   VE_EVID = r.veEvidencia === true;
+  VE_CONST = r.veConstancia === true;
   if(Array.isArray(r.alertas)) ALERTAS = r.alertas;
   if(Array.isArray(r.permisos)) PERMISOS = r.permisos;
   if(Array.isArray(r.jefes)) JEFES = r.jefes;
@@ -3934,6 +3987,8 @@ const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlD
   'olvidoSalidaTope','memorandumModo',
   // Permiso «Gestión externa»: el interruptor y quién lo aprueba (vacía: quien aprueba permisos)
   'controlGestion','gestionAprobadores',
+  // Gestión externa: foto de la constancia ('' no se pide, de fábrica; OBLIGATORIA)
+  'gestionFoto',
   // Punto fijo de recepción
   'controlKiosco',
   // Incidencias, etapa 4: la foto (qué la pide, plazo, quién la ve y cuántos días se guarda)
@@ -3957,6 +4012,7 @@ const TOPE_CODIGOS_DEF = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
 let CTL = {};          // lo que mandó el servidor (las listas de usuarios y correos, solo a administración)
 let MEMO = null;       // incidencias: {registra, empId} de quien entró al panel (lo manda el arranque)
 let VE_EVID = false;   // incidencias, etapa 4: si quien entró puede abrir las fotos (lo manda el arranque)
+let VE_CONST = false;  // gestión con constancia: si quien entró puede abrir las constancias (lo manda el arranque)
 let CEL_PEND = {};     // {empId: {pend, desde, tenia}}: celulares nuevos esperando aprobación
 let LLAVES = [];       // huellas (llaveModo encendido): {empId, credId, estado, equipo, ...} sin la parte pública
 function leerControles(cfg){
@@ -4365,7 +4421,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.9';
+const APP_VERSION = '2026-12-21.11';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -6911,21 +6967,21 @@ function formIncidencia(emp, pideFoto){
     (pideFoto ? '<label for="ayFoto" style="font-size:13px;font-weight:700;display:block">Foto del lugar o de la pantalla con el error</label>'+
       '<input type="file" id="ayFoto" accept="image/*" capture="environment" style="display:block;margin:4px 0 6px;width:100%">'+
       '<div id="ayPrev" style="font-size:12px;color:var(--muted)"></div>'+
-      '<div style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:6px 0 10px">'+esc(AVISO_FOTO)+'</div>' : '')+
+      '<div style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:6px 0 10px">'+esc(avisoFoto())+'</div>' : '')+
     (cuenta ? '<div id="ayCuenta" style="font-size:13px;line-height:1.45;margin:0 0 10px">'+cuenta+'</div>' : '');
 }
 /* Lee y achica la foto elegida; muestra la miniatura. Devuelve {data, meta} o null. */
-async function leerFotoIncidencia(input, prev){
+async function leerFotoIncidencia(input, prev, luego){
   const f = input.files && input.files[0];
   if(!f){ prev.innerHTML = ''; return null; }
   prev.textContent = 'Preparando la foto…';
   try{
     const data = await fotoEvidencia(f);
     prev.innerHTML = '<img alt="Tu foto" src="'+data+'" style="max-width:120px;max-height:120px;border-radius:8px;display:block;margin:4px 0">'+
-      'Lista: '+Math.round(data.length * 3 / 4 / 1024)+' KB. Se envía después de registrar tu llegada.';
+      'Lista: '+Math.round(data.length * 3 / 4 / 1024)+' KB. '+(luego || 'Se envía después de registrar tu llegada.');
     return {data, meta:{tam: data.length, tomada: Number(f.lastModified) || 0}};
   }catch(e){
-    prev.textContent = 'No se pudo leer esa foto. Prueba de nuevo o sigue sin foto.';
+    prev.textContent = luego ? 'No se pudo leer esa foto. Prueba con otra.' : 'No se pudo leer esa foto. Prueba de nuevo o sigue sin foto.';
     input.value = '';
     return null;
   }
@@ -7017,7 +7073,7 @@ function pintarPermiso(emp){
   if(!c) return;
   if(!hayServidor()){ c.innerHTML = ''; return; }
 
-  const mios = PERMISOS.filter(p=>p.empId===emp.id && p.fecha>=hoyISO())
+  const mios = PERMISOS.filter(p=>p.empId===emp.id && (p.fecha>=hoyISO() || constanciaPorReintentar(p)))
                        .sort((a,b)=>a.fecha.localeCompare(b.fecha));
   c.innerHTML =
     mios.map(p=>{
@@ -7034,6 +7090,7 @@ function pintarPermiso(emp){
           ? '<br><span style="font-size:12.5px">📷 '+(p.tieneEvidencia ? 'Foto enviada' : 'Foto por enviar: sale sola cuando haya señal')+'</span>' : '')+
         (p.requierePrevia && p.estado==='PENDIENTE' && ctlOn('controlIncidencias')
           ? '<br><span style="font-size:12.5px">Espera aprobación de RR.HH. para contar.</span>' : '')+
+        lineaConstancia(p)+
       '</div>';
     }).join('')+
     '<button class="btn btn-line" id="btnMisMarcas" style="width:100%;margin-bottom:8px">📋 Ver mis marcas del mes</button>'+
@@ -7047,6 +7104,9 @@ function pintarPermiso(emp){
   if(bmm) bmm.onclick = ()=>verMisMarcas(emp);
   const bj = $('#btnJefe');
   if(bj) bj.onclick = ()=>panelJefe(emp);
+  c.querySelectorAll('[data-gcr]').forEach(x=>x.onclick = ()=>reintentarConstancia(emp, x.dataset.gcr, x));
+  c.querySelectorAll('[data-gce]').forEach(x=>x.onclick = ()=>{ const i = Array.from(c.querySelectorAll('[data-gcf]')).find(y=>y.dataset.gcf===x.dataset.gce); if(i) i.click(); });
+  c.querySelectorAll('[data-gcf]').forEach(x=>x.onchange = ()=>nuevaConstancia(emp, x));
   c.querySelectorAll('[data-jav]').forEach(x=>x.onclick = ()=>{
     JF_VISTA = x.dataset.jav;
     const av = emp.avisosJefe || {};
@@ -7103,6 +7163,11 @@ function solicitarPermiso(emp, tipoInicial, pre){
     '<div class="frow"><div><label>Motivo</label><input id="pkM" placeholder="Cita médica, trámite…" maxlength="120"></div></div>'+
     (ctlOn('controlGestion')
       ? '<div id="pkGes" style="display:none;font-size:12.5px;margin:0 0 6px;line-height:1.5"></div>'+
+        (gestionFotoOn() ? '<div id="pkGFotoBox" style="display:none;margin:4px 0 6px">'+
+          '<label for="pkGFoto" style="font-size:13px;font-weight:700;display:block">Foto de la constancia (obligatoria)</label>'+
+          '<input type="file" id="pkGFoto" accept="image/*" style="display:block;margin:4px 0 6px;width:100%">'+
+          '<div id="pkGFPrev" style="font-size:12px;color:var(--muted)"></div>'+
+          '<div style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:6px 0">'+esc(avisoConstancia())+'</div></div>' : '')+
         '<div id="pkErr" role="alert" style="display:none"></div>' : '')+
     '<div class="frow" id="pkFotoBox" style="display:none"><div><label>Foto del certificado médico (obligatoria)</label>'+
       '<input type="file" id="pkFoto" accept="image/*" capture="environment"></div></div>'+
@@ -7119,7 +7184,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
       '<label for="pkEvFoto" style="font-size:13px;font-weight:700;display:block">Foto de la constancia o de la situación</label>'+
       '<input type="file" id="pkEvFoto" accept="image/*" capture="environment" style="display:block;margin:4px 0 6px;width:100%">'+
       '<div id="pkEvPrev" style="font-size:12px;color:var(--muted)"></div>'+
-      '<div style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:6px 0">'+esc(AVISO_FOTO.replace('esta marca', 'este pedido'))+'</div>'+
+      '<div style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:6px 0">'+esc(avisoFoto().replace('esta marca', 'este pedido'))+'</div>'+
       '<div id="pkEvCuenta" style="font-size:12.5px;line-height:1.45"></div></div>')+
     '<div style="display:flex;gap:10px;margin-top:16px">'+
       '<button class="btn btn-line" id="pkX">Cancelar</button>'+
@@ -7167,6 +7232,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
     const si = tipoPermiso(m.querySelector('#pkT').value).pideLugar;
     m.querySelector('#pkLugarBox').style.display = si ? '' : 'none';
     box.style.display = si ? '' : 'none';
+    if(m.querySelector('#pkGFotoBox')) m.querySelector('#pkGFotoBox').style.display = si ? '' : 'none';
     if(medir) errorGestion('');
     if(!si) return;
     const f = m.querySelector('#pkF').value || hoy, h = m.querySelector('#pkH').value;
@@ -7274,6 +7340,14 @@ function solicitarPermiso(emp, tipoInicial, pre){
     if(h) m.querySelector('#pkH').value = h.in;
   }
 
+  // Constancia de la gestión (gestionFoto): se lee y achica al elegirla; se envía después del pedido
+  let fotoGes = null;
+  if(m.querySelector('#pkGFoto')) m.querySelector('#pkGFoto').addEventListener('change', async ()=>{
+    const g = m.querySelector('#pkG'); g.disabled = true;
+    try{ fotoGes = await leerFotoIncidencia(m.querySelector('#pkGFoto'), m.querySelector('#pkGFPrev'), 'Se envía después de registrar tu pedido.'); }
+    finally { g.disabled = false; }
+    if(fotoGes) errorGestion('');
+  });
   /* Gestión externa: el error queda escrito en la ventana (no en un aviso que se va) y,
      si falla la conexión, el mismo botón reintenta. Repetirlo no duplica: el servidor
      devuelve la solicitud que ya registró. */
@@ -7284,6 +7358,7 @@ function solicitarPermiso(emp, tipoInicial, pre){
     if(!hora) return errorGestion('Pon la hora en que empieza o empezó tu gestión.');
     if(lugar.length < 3) return errorGestion('Escribe el lugar: notaría, banco, municipalidad…');
     if(motivo.length < 4) return errorGestion('Escribe el motivo: qué gestión es y quién la encargó.');
+    if(gestionFotoOn() && !fotoGes) return errorGestion('Elige o toma la foto de la constancia (notaría, banco o trámite): sin ella no se envía el pedido.');
     await conBoton(b, 'Enviando…', async ()=>{
       const r = await api('permiso', {ident: emp.dni || emp.id, tipo:'GESTION', fecha, hora, horaFin:'', lugar, motivo,
                                 deviceId: idDispositivo(), equipo: infoEquipo(),
@@ -7292,6 +7367,10 @@ function solicitarPermiso(emp, tipoInicial, pre){
       if(!r || !r.ok) return rechazo(r, 'No se pudo enviar.');
       if(r.permiso) PERMISOS = PERMISOS.filter(p=>p.id!==r.permiso.id).concat([r.permiso]);
       m.remove();
+      // La constancia sale después y por su cuenta: si no llega, el pedido queda con «constancia pendiente»
+      if(r.permiso && r.permiso.pideConstancia && !r.permiso.tieneEvidencia && fotoGes)
+        encolarEvidencia({id: r.permiso.id, ident: emp.dni || emp.tel || emp.email || emp.id, deviceId: idDispositivo(),
+                          foto: fotoGes.data, meta: fotoGes.meta, hasta: Date.now() + plazoEvidMs()});
       toast(r.duplicado ? (r.aviso||'Ya tenías esa solicitud') : 'Solicitud enviada. '+(r.aviso||''), 7000);
       renderMark();
     }, {error: t=>errorGestion(t)});
@@ -11897,6 +11976,13 @@ function resumenPermisosMes(){
 /* Incidencias: etiquetas de una fila de Permisos (los campos solo existen en filas escritas con el control encendido) */
 function etiquetasIncidencia(p){
   const t = [];
+  // Gestión con constancia (gestionFoto): sus etiquetas, nunca las de una incidencia
+  if(p.tipo==='GESTION' && p.pideConstancia){
+    if(p.tieneEvidencia) t.push('<span class="tag tag-ok">CON CONSTANCIA</span>');
+    else if(p.evidenciaBorrada) t.push('<span class="tag tag-neutral" title="Se guardan '+esc(CTL.evidenciaDias||90)+' días">CONSTANCIA BORRADA</span>');
+    else t.push('<span class="tag tag-bad" title="La foto no llegó: la persona la puede reintentar desde su celular">CONSTANCIA PENDIENTE</span>');
+    return '<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px">'+t.join('')+'</div>';
+  }
   if(p.topeN) t.push('<span class="tag tag-neutral" title="'+(p.incidencia==='OLVIDO_SALIDA' ? 'Olvidos de salida en el periodo' : 'Incidencias en el periodo')+'">'+
                      (p.incidencia==='OLVIDO_SALIDA' ? 'OLVIDO ' : 'INCIDENCIA ')+esc(p.topeN)+'</span>');
   if(p.requierePrevia && p.estado==='PENDIENTE') t.push('<span class="tag tag-warn" title="No cuenta hasta que se apruebe">APROBACIÓN PREVIA</span>');
@@ -12025,6 +12111,9 @@ function consolaEquipo(){
 }
 /* Etapa 4: la foto de la incidencia, solo para quien el servidor deja verla (VE_EVID) */
 function botonFoto(p){
+  if(p.tipo==='GESTION' && p.pideConstancia)
+    return p.tieneEvidencia && gestionFotoOn() && VE_CONST
+      ? '<button class="btn btn-sm btn-line" data-evid="'+esc(p.id)+'">'+ico('clip')+' Ver constancia</button>' : '';
   return p.tieneEvidencia && ctlOn('controlIncidencias') && VE_EVID
     ? '<button class="btn btn-sm btn-line" data-evid="'+esc(p.id)+'">'+ico('clip')+' Ver foto</button>' : '';
 }
@@ -12034,7 +12123,7 @@ function verEvidencia(id, bt){
     const r = await api('verevidencia', {id}, {timeout:45000});
     if(!r || !r.ok) return rechazo(r, 'No se pudo abrir la foto.');
     const m = document.createElement('div'); m.className = 'modal';
-    m.innerHTML = '<div class="box" style="max-height:92vh;overflow:auto"><h2>Foto de '+esc(p.nombre||'')+'</h2>'+
+    m.innerHTML = '<div class="box" style="max-height:92vh;overflow:auto"><h2>'+(p.pideConstancia ? 'Constancia de ' : 'Foto de ')+esc(p.nombre||'')+'</h2>'+
       '<p style="font-size:13px;color:var(--muted);margin:0 0 8px">'+esc(fechaCorta(p.fecha||''))+' · enviada '+esc(r.el||'')+'</p>'+
       '<img alt="Foto de la incidencia" style="width:100%;border-radius:12px;display:block" src="'+esc(r.foto)+'">'+
       (r.meta ? '<p style="font-size:12.5px;margin:8px 0 0;'+(/FOTO VIEJA/.test(r.meta)?'color:var(--warn-text);font-weight:700':'color:var(--muted)')+'">'+esc(r.meta)+'</p>' : '')+
@@ -12104,6 +12193,19 @@ function conMapa(p, html){
    Ahora pide quién resuelve (queda registrado, antes siempre decía
    "Administración") y, al rechazar, el motivo es obligatorio: la persona tiene
    derecho a saber por qué. */
+/* Gestión con constancia: antes de resolver, la foto (si llegó y quien resuelve puede verla) o el aviso de que falta */
+function avisoConstanciaResolver(ps){
+  const g = ps.filter(p=>p.tipo==='GESTION' && p.pideConstancia);
+  if(!g.length || !gestionFotoOn()) return '';
+  const sin = g.filter(p=>!p.tieneEvidencia), con = g.filter(p=>p.tieneEvidencia);
+  return (sin.length ? '<div class="alert alert-warn" id="rsConstFalta" style="margin-bottom:12px;text-align:left">⚠ <b>Falta la constancia</b>'+
+            (g.length>1 ? ' en '+sin.length+' de '+g.length : '')+': '+
+            (sin.every(p=>p.evidenciaBorrada) ? 'la foto ya se borró.' : 'la foto no llegó (constancia pendiente). La persona la puede reintentar desde su celular; puedes resolver igual.')+'</div>' : '')+
+    (con.length ? (VE_CONST
+      ? '<div style="display:flex;gap:6px;flex-wrap:wrap;margin:0 0 12px">'+con.map(p=>'<button class="btn btn-sm btn-line" data-rsconst="'+esc(p.id)+'">'+
+          ico('clip')+' Ver constancia'+(con.length>1 ? ' del '+esc(fechaCorta(p.fecha)) : '')+'</button>').join('')+'</div>'
+      : '<p style="font-size:12.5px;margin:0 0 12px">La constancia llegó; la ve Administración.</p>') : '');
+}
 function resolverPermiso(ids, decision){
   ids = [].concat(ids);
   const ps = PERMISOS.filter(x=>ids.indexOf(x.id)>=0);
@@ -12129,6 +12231,7 @@ function resolverPermiso(ids, decision){
       ? '<div class="alert alert-info" style="margin-bottom:12px;text-align:left">'+(ps.length===1
           ? esc(efectoGestion(ps[0]))+(/SIN UBICACIÓN/.test(ps[0].constancia||'') ? ' La pidió <b>sin ubicación</b>.' : '')
           : 'Las gestiones externas con la hora ya pasada registran la entrada a esa hora; las pedidas por adelantado no escriben nada.')+'</div>' : '')+
+    avisoConstanciaResolver(ps)+
     (aprobar && ps.some(p=>tipoReal(p).id==='VACACIONES') && saldoVac(EMP.find(e=>e.id===ps[0].empId)||{})
       ? '<p style="font-size:13px;margin:-4px 0 12px">Saldo de vacaciones: <b>'+saldoVac(EMP.find(e=>e.id===ps[0].empId)).saldo+
         ' días</b>. Esta solicitud usa '+ps.length+'.</p>' : '')+
@@ -12144,6 +12247,7 @@ function resolverPermiso(ids, decision){
       '<button class="btn btn-line" id="rsX">Cancelar</button>'+
       '<button class="btn" id="rsG"'+(aprobar?'':' style="background:var(--danger)"')+'>'+(aprobar?'Aprobar':'Rechazar')+'</button></div></div>';
   document.body.appendChild(m);
+  m.querySelectorAll('[data-rsconst]').forEach(b=>b.onclick = ()=>verEvidencia(b.dataset.rsconst, b));
   // Pedidos que al aprobarse deberían dejar una marca en el día. Si el servidor
   // responde que no escribió ninguna, quien aprueba tiene que saberlo: el día
   // sigue igual que antes y un «Aprobado» a secas lo esconde.
@@ -13504,6 +13608,12 @@ async function tabControles(b){
         'desde donde esté, a partir de una hora antes. Cuenta como día asistido, no como trabajo desde casa ni como incidencia, y la tardanza se mide igual que siempre.</p>'+
       sw('controlGestion')+
       txt('gestionAprobadores', 'Usuarios que la aprueban', 'barbara', 'Separados por coma. Vacío: quienes cargan marcas manuales, si esa lista está puesta; si no, quienes aprueban permisos. Nadie aprueba la suya.')+
+      '<div class="frow"><div><label>Foto de la constancia</label><select id="ctl_gestionFoto" data-opt="gestionFoto">'+
+        [['','No se pide'],['OBLIGATORIA','Obligatoria']]
+          .map(([k,t])=>'<option value="'+k+'"'+(v('gestionFoto').trim().toUpperCase()===k?' selected':'')+'>'+t+'</option>').join('')+'</select>'+
+        ayuda('Obligatoria: la app no envía el pedido sin la foto de la constancia (notaría, banco o trámite). La foto se sube después del pedido; '+
+              'si no llega, el pedido queda con <b>constancia pendiente</b> y la persona la reintenta desde su celular. La ven Administración y quien aprueba la gestión, '+
+              'nunca va por correo y se borra a los '+esc(CTL.evidenciaDias||90)+' días.')+'</div></div>'+
     '</div>'+
 
     '<div class="cfg" style="grid-column:1/-1"><h3>Marcas enviadas tarde'+estado('controlDiferidos')+'</h3>'+

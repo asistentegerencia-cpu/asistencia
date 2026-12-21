@@ -1122,6 +1122,7 @@ function arranque(rol, p) {
     // Etapa 4: si puede abrir las fotos (el panel esconde «Ver foto» a quien el servidor rechazaría)
     r.veEvidencia = puedeVerEvidencia(cfg, yo);
   }
+  if (rol && gestionFotoObligatoria(cfg)) r.veConstancia = puedeVerConstancia(cfg, quienPide(p || {}), null);
   // El jefe de área recibe lo mismo, pero solo de la gente de sus áreas
   if (rol === 'area') {
     var amb = ambitoDe(p || {});
@@ -1523,6 +1524,14 @@ function leerPermisosDeHoja() {
         o.pedidoEl = Utilities.formatDate(f.ts_servidor, TZ, 'yyyy-MM-dd HH:mm');
       }
     }
+    // Gestión con constancia (gestionFoto): llegó, se borró o falta («constancia pendiente»)
+    else if (pideConstanciaFila_(f)) {
+      o.pideConstancia = true;
+      if (f.evidencia) { if (/^'?papelera/.test(String(f.evidencia))) o.evidenciaBorrada = true; else o.tieneEvidencia = true; }
+      else if (Object.prototype.toString.call(f.ts_servidor) === '[object Date]') {
+        o.pedidoEl = Utilities.formatDate(f.ts_servidor, TZ, 'yyyy-MM-dd HH:mm');
+      }
+    }
     if (f.memorandum) o.memorandum = String(f.memorandum).split(' ')[0];
     return o;
   });
@@ -1663,6 +1672,8 @@ function pedirPermiso(p) {
   // Incidencias (interruptor controlIncidencias): la copia de B2 reemplaza a los
   // correos de siempre de esta solicitud. Apagado, plan es null y nada cambia.
   var cfgInc = leerConfig();
+  // Gestión con constancia: la foto llega después (accion 'evidencia'); el pedido no la espera
+  var conConstancia = !!gestion && gestionFotoObligatoria(cfgInc);
   var plan = planCopia(cfgInc, emp, tipo);
   var llegada = ahoraISO();
   // Etapa 2: celular, ubicación y motivo de la incidencia, fuera del candado. El
@@ -1728,11 +1739,12 @@ function pedirPermiso(p) {
     }
 
     var conCopia = !!plan && String(p.sinCorreo) !== 'true';
-    var h = asegurarColumnas(HOJA.per, (plan || inc) ? colsInc('per') : casa ? colsV27('per') : COLS.per);
+    var h = asegurarColumnas(HOJA.per, (plan || inc || conConstancia) ? colsInc('per') : casa ? colsV27('per') : COLS.per);
     var colsDeInc = inc ? cerrarIncidencia(cfgInc, emp, fecha, inc, perLock) : {};
     var envCopia = conCopia ? envioCopia(plan) : null;
     var id = 'P' + new Date().getTime() + Math.floor(Math.random() * 900 + 100);
-    anexar(h, HOJA.per, COLS.per, mezclar(colsDeInc, {
+    var colsConst = conConstancia ? { requiere_motivo: 'CONSTANCIA', dispositivo: String(p.deviceId || '').slice(0, 60) } : {};
+    anexar(h, HOJA.per, COLS.per, mezclar(mezclar(colsDeInc, colsConst), {
       // En una gestión, el momento del pedido decide si se adelantó (gestionAdelantada)
       ts_servidor: gestion ? gestion.pedida : new Date(), id: id, emp_id: emp.id, nombre: emp.nombre, tipo: tipo,
       fecha: "'" + fecha, hora: "'" + horaTexto(p.hora || ''),
@@ -1823,6 +1835,7 @@ function pedirPermiso(p) {
                     hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
                     adjunto: adjuntoUrl };
     if (gestion && gestion.porMarcar) permiso.porMarcar = true;
+    if (conConstancia) { permiso.pideConstancia = true; permiso.pideEvidencia = true; }
     if (inc) {
       if (inc.memorandum) permiso.memorandum = inc.memorandum;
       // Los mismos campos compactos que leerPermisos (nunca ubicación ni celular)
@@ -4131,7 +4144,9 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       'evidenciaPlazoH', 'evidenciaLectores', 'evidenciaDias', 'casaAvisoModo',
                       'casaHorasAnticipacion', 'tramoMargenMin',
                       // Permiso «Gestión externa» y quién lo aprueba (vacía: quien aprueba permisos)
-                      'controlGestion', 'gestionAprobadores'];
+                      'controlGestion', 'gestionAprobadores',
+                      // Constancia de la gestión: '' (no se pide, de fábrica) u OBLIGATORIA
+                      'gestionFoto'];
 // Las que nombran usuarios o correos: no viajan a los celulares
 var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia', 'llaveAprobadores',
                                'copiaSolicitudes', 'evidenciaLectores', 'gestionAprobadores'];
@@ -4397,9 +4412,40 @@ function puedeResolverPorLista(p) {
    ts_servidor (el momento del pedido), así la hoja no necesita columnas nuevas.
    La ubicación del pedido va en constancia_celular: se ve en el panel, nunca en correos.
    Apagado: el tipo se rechaza como uno desconocido y ninguna aprobada abre marcas.
+   Constancia (gestionFoto = OBLIGATORIA): la app no envía el pedido sin la foto de la
+   constancia (notaría, banco, trámite). La foto viaja DESPUÉS, por la acción 'evidencia'
+   de la etapa 4: fuera del candado, a la carpeta privada de evidencias, nunca en correos,
+   a la papelera a los evidenciaDias (90). La fila lleva requiere_motivo CONSTANCIA y el
+   celular del pedido; mientras la foto no llega, el panel la muestra como «constancia
+   pendiente» y la persona la reintenta desde su celular. El pedido nunca depende de la
+   foto. Vacía (de fábrica): nada de esto existe y todo responde como antes.
    ══════════════════════════════════════════════════════════════ */
 
 var GESTION_MARGEN_MIN = 60;
+
+/* ¿La gestión pide la foto de la constancia? Solo con controlGestion y gestionFoto = OBLIGATORIA. */
+function gestionFotoObligatoria(cfg) {
+  return controlActivo(cfg, 'controlGestion') && String((cfg && cfg.gestionFoto) || '').trim().toUpperCase() === 'OBLIGATORIA';
+}
+
+/* ¿Esa fila de Permisos es una gestión que pidió constancia? */
+function pideConstanciaFila_(f) {
+  return !!f && String(f.tipo || '') === 'GESTION' && /(^|,)CONSTANCIA(,|$)/.test(String(f.requiere_motivo || ''));
+}
+
+/* ¿Puede ver la constancia? Quien ve las fotos de las incidencias (administración y su
+   lista) y quien aprueba la gestión: la lista de la gestión o, vacía, administración y
+   quienes aprueban permisos. El jefe de área solo si está en la lista (y en evidenciaVer,
+   solo la de su gente). Con emp, la regla completa de autorizadoPorLista (nunca la propia). */
+function puedeVerConstancia(cfg, x, emp) {
+  if (!x || x.rol === 'servicio') return false;
+  if (puedeVerEvidencia(cfg, x)) return true;
+  var clave = listaDeGestion(cfg), lista = listaUsuarios(cfg[clave]);
+  if (x.rol === 'area' && lista.indexOf(x.usuario) < 0) return false;
+  if (emp) return autorizadoPorLista(cfg, clave, x, emp, apruebaPorRol);
+  return lista.indexOf(x.usuario) >= 0 || listaUsuarios(cfg.aprobadoresSuplentes).indexOf(x.usuario) >= 0 ||
+         (!lista.length && apruebaPorRol(x));
+}
 
 /* ¿La hora pedida era posterior al momento del pedido? */
 function gestionAdelantada(ts, fecha, hora) {
@@ -7924,15 +7970,15 @@ function evidenciaAvisoFallo_(cfg, emp, error) {
  */
 function evidenciaSubir(p) {
   var cfg = leerConfig();
-  if (!incidenciasActivas(cfg)) return accionDesconocida_('evidencia');
+  if (!incidenciasActivas(cfg) && !gestionFotoObligatoria(cfg)) return accionDesconocida_('evidencia');
   olvidar();
   var emp = buscarEmp(leerPersonal(), p.ident || p.dni || '');
   if (!emp) return { ok: false, motivo: 'no_encontrado', error: 'No encontramos ese dato en el registro de personal.' };
   var id = String(p.id || ''), dev = String(p.deviceId || '');
   var x = permisoPorId_(id);
   if (!x || String(x.f.emp_id) !== String(emp.id)) return { ok: false, motivo: 'evidencia_ajena', error: 'Esa solicitud no es tuya.' };
-  var codigo = String(x.f.incidencia || '');
-  if (!codigo || evidenciaExigidaCfg(cfg).indexOf(codigo) < 0) {
+  var codigo = String(x.f.incidencia || ''), esConstancia = pideConstanciaFila_(x.f);
+  if (!esConstancia && (!codigo || !incidenciasActivas(cfg) || evidenciaExigidaCfg(cfg).indexOf(codigo) < 0)) {
     return { ok: false, motivo: 'evidencia_no_aplica', error: 'Esa solicitud no lleva foto.' };
   }
   if (!dev || String(x.f.dispositivo || '') !== dev) {
@@ -7991,12 +8037,19 @@ function puedeVerEvidencia(cfg, x) {
 /** El panel pide ver la foto de una solicitud. Queda anotado quién y cuándo (evidencia_vista). */
 function evidenciaVer(p) {
   var cfg = leerConfig();
-  if (!incidenciasActivas(cfg)) return accionDesconocida_('verevidencia');
+  if (!incidenciasActivas(cfg) && !gestionFotoObligatoria(cfg)) return accionDesconocida_('verevidencia');
   var x = quienPide(p);
   if (!x) return NO_AUTORIZADO;
-  if (!puedeVerEvidencia(cfg, x)) return { ok: false, motivo: 'no_autorizado', error: 'Las fotos de las incidencias las ve RR.HH. (o quien indique Configuración).' };
+  var veInc = incidenciasActivas(cfg) && puedeVerEvidencia(cfg, x);
+  var noVe = { ok: false, motivo: 'no_autorizado', error: 'Las fotos de las incidencias las ve RR.HH. (o quien indique Configuración).' };
+  if (!veInc && !(gestionFotoObligatoria(cfg) && puedeVerConstancia(cfg, x, null))) return noVe;
   var fila = permisoPorId_(String(p.id || ''));
   if (!fila) return { ok: false, error: 'No encontré esa solicitud.' };
+  if (pideConstanciaFila_(fila.f)) {
+    if (!puedeVerConstancia(cfg, x, { id: String(fila.f.emp_id), nombre: String(fila.f.nombre || '') })) {
+      return { ok: false, motivo: 'no_autorizado', error: 'La constancia de la gestión la ve Administración y quien la aprueba.' };
+    }
+  } else if (!veInc) return noVe;
   if (x.rol === 'area' && !enAmbito(ambitoDe(p), fila.f.emp_id)) return { ok: false, motivo: 'no_autorizado', error: 'Solo ves lo de tu equipo.' };
   var evid = String(fila.f.evidencia || '').replace(/^'/, '');
   if (!evid) return { ok: false, motivo: 'sin_foto', error: 'Esa solicitud no tiene foto.' };
