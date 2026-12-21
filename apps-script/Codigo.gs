@@ -510,13 +510,21 @@ function cabDe(nombre, cols) {
   return recordarCab(nombre, h.getRange(1, 1, 1, ancho).getValues()[0]);
 }
 
+/* Un texto que Sheets tomaría como fórmula (empieza con = + - @) se guarda como texto: se le
+   antepone un apóstrofo, que Sheets no muestra ni devuelve al leer. Un número («-12.05»), una
+   fecha o cualquier otro texto quedan idénticos. Todo lo que se escribe en las hojas pasa por aquí. */
+function celda_(v) {
+  if (typeof v !== 'string' || v.length < 2 || !/^(\s*=|[+\-@])/.test(v) || /^[+\-]?\d+([.,]\d+)?$/.test(v)) return v;
+  return "'" + v;
+}
+
 /** Los valores de obj ordenados como están los títulos. Lo que no tenga título
     en la hoja se queda fuera; la columna sin dato queda vacía, no corrida. */
 function filaSegunCab(cab, obj) {
   var out = [];
   for (var j = 0; j < cab.length; j++) {
     var n = String(cab[j] || '').trim();
-    out.push(n && obj[n] !== undefined ? obj[n] : '');
+    out.push(n && obj[n] !== undefined ? celda_(obj[n]) : '');
   }
   return out;
 }
@@ -771,7 +779,7 @@ function instalar(p) {
     pares.push(['sedesExtra', JSON.stringify(listaSedesExtra(cfg.sedesExtra))]);
     conservarControles(cfg, pares);        // los interruptores v27 no se pierden al instalar
     var hc = limpiarHoja(HOJA.cfg, COLS.cfg);
-    if (pares.length) hc.getRange(2, 1, pares.length, 2).setValues(pares);
+    if (pares.length) hc.getRange(2, 1, pares.length, 2).setValues(pares.map(function (x) { return x.map(celda_); }));
 
     var nFer = escribir(HOJA.fer, COLS.fer, cfg.feriados || [], function (f) {
       return { fecha: f.fecha, nombre: f.nombre };
@@ -2106,7 +2114,7 @@ function corregirEntrada(empId, fecha, hora, motivo, quien, usuario, gestion) {
   if (!emp) return 0;
   var ev = evaluarEntrada(emp, fecha, hora, leerConfig(), leerProgramacion());
   var f = d.filas[0], col = function (n) { return d.cab.indexOf(n) + 1; };
-  var poner = function (n, v) { if (col(n) > 0) d.h.getRange(f.fila, col(n)).setValue(v); };
+  var poner = function (n, v) { if (col(n) > 0) d.h.getRange(f.fila, col(n)).setValue(celda_(v)); };
   poner('hora', "'" + hora);
   poner('estado', ev.estado);
   poner('tardanza', ev.tardanza || 0);
@@ -2255,9 +2263,9 @@ function resolverPermiso(p) {
           return { ok: true, id: id, estado: decision, marcajesCreados: 0, yaEstaba: true };
         }
         h.getRange(i + 1, cEstado + 1).setValue(decision);
-        h.getRange(i + 1, cPor + 1).setValue(String(p.resueltoPor || 'Administración'));
+        h.getRange(i + 1, cPor + 1).setValue(celda_(String(p.resueltoPor || 'Administración')));
         h.getRange(i + 1, cEl + 1).setValue("'" + ahoraISO().fecha);
-        h.getRange(i + 1, cCom + 1).setValue(String(p.comentario || ''));
+        h.getRange(i + 1, cCom + 1).setValue(celda_(String(p.comentario || '')));
         if (cUsu >= 0) h.getRange(i + 1, cUsu + 1).setValue(quien ? quien.usuario : '');
 
         // Aprobar una jornada declarada no es solo cambiar un estado: hay que dejar
@@ -2900,13 +2908,13 @@ function jefeResolver(p) {
       if (casaSoloAviso && String(fila[c.tipo]) === 'CASA') continue;
       if (decision === 'VISTO') {
         h.getRange(i + 1, c.visto_jefe + 1).setValue('SI');
-        h.getRange(i + 1, c.visto_jefe_por + 1).setValue(a.emp.nombre);
+        h.getRange(i + 1, c.visto_jefe_por + 1).setValue(celda_(a.emp.nombre));
         h.getRange(i + 1, c.visto_jefe_el + 1).setValue("'" + ahoraISO().fecha);
       } else {
         h.getRange(i + 1, c.estado + 1).setValue('RECHAZADO');
-        h.getRange(i + 1, c.resuelto_por + 1).setValue(a.emp.nombre + ' (jefe de área)');
+        h.getRange(i + 1, c.resuelto_por + 1).setValue(celda_(a.emp.nombre + ' (jefe de área)'));
         h.getRange(i + 1, c.resuelto_el + 1).setValue("'" + ahoraISO().fecha);
-        h.getRange(i + 1, c.comentario + 1).setValue(comentario);
+        h.getRange(i + 1, c.comentario + 1).setValue(celda_(comentario));
         var clave = empId + '|' + String(fila[c.motivo]);
         if (!avisados[clave]) {
           avisados[clave] = true;
@@ -4181,7 +4189,7 @@ function guardarConfig(p) {
     pares.push(['sedesExtra', JSON.stringify(listaSedesExtra(cfg.sedesExtra))]);
     conservarControles(cfg, pares);        // un panel que no los conoce no los borra
     var hc = limpiarHoja(HOJA.cfg, COLS.cfg);
-    if (pares.length) hc.getRange(2, 1, pares.length, 2).setValues(pares);
+    if (pares.length) hc.getRange(2, 1, pares.length, 2).setValues(pares.map(function (x) { return x.map(celda_); }));
     var nFer = escribir(HOJA.fer, COLS.fer, cfg.feriados || [], function (f) { return { fecha: f.fecha, nombre: f.nombre }; });
     // Huella encendida: el disparador que reverifica las marcas SIN_COMPROBAR. Si
     // falla (permiso), no importa: también se instala a mano (llaveInstalarDisparador).
@@ -5228,7 +5236,7 @@ function entregarMemorandum(p) {
       if (estado !== 'CORRESPONDE') return { ok: false, error: 'Esa solicitud no tiene un memorándum por entregar.' };
       var ah = ahoraISO();
       var texto = 'ENTREGADO · ' + ah.fecha + ' ' + ah.hora + ' · ' + firmaDe(x);
-      h.getRange(i + 1, cMemo + 1).setValue(texto);
+      h.getRange(i + 1, cMemo + 1).setValue(celda_(texto));
       registrarAlerta('MEMORÁNDUM ENTREGADO', emp, 'Por el olvido de salida del ' + fechaTexto(f.fecha) +
         (f.tope_n ? ' (' + String(f.tope_n).replace(/^'/, '') + ')' : '') + '. Lo registró ' + firmaDe(x) + '.', {}, '');
       return { ok: true, id: id, memorandum: 'ENTREGADO', detalle: texto };
@@ -5439,7 +5447,7 @@ function anotarPermiso(id, campos) {
       if (String(ids[i][0]) !== String(id)) continue;
       for (var k in campos) {
         var c = cab.indexOf(k);
-        if (campos.hasOwnProperty(k) && c >= 0) h.getRange(i + 2, c + 1).setValue(campos[k]);
+        if (campos.hasOwnProperty(k) && c >= 0) h.getRange(i + 2, c + 1).setValue(celda_(campos[k]));
       }
       return true;
     }
@@ -5533,7 +5541,7 @@ function quitarMotivoRevision(coincide, codigos, nota) {
     var quedan = antes.filter(function (c) { return codigos.indexOf(c) < 0; });
     if (quedan.length === antes.length) return;
     m.h.getRange(o._fila, col('revision_motivo')).setValue(quedan.join(','));
-    m.h.getRange(o._fila, col('motivo')).setValue(String(o.motivo || '') + ' · ' + nota + ' el ' + ahoraISO().fecha);
+    m.h.getRange(o._fila, col('motivo')).setValue(celda_(String(o.motivo || '') + ' · ' + nota + ' el ' + ahoraISO().fecha));
     if (!quedan.length) { m.h.getRange(o._fila, col('revision')).setValue('APROBADA'); n++; }
   });
   return n;
@@ -5599,7 +5607,7 @@ function revisarMarcas(p) {
         nota = 'aprobada';
       }
       m.h.getRange(o._fila, col('revision')).setValue(decision);
-      m.h.getRange(o._fila, col('motivo')).setValue(String(o.motivo || '') + ' · ' + nota + ' por ' + firma + ' el ' + ahoraISO().fecha);
+      m.h.getRange(o._fila, col('motivo')).setValue(celda_(String(o.motivo || '') + ' · ' + nota + ' por ' + firma + ' el ' + ahoraISO().fecha));
       hechas++;
     });
     var otras = noAplica.length - deCasa;
@@ -6755,7 +6763,7 @@ function llaveTrasVerificada_(emp, k, contador) {
     var h = asegurarColumnas(LLAVE_HOJA, LLAVE_COLS);
     var datos = h.getDataRange().getValues(), cab = datos[0].map(String);
     var cC = cab.indexOf('cred_id'), cS = cab.indexOf('estado');
-    var poner = function (i, campo, valor) { if (cab.indexOf(campo) >= 0) h.getRange(i + 1, cab.indexOf(campo) + 1).setValue(valor); };
+    var poner = function (i, campo, valor) { if (cab.indexOf(campo) >= 0) h.getRange(i + 1, cab.indexOf(campo) + 1).setValue(celda_(valor)); };
     for (var i = 1; i < datos.length; i++) {
       var c = String(datos[i][cC]);
       if (c === String(k.cred_id) && subeContador) poner(i, 'contador', contador);
@@ -6824,8 +6832,8 @@ function llaveReverificar() {
         if (LLAVE_BIEN.indexOf(res.resultado) >= 0) cods.splice(i, 1);
         else cods[i] = LLAVE_CODIGO[res.resultado] || LLAVE_CODIGO.INVALIDA;
         m2.h.getRange(o._fila, col('revision_motivo')).setValue(cods.join(','));
-        m2.h.getRange(o._fila, col('motivo')).setValue(String(o.motivo || '') + ' · huella comprobada al reintentar: ' +
-          res.resultado.toLowerCase() + ' el ' + ahoraISO().fecha);
+        m2.h.getRange(o._fila, col('motivo')).setValue(celda_(String(o.motivo || '') + ' · huella comprobada al reintentar: ' +
+          res.resultado.toLowerCase() + ' el ' + ahoraISO().fecha));
         if (!cods.length) m2.h.getRange(o._fila, col('revision')).setValue('APROBADA');
       }
       if (res.resultado === 'INVALIDA') avisar.push({ id: String(o.emp_id), nombre: String(o.nombre || ''), det: res.detalle });
@@ -6983,7 +6991,7 @@ function llaveResolver(p) {
     var datos = h.getDataRange().getValues(), cab = datos[0].map(String), cambios = 0;
     var cE = cab.indexOf('emp_id'), cC = cab.indexOf('cred_id'), cS = cab.indexOf('estado');
     var poner = function (fila, campos) {
-      for (var k in campos) if (campos.hasOwnProperty(k) && cab.indexOf(k) >= 0) h.getRange(fila + 1, cab.indexOf(k) + 1).setValue(campos[k]);
+      for (var k in campos) if (campos.hasOwnProperty(k) && cab.indexOf(k) >= 0) h.getRange(fila + 1, cab.indexOf(k) + 1).setValue(celda_(campos[k]));
       cambios++;
     };
     var sello = function (o) { o.resuelto_por = firma; o.resuelto_el = new Date(); return o; };
@@ -8022,7 +8030,7 @@ function permisoPorId_(id) {
 function escribirCeldas_(x, campos) {
   for (var k in campos) {
     var c = x.cab.indexOf(k);
-    if (campos.hasOwnProperty(k) && c >= 0) x.h.getRange(x.fila, c + 1).setValue(campos[k]);
+    if (campos.hasOwnProperty(k) && c >= 0) x.h.getRange(x.fila, c + 1).setValue(celda_(campos[k]));
   }
 }
 
