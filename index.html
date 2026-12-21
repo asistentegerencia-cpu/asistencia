@@ -180,7 +180,7 @@ p.lead{margin:0 0 18px;color:var(--gray-700);font-size:18px;line-height:1.45}
 .tag-info{background:var(--navy-100);color:var(--navy-dark)}
 /* Controles de marcas: elegir personas con casillas */
 .selUops{display:flex;flex-wrap:wrap;gap:6px 8px}
-.selUop{display:inline-flex;gap:6px;align-items:center;font-weight:500;margin:0;padding:5px 12px 5px 9px;border:1px solid var(--line);border-radius:999px;font-size:13px;cursor:pointer}
+.selUop{display:inline-flex;flex-wrap:wrap;max-width:100%;overflow-wrap:anywhere;gap:6px;align-items:center;font-weight:500;margin:0;padding:5px 12px 5px 9px;border:1px solid var(--line);border-radius:999px;font-size:13px;cursor:pointer}
 .selUop:has(input:checked){background:var(--navy-100);border-color:var(--navy-dark)}
 
 /* --- confirmación --- */
@@ -4421,7 +4421,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.11';
+const APP_VERSION = '2026-12-21.12';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -8045,9 +8045,15 @@ function confirmarEntradaTardia(emp, fecha, hora){
    celular ya ve fuera de la zona (consulta) no se guardan, como antes. Sin interruptor. */
 const EN_VUELO = new Set();
 let MARCANDO = false;
+let B8_SIN_CLAVE = false;      // antes de guardar la marca en curso, la cola no existía en el celular
+function b8GuardarCola(){
+  if(B8_SIN_CLAVE && !COLA.length){ try{ localStorage.removeItem(K.cola); return; }catch(e){} }
+  saveCola();
+}
 function b8Poner(datos, reg, fecha, hora, anoche){
   const item = Object.assign({}, datos, {confirmar:true, fecha, hora, diferido:true},
                  anoche ? {motivo:'Salida marcada a las '+hora+' del '+fecha+': '+CIERRE_NOCHE+'. Enviado con retraso'} : {});
+  if(!EN_VUELO.size){ try{ B8_SIN_CLAVE = localStorage.getItem(K.cola) === null; }catch(e){ B8_SIN_CLAVE = false; } }
   COLA = COLA.filter(x=>x.cid!==item.cid).concat([item]); saveCola();
   MAR = MAR.filter(x=>x.cid!==reg.cid).concat([Object.assign({}, reg, {pendiente:true})]); saveMar();
   EN_VUELO.add(item.cid);
@@ -8057,13 +8063,13 @@ function b8Poner(datos, reg, fecha, hora, anoche){
 function b8Listo(cid){
   if(!cid) return;
   EN_VUELO.delete(cid);
-  COLA = COLA.filter(x=>x.cid!==cid); saveCola();
+  COLA = COLA.filter(x=>x.cid!==cid); b8GuardarCola();
 }
 /* No hay marca (rechazo, o la persona no confirmó): sale de la cola y del celular */
 function b8Quitar(cid){
   if(!cid) return;
   EN_VUELO.delete(cid);
-  COLA = COLA.filter(x=>x.cid!==cid); saveCola();
+  COLA = COLA.filter(x=>x.cid!==cid); b8GuardarCola();
   MAR = MAR.filter(x=>!(x.cid===cid && !x.srv)); saveMar();
 }
 /* Un doble toque no marca dos veces: mientras una marca está en curso, el botón no hace nada */
@@ -13474,7 +13480,7 @@ function pintarSelector(caja, us){
   let h = '';
   if(copia && L.length){
     h += '<div class="selUorden" style="font-size:12.5px;margin:2px 0 8px;line-height:1.9">'+
-      L.map((x, i)=>'<span style="white-space:nowrap;margin-right:10px">'+(i+1)+'. '+quien(x)+
+      L.map((x, i)=>'<span style="display:inline-block;max-width:100%;margin-right:10px">'+(i+1)+'. '+quien(x)+
         (i===0 ? ' <span class="tag tag-ok" style="font-size:10px">destinataria</span>'
                : ' <button type="button" class="btn btn-sm btn-line selUx selUprim" data-x="'+esc(x)+'" style="padding:2px 8px;font-size:11px">Que sea la primera</button>')+
         '</span>').join('')+'</div>';
