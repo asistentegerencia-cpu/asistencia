@@ -3162,6 +3162,9 @@ const TIPOS_PERMISO = [
    // encendido. Si la hora ya pasó, al aprobarla se escribe la entrada a esa hora; pedida
    // antes, ese día la marca la persona desde donde esté.
    efecto:'Si la hora ya pasó, se registra tu entrada a esa hora. Si la pides antes, ese día marcas tu entrada desde donde estés.'},
+  // Día de campo (controlCampo): solo quien Administración habilitó; se pide en su propia ventana (pedirDiaCampo)
+  {id:'CAMPO',        nombre:'Día de campo', pideHora:false, ctl:'controlCampo', soloHabilitados:true,
+   efecto:'Ese día marcas tu entrada donde empieces, tocas «Llegué» en tu primera visita y marcas tu salida donde termines.'},
   {id:'VACACIONES',   nombre:'Vacaciones',          pideHora:false, rango:true, viajaComo:'DIA',
    marca:'[Vacaciones]', ausencia:'VACACIONES',
    efecto:'Esos días no cuentan como falta y quedan registrados como vacaciones.'},
@@ -3203,6 +3206,7 @@ function tipoReal(p){
 function motivoSinMarca(p){
   // Gestión externa: el lugar viaja entre corchetes delante del motivo (lo arma el servidor)
   if(p.tipo==='GESTION') return String(p.motivo||'').replace(/^\[Gestión externa: ([^\]]*)\]\s*/, '$1 · ');
+  if(p.tipo==='CAMPO') return String(p.motivo||'').replace(/^\[Día de campo\]\s*/, '');
   const t = tipoReal(p);
   const m = t.marca ? String(p.motivo||'').slice(t.marca.length).trim() : String(p.motivo||'');
   // El rango "(del … al …)" solo sirve para agrupar: las fechas ya se muestran aparte
@@ -3217,7 +3221,7 @@ const ETIQUETA_PERMISO = {
   TARDANZA:'TARDANZA OK', SALIDA_ANTES:'SALE ANTES', DIA:'PERMISO DEL DÍA',
   CASA:'DESDE CASA', JORNADA:'JORNADA', VACACIONES:'VACACIONES', MEDICO:'DESCANSO MÉDICO',
   SALIDA_OLVIDO:'SALIDA OLVIDADA', ENTRADA_FALLIDA:'LLEGADA REGISTRADA', ENTRADA_OLVIDO:'ENTRADA CORREGIDA',
-  GESTION:'GESTIÓN EXTERNA'
+  GESTION:'GESTIÓN EXTERNA', CAMPO:'DÍA DE CAMPO'
 };
 
 /* La llegada que se registró sin poder marcar, o la entrada olvidada que se pidió
@@ -3250,6 +3254,50 @@ function gestionHabilita(empId, fechaISO, hora){
 /* Desde qué hora puede marcarla: 08:30 → 07:30 */
 const desdeGestion = hora=>{ const v = Math.max(0, toMin(hora) - GESTION_MARGEN_MIN);
                              return String(Math.floor(v/60)).padStart(2,'0')+':'+String(v%60).padStart(2,'0'); };
+
+/* ---------- DÍA DE CAMPO (controlCampo) ----------
+   Quien empieza en casa o en la oficina y sale a visitas. Lo pide la víspera (si Administración lo habilitó
+   para esa persona: emp.campo, lo dice el servidor en «mios»), con lo mínimo. La hora de inicio es la de
+   entrada de su horario: no se escribe. Aprobado, ese día marca su entrada y su salida desde donde esté
+   (desde una hora antes del inicio) y toca «Llegué» en la primera visita. Apagado, nada de esto existe. */
+const CAMPO_INICIO_OP = [['CASA','Casa'],['OFICINA','Oficina'],['VISITA','Primera visita']];
+const CAMPO_ACT_OP = [['LEADS','Gestión de leads'],['COBRANZA','Llamadas de cobranza'],['PREPARAR','Preparar visitas'],['OTRO','Otro']];
+const CAMPO_FIN_OP = [['ULTIMA','Última visita'],['OFICINA','Oficina']];
+const CAMPO_TARDE_MIN = 60;
+const CAMPO_LLEGUE = {};        // {idPermiso: 'HH:MM'} lo que este celular ya registró (antes de releer «mios»)
+const tipoPedible = (t, emp)=>tipoDisponible(t) && (!t.soloHabilitados || !!(emp && emp.campo));
+function campoDelDia(empId, fechaISO){
+  return (ctlOn('controlCampo') && PERMISOS.find(x=>x.empId===empId && x.tipo==='CAMPO' && x.estado==='APROBADO' && x.fecha===fechaISO)) || null;
+}
+/* La misma regla que el servidor (campoParaMarcar_): desde una hora antes del inicio */
+function campoHabilita(empId, fechaISO, hora){
+  const x = campoDelDia(empId, fechaISO);
+  return !!x && toMin(hora) >= toMin(x.hora) - GESTION_MARGEN_MIN;
+}
+function campoInicioDe(emp, fechaISO){
+  const h = horarioDe(emp, fechaISO);
+  const t = (CFG.turnos||[]).find(x=>x.id===emp.turno) || (CFG.turnos||[])[0] || {};
+  return (h && h.in) || t.entrada || '09:00';
+}
+const nombreOp = (lista, k)=>((lista.find(x=>x[0]===k)||[])[1]||'');
+/* «09:00 casa, gestión de leads · 1.ª visita 10:00 Breña · terminas en la última visita» */
+function textoPlanCampo(p, tu){
+  const c = p.campo || {};
+  const ini = c.inicio==='VISITA' ? 'en la primera visita' : (nombreOp(CAMPO_INICIO_OP, c.inicio)||'').toLowerCase();
+  const que = c.inicio==='CASA' ? ', '+(c.act==='OTRO' ? c.actTxt : nombreOp(CAMPO_ACT_OP, c.act).toLowerCase()) : '';
+  return (p.hora||'')+' '+ini+que+' · 1.ª visita '+(c.vHora||'')+(c.vLugar ? ' '+c.vLugar : '')+' · '+(tu ? 'terminas' : 'termina')+' en '+
+    (c.fin==='OFICINA' ? 'la oficina' : 'la última visita');
+}
+/* Cómo va el día según el plan: {ok, txt} o null si todavía no empezó */
+function campoEstado(p, ahoraISO){
+  const llego = p.campoLlego || CAMPO_LLEGUE[p.id], c = p.campo || {}, j = jornadaDe(p.empId, p.fecha);
+  if(llego){
+    const tarde = c.vHora && toMin(llego) > toMin(c.vHora) + CAMPO_TARDE_MIN;
+    return tarde ? {ok:false, txt:'Por revisar: llegó a la 1.ª visita a las '+llego+' (era a las '+c.vHora+')'} : {ok:true, txt:'Según plan'};
+  }
+  if(p.fecha < (ahoraISO||hoyISO()) || j.salida) return {ok:false, txt:'Por revisar: no marcó «Llegué» en la 1.ª visita'};
+  return j.entrada ? {ok:true, txt:'En camino a la 1.ª visita'} : null;
+}
 /* Incidencias: una llegada con aprobación previa (requierePrevia) todavía sin aprobar
    existe, y con ella se marca la salida, pero no cuenta como llegada (igual que el resumen). */
 function llegadaEsperaPrevia(l){ return !!l && !!l.requierePrevia && l.estado!=='APROBADO'; }
@@ -4075,7 +4123,9 @@ const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlD
   // Etapas 4 a 7: su interruptor (requiere además controlIncidencias; ver evidOn)
   'controlEvidencia',
   // B8: guardar la marca en el celular antes de enviarla
-  'controlColaPrevia'];
+  'controlColaPrevia',
+  // Día de campo: el interruptor, quiénes lo piden (ids de Personal) y quiénes lo aprueban
+  'controlCampo','campoPersonas','campoAprobadores'];
 const EVID_CODIGOS = [['NO_PUDE_MARCAR','No pude marcar mi llegada'],['CASA_EMERGENCIA','Trabajo desde casa por emergencia']];
 const EVID_CODIGOS_DEF = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
 /* «Desde el cuarto…» */
@@ -4176,6 +4226,8 @@ const RAZON_REVISION = {
   DIFERIDO_VIEJO:'Llegó con más de 15 días de retraso; vale la hora de llegada',
   DIFERIDO_ILEGIBLE:'No se pudo leer la hora del celular',
   DIFERIDO_GESTION:'Entrada de una gestión externa enviada sin señal; vale la hora del celular',
+  CAMPO_SIN_LLEGADA:'Día de campo sin «Llegué a la primera visita»',
+  CAMPO_LLEGADA_TARDE:'Día de campo: tocó «Llegué» más de una hora después de la primera visita',
   DECLARADO_TARDE:'Salida declarada con muchas horas de retraso',
   MOTIVO_FUERA_DE_LISTA:'Marca manual con un motivo fuera de la lista',
   MOTIVO_SIN_DETALLE:'Marca manual «Otro» sin detalle suficiente',
@@ -4229,6 +4281,7 @@ function kioscoExige(emp){
   if(permisoAprobado(emp.id, hoy, 'CASA')) return false;
   if(casaEmergenciaAbre(emp.id, hoy)) return false;
   if(ctlOn('controlGestion') && permisoAprobado(emp.id, hoy, 'GESTION')) return false;
+  if(campoDelDia(emp.id, hoy)) return false;                    // día de campo aprobado
   if(AUS.some(a=>a.empId===emp.id && a.tipo==='COMISION' && a.desde<=hoy && a.hasta>=hoy)) return false;
   const suyas = sedesDe(emp).map(s=>s.id), con = suyas.filter(s=>KIO_APP.sedes.includes(s));
   if(!con.length) return false;
@@ -4513,7 +4566,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-21.19';
+const APP_VERSION = '2026-12-22.3';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -6345,6 +6398,7 @@ function debiaEstarEnOficina(emp, fechaISO, hora){
   if(tramo && tramo.modalidad === 'REMOTO') return false;
   if(permisoAprobado(emp.id, fechaISO, 'CASA')) return false;
   if(permisoAprobado(emp.id, fechaISO, 'GESTION')) return false;
+  if(campoDelDia(emp.id, fechaISO)) return false;
   return true;
 }
 
@@ -6379,6 +6433,7 @@ function gpsPermite(tipo, estado){
     if(casaEmergenciaAbre(e.id, hoyISO())) return true;
     // Gestión externa aprobada por adelantado: esa entrada se marca desde donde esté
     if(gestionHabilita(e.id, hoyISO(), hhmm())) return true;
+    if(campoHabilita(e.id, hoyISO(), hhmm())) return true;        // día de campo aprobado, desde una hora antes
   }
   if(CFG.gpsModo==='off') return true;
   if(CFG.gpsModo==='advertir') return estado!=='pendiente';
@@ -6577,6 +6632,7 @@ function renderMark(){
 
   pintarGps();
   pintarBoton(emp);
+  pintarCampo(emp);
   if(COLA_PREVIA) pintarRechazadas(emp);
   pintarDia(emp);
   pintarPermiso(emp);
@@ -6598,12 +6654,127 @@ function renderMark(){
     // su programación del día, y de eso depende que el botón se habilite o no.
     if($('#viewMark').classList.contains('hidden')) return;   // ya se fue de esta pantalla
     pintarBoton(emp);
+    pintarCampo(emp);
     pintarDia(emp);
     pintarPermiso(emp);
     pedirSalidaPendiente(emp);
     pedirEntradaOlvidada(emp);
   });
 }
+
+/* El día de campo aprobado en el panel: entrada, llegada a la 1.ª visita y salida, cada una con su mapa, y cómo va
+   según el plan. Las coordenadas pasan por número (nada del texto llega al enlace). */
+const campoMapa = (lat, lng)=>(lat==null || lng==null || String(lat)==='' || String(lng)==='' || isNaN(+lat) || isNaN(+lng)) ? '' :
+  ' · <a href="https://www.google.com/maps?q='+(+lat)+','+(+lng)+'" target="_blank" rel="noopener noreferrer" style="font-weight:700">Ver mapa</a>';
+const campoPermisoDe = (empId, fechaISO)=>PERMISOS.find(x=>x.empId===empId && x.tipo==='CAMPO' && x.estado==='APROBADO' && x.fecha===fechaISO) || null;
+function campoDiaHtml(p){
+  if(!p || p.tipo!=='CAMPO' || p.estado!=='APROBADO') return '';
+  const j = jornadaDe(p.empId, p.fecha), u = String(p.campoUbic||'').split(','), est = campoEstado(p);
+  const linea = (t, h, lat, lng)=>'<div>'+t+' '+(h ? '<b>'+esc(h)+'</b>'+campoMapa(lat, lng) : '—')+'</div>';
+  return '<div class="campoDia" style="font-size:12px;line-height:1.5;margin-top:4px;text-align:left">'+
+    linea('Entrada', j.entrada && j.entrada.hora, j.entrada && j.entrada.lat, j.entrada && j.entrada.lng)+
+    linea('Llegó a la 1.ª visita', p.campoLlego || CAMPO_LLEGUE[p.id], u[0], u[1])+
+    linea('Salida', j.salida && j.salida.hora, j.salida && j.salida.lat, j.salida && j.salida.lng)+
+    (est ? '<div style="font-weight:700;color:'+(est.ok ? 'var(--ok-text)' : 'var(--danger-text)')+'">'+esc(est.txt)+'</div>' : '')+'</div>';
+}
+/* --- Día de campo en la pantalla del trabajador: la tarjeta con el plan y «Llegué a la primera visita» --- */
+function pintarCampo(emp){
+  const viejo = document.getElementById('mkCampo');
+  const p = !CFG.modoRecepcion && campoDelDia(emp.id, hoyISO());
+  if(!p){ if(viejo) viejo.remove(); return; }
+  let box = viejo;
+  if(!box){ box = document.createElement('div'); box.id = 'mkCampo'; $('#btnMark').insertAdjacentElement('beforebegin', box); }
+  const j = jornadaDe(emp.id, hoyISO()), llego = p.campoLlego || CAMPO_LLEGUE[p.id];
+  const boton = !!j.entrada && !llego && !j.salida;
+  // Un repintado no borra el botón mientras registra ni el error con su Reintentar
+  const bt = box.querySelector('#btnLlegue');
+  if(bt && boton && (bt.dataset.ocupado || bt._reintenta)) return;
+  box.innerHTML = '<div class="alert alert-info" style="text-align:left;margin-bottom:12px"><b>Hoy: día de campo</b> · '+esc(textoPlanCampo(p, true))+
+      (llego ? '<br>✓ Llegaste a la 1.ª visita a las <b>'+esc(llego)+'</b>' : '')+'</div>'+
+    (boton ? '<button class="btn" id="btnLlegue" style="width:100%;margin-bottom:6px">Llegué a la primera visita</button><div id="llegueMsg" style="margin-bottom:12px"></div>' : '');
+  if(boton) box.querySelector('#btnLlegue').onclick = ()=>tocarLlegue(emp, p, box.querySelector('#btnLlegue'));
+}
+/* La ubicación, con la misma lectura del marcaje; con el GPS apagado en Configuración, una lectura directa */
+async function leerUbicacionCampo(){
+  if(CFG.gpsModo!=='off'){ await refrescarUbicacion(true); return; }
+  await new Promise(listo=>{
+    if(!navigator.geolocation) return listo();
+    navigator.geolocation.getCurrentPosition(x=>{ GEO = Object.assign({}, GEO, {lat:x.coords.latitude, lng:x.coords.longitude, precision:Math.round(x.coords.accuracy)}); listo(); },
+      ()=>listo(), {enableHighAccuracy:true, timeout:20000, maximumAge:0});
+  });
+}
+/* Repetirlo no duplica: el servidor devuelve la llegada que ya guardó */
+async function tocarLlegue(emp, p, bt){
+  const decir = (t, malo)=>{ const n = document.getElementById('llegueMsg'); if(n) n.innerHTML = t ? '<div class="alert '+(malo ? 'alert-bad' : 'alert-info')+'" role="status" style="text-align:left;margin:0">'+esc(t)+'</div>' : ''; };
+  await conBoton(bt, 'Buscando tu ubicación…', async pinta=>{
+    await leerUbicacionCampo();
+    if(GEO.lat==null) return 'No tenemos tu ubicación. Activa el GPS y toca Reintentar.';
+    pinta('Registrando…');
+    const r = await api('campollegue', {ident: emp.dni || emp.id, empId: emp.id, deviceId: idDispositivo(),
+                                        lat: GEO.lat, lng: GEO.lng, precision: GEO.precision==null ? '' : GEO.precision}, {timeout:20000});
+    if(!r || !r.ok) return rechazo(r, 'No se pudo registrar tu llegada.');
+    CAMPO_LLEGUE[p.id] = r.llegada.hora; p.campoLlego = r.llegada.hora;
+    toast('✓ Llegada registrada a las '+r.llegada.hora, 6000);
+    setTimeout(()=>pintarCampo(emp), 0);
+    return true;
+  }, {error: decir});
+}
+/* El pedido: fecha (mañana), dónde empieza y la hora de la 1.ª visita. Lo demás trae su valor. */
+function pedirDiaCampo(emp){
+  const hoy = hoyISO(), man = diaISO(hoy, 1);
+  const m = document.createElement('div'); m.className = 'modal';
+  const chips = (g, lista, sel)=>'<div class="pchips" data-g="'+g+'">'+lista.map(([k,t])=>'<button type="button" class="pchip'+(k===sel?' on':'')+'" data-v="'+k+'">'+esc(t)+'</button>').join('')+'</div>';
+  const et = t=>'<label style="display:block;font-size:14px;font-weight:700;margin:4px 0 6px">'+t+'</label>';
+  m.innerHTML = '<div class="box"><h2>Día de campo</h2>'+
+    '<div class="frow"><div><label>¿Qué día?</label><input type="date" id="dcF" value="'+man+'" min="'+hoy+'" max="'+diaISO(hoy, 60)+'"></div>'+
+      '<div><label>Hora de la 1.ª visita</label><input type="time" id="dcV"></div></div>'+
+    '<p id="dcIni" style="font-size:12.5px;color:var(--muted);margin:-4px 0 10px"></p>'+
+    et('¿Dónde empiezas?')+chips('ini', CAMPO_INICIO_OP, '')+
+    '<div id="dcActBox" style="display:none">'+et('¿Qué harás en casa?')+chips('act', CAMPO_ACT_OP, 'LEADS')+
+      '<input id="dcActTxt" maxlength="60" placeholder="¿Qué harás?" style="display:none;margin:0 0 10px"></div>'+
+    '<div class="frow"><div><label>Lugar de la 1.ª visita (opcional)</label><input id="dcL" maxlength="60" placeholder="Distrito o referencia"></div></div>'+
+    et('¿Dónde terminas?')+chips('fin', CAMPO_FIN_OP, 'ULTIMA')+
+    '<div id="dcErr" role="alert"></div>'+
+    '<div style="display:flex;gap:10px;margin-top:16px"><button class="btn btn-line" id="dcX">Cancelar</button><button class="btn" id="dcG">Enviar pedido</button></div></div>';
+  document.body.appendChild(m);
+  const val = g=>{ const c = m.querySelector('[data-g="'+g+'"] .pchip.on'); return c ? c.dataset.v : ''; };
+  const err = t=>{ m.querySelector('#dcErr').innerHTML = t ? '<div class="alert alert-bad" style="text-align:left;margin:10px 0 0">'+esc(t)+'</div>' : ''; };
+  const pintar = ()=>{
+    const fe = m.querySelector('#dcF').value || man;
+    m.querySelector('#dcIni').textContent = 'Empiezas a las '+campoInicioDe(emp, fe)+' (tu horario). Lo ve tu jefe y lo aprueba Administración.';
+    m.querySelector('#dcActBox').style.display = val('ini')==='CASA' ? '' : 'none';
+    m.querySelector('#dcActTxt').style.display = val('act')==='OTRO' ? '' : 'none';
+  };
+  m.querySelectorAll('.pchips').forEach(g=>g.addEventListener('click', ev=>{
+    const c = ev.target.closest('.pchip'); if(!c) return;
+    g.querySelectorAll('.pchip').forEach(x=>x.classList.toggle('on', x===c));
+    err(''); pintar();
+  }));
+  ['input','change'].forEach(e=>m.querySelector('#dcF').addEventListener(e, pintar));
+  m.addEventListener('input', ()=>err(''));
+  pintar();
+  m.querySelector('#dcX').onclick = ()=>m.remove();
+  m.querySelector('#dcG').onclick = ()=>{
+    const fecha = m.querySelector('#dcF').value, vHora = m.querySelector('#dcV').value, ini = val('ini'), act = val('act');
+    err('');
+    if(!fecha) return err('Elige el día.');
+    if(!ini) return err('Elige dónde empiezas.');
+    if(!vHora) return err('Pon la hora de tu primera visita.');
+    if(ini==='CASA' && act==='OTRO' && m.querySelector('#dcActTxt').value.trim().length < 4) return err('Escribe qué harás en casa.');
+    conBoton(m.querySelector('#dcG'), 'Enviando…', async ()=>{
+      const r = await api('permiso', {ident: emp.dni || emp.id, tipo:'CAMPO', fecha, hora:'', horaFin:'', motivo:'',
+        inicio: ini, actividad: ini==='CASA' ? act : '', actividadTxt: ini==='CASA' && act==='OTRO' ? m.querySelector('#dcActTxt').value.trim() : '',
+        visitaHora: vHora, visitaLugar: m.querySelector('#dcL').value.trim(), fin: val('fin') || 'ULTIMA',
+        deviceId: idDispositivo(), equipo: infoEquipo()}, {timeout:30000});
+      if(!r || !r.ok) return rechazo(r, 'No se pudo enviar.');
+      if(r.permiso) PERMISOS = PERMISOS.filter(p=>p.id!==r.permiso.id).concat([r.permiso]);
+      m.remove();
+      toast(r.duplicado ? (r.aviso || 'Ya tenías ese pedido.') : 'Pedido enviado. '+(r.aviso||''), 7000);
+      renderMark();
+    }, {error: t=>err(t)});
+  };
+}
+
 
 /* --- Solicitar un permiso ---
    Se pide desde el propio celular, con el DNI que ya se validó. No decide nada:
@@ -7175,6 +7346,7 @@ function pintarPermiso(emp){
       return '<div class="alert '+cls+'" style="text-align:left;margin-bottom:10px">'+
         '<b>'+esc(t.nombre)+'</b> · '+esc(fechaCorta(p.fecha))+' — <b>'+esc(p.estado)+'</b>'+
         (p.tipo==='GESTION' ? '<br><span style="font-size:12.5px">'+esc(p.hora||'')+' · '+esc(motivoSinMarca(p))+'</span>' : '')+
+        (p.tipo==='CAMPO' && p.campo ? '<br><span style="font-size:12.5px">'+esc(textoPlanCampo(p, true))+'</span>' : '')+
         (p.tipo==='GESTION' && p.porMarcar && p.estado==='APROBADO' && ctlOn('controlGestion') &&
          (p.fecha>hoyISO() || !jornadaDe(emp.id, p.fecha).entrada)
           ? '<br><span style="font-size:12.5px"><b>Marca tu entrada desde donde estés</b>, a partir de las '+esc(desdeGestion(p.hora))+'.</span>' : '')+
@@ -7237,10 +7409,10 @@ function solicitarPermiso(emp, tipoInicial, pre){
       'Lo revisa Administración. Hasta que lo apruebe, tu día se cuenta normal.</p>'+
     '<label style="display:block;font-size:15px;font-weight:700;margin-bottom:8px">¿Qué necesitas?</label>'+
     '<div class="pchips" id="pkChips">'+
-      TIPOS_PERMISO.filter(t=>!t.interno && tipoDisponible(t)).map(t=>'<button type="button" class="pchip" data-t="'+t.id+'">'+esc(t.nombre)+'</button>').join('')+
+      TIPOS_PERMISO.filter(t=>!t.interno && tipoPedible(t, emp)).map(t=>'<button type="button" class="pchip" data-t="'+t.id+'">'+esc(t.nombre)+'</button>').join('')+
     '</div>'+
     '<select id="pkT" class="hidden">'+
-      TIPOS_PERMISO.filter(t=>!t.interno && tipoDisponible(t)).map(t=>'<option value="'+t.id+'">'+esc(t.nombre)+'</option>').join('')+
+      TIPOS_PERMISO.filter(t=>!t.interno && tipoPedible(t, emp)).map(t=>'<option value="'+t.id+'">'+esc(t.nombre)+'</option>').join('')+
     '</select>'+
     '<p id="pkEf" style="font-size:12px;color:var(--muted);margin:-6px 0 12px;line-height:1.5"></p>'+
     '<div class="frow">'+
@@ -7413,7 +7585,9 @@ function solicitarPermiso(emp, tipoInicial, pre){
   ['change','input'].forEach(ev=>m.querySelector('#pkH').addEventListener(ev, ()=>pintarGestion()));
   m.addEventListener('input', ()=>errorGestion(''));      // al corregir, el error se va
   m.querySelector('#pkT').onchange = pintarEfecto;
-  m.querySelectorAll('.pchip').forEach(c=>c.onclick = ()=>{ m.querySelector('#pkT').value = c.dataset.t; pintarEfecto(); });
+  m.querySelectorAll('.pchip').forEach(c=>c.onclick = ()=>{
+    if(c.dataset.t==='CAMPO'){ m.remove(); return pedirDiaCampo(emp); }     // tiene su propia ventana, más corta
+    m.querySelector('#pkT').value = c.dataset.t; pintarEfecto(); });
   if(tipoInicial && tipoPermiso(tipoInicial)){
     m.querySelector('#pkT').value = tipoInicial;
     if(tipoInicial === 'JORNADA'){
@@ -10398,11 +10572,13 @@ function tabHoy(b){
           esc(tipoReal(r.permiso).nombre+' · '+motivoSinMarca(r.permiso)+(r.permiso.resueltoPor?' · autorizó '+r.permiso.resueltoPor:''))+'">'+
           esc(etiquetaPermiso(r.permiso.tipo))+'</span>' : '')+
         (!remoto && j.entrada && !debiaEstarEnOficina(r.e, j.entrada.fecha, j.entrada.hora)
-            ? (!permisoAprobado(r.e.id, j.entrada.fecha, 'GESTION') || permisoAprobado(r.e.id, j.entrada.fecha, 'CASA') ? '<span class="tag tag-ok">CASA</span>'
+            ? (campoPermisoDe(r.e.id, j.entrada.fecha) ? ''
+               : !permisoAprobado(r.e.id, j.entrada.fecha, 'GESTION') || permisoAprobado(r.e.id, j.entrada.fecha, 'CASA') ? '<span class="tag tag-ok">CASA</span>'
                : r.permiso && r.permiso.tipo==='GESTION' ? '' : '<span class="tag tag-ok">GESTIÓN EXTERNA</span>')
           : !remoto && j.entrada && j.entrada.fueraZona ? '<span class="tag tag-bad">FUERA</span>'
           : !remoto && j.entrada && j.entrada.gps && j.entrada.gps!=='dentro' && j.entrada.gps!=='off' ? '<span class="tag tag-warn">S/GPS</span>'
-          : j.entrada && j.entrada.sede && j.entrada.sede!=='PRINCIPAL' ? '<span class="tag tag-ok">'+esc(nombreSede(j.entrada.sede))+'</span>' : '');
+          : j.entrada && j.entrada.sede && j.entrada.sede!=='PRINCIPAL' ? '<span class="tag tag-ok">'+esc(nombreSede(j.entrada.sede))+'</span>' : '')+
+        (campoPermisoDe(r.e.id, f) ? (r.permiso && r.permiso.tipo==='CAMPO' ? '' : '<span class="tag tag-info">DÍA DE CAMPO</span>')+campoDiaHtml(campoPermisoDe(r.e.id, f)) : '');
       const salHora = r.sal.hora!=='—' ? '<b>'+r.sal.hora+'</b>'
                     : (r.sal.estado && r.sal.estado!=='EN JORNADA') ? '<span class="tag '+r.sal.cls+'">'+esc(r.sal.estado)+'</span>' : '<b>—</b>';
       const a = r.aus || {};
@@ -12026,6 +12202,7 @@ function tabPermisos(b){
           (/^ALERTA/.test(p.constancia) ? 'color:var(--danger);font-weight:700' :
            /^AVISO/.test(p.constancia) || (p.tipo==='GESTION' && /SIN UBICACIÓN/.test(p.constancia)) ? 'color:var(--warn-text);font-weight:700' : 'color:var(--muted)')+'">'+conMapa(p, esc(p.constancia))+'</div>' : '')+
         (p.tipo==='GESTION' && p.estado==='PENDIENTE' ? '<div style="font-size:12px;line-height:1.4;margin-top:3px">'+esc(efectoGestion(p))+'</div>' : '')+
+        (p.tipo==='CAMPO' ? campoDiaHtml(p) : '')+
         (t.id==='VACACIONES' && saldoVac(EMP.find(e=>e.id===p.empId)||{}) ?
           '<div style="font-size:11.5px;color:var(--muted)">Saldo: '+saldoVac(EMP.find(e=>e.id===p.empId)).saldo+' días</div>' : '')+'</td>'+
       '<td class="tc-wide" data-l="Estado">'+(p.estado==='PENDIENTE' && p.vistoJefe ? '<span class="tag tag-ok" style="margin-bottom:4px">VISTO JEFE</span><br>' :
@@ -12234,6 +12411,7 @@ function consolaPersona(empId){
         (mot ? '<div style="font-size:12.5px">'+esc(mot)+'</div>' : '')+
         (x.motivo ? '<div style="font-size:12.5px;color:var(--muted)">'+esc(x.motivo)+'</div>' : '')+
         (det.length ? '<div style="font-size:12px;color:var(--muted)">'+esc(det.join(' · '))+'</div>' : '')+
+        (x.tipo==='CAMPO' ? campoDiaHtml(PERMISOS.find(p=>p.id===x.id)) : '')+
         (x.resueltoPor ? '<div style="font-size:12px;color:var(--muted)">Resolvió '+esc(x.resueltoPor)+(x.comentario?': «'+esc(x.comentario)+'»':'')+'</div>' : '')+
         '<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px;align-items:center">'+
           (x.topeN ? '<span class="tag tag-neutral">'+(x.incidencia==='OLVIDO_SALIDA'?'OLVIDO ':'INCIDENCIA ')+esc(x.topeN)+'</span>' : '')+
@@ -13641,7 +13819,7 @@ function listaUsuariosCtl(txt){
    vive en un campo oculto con el MISMO formato de siempre (lista separada por comas; en la copia, en orden
    y la primera es la destinataria), así guardar y el servidor no cambian. Sin la lista de usuarios (no se
    pudo traer) queda el campo de texto de antes. */
-const LISTAS_USUARIOS = ['manualUsuarios','casaAprobadores','aprobadoresSuplentes','llaveAprobadores','gestionAprobadores','copiaSolicitudes','evidenciaLectores'];
+const LISTAS_USUARIOS = ['manualUsuarios','casaAprobadores','aprobadoresSuplentes','llaveAprobadores','gestionAprobadores','copiaSolicitudes','evidenciaLectores','campoAprobadores'];
 const CORREO_OK = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 function listaSel(k, txt){
   if(k !== 'copiaSolicitudes') return listaUsuariosCtl(txt);
@@ -13827,6 +14005,23 @@ async function tabControles(b){
               'nunca va por correo y se borra a los '+esc(CTL.evidenciaDias||90)+' días.')+'</div></div>'+
     '</div>'+
 
+    '<div class="cfg" style="grid-column:1/-1"><h3>Día de campo'+estado('controlCampo')+'</h3>'+
+      '<details style="margin:-4px 0 10px"><summary style="cursor:pointer;font-size:13px;font-weight:700;color:var(--navy-dark)" aria-label="Qué es el día de campo">?</summary>'+
+        '<p class="hint" style="margin:6px 0 0">Para quien empieza el día en casa o en la oficina y sale a visitas. La persona lo pide con la hora de su primera visita; '+
+        'su jefe da el visto bueno y lo aprueba quien se indica aquí. Ese día marca su entrada donde empiece (desde una hora antes de su horario), '+
+        'toca «Llegué» en la primera visita y marca su salida donde termine. Queda por revisar si no toca «Llegué» o lo toca más de una hora tarde. '+
+        'Solo lo ven las personas marcadas.</p></details>'+
+      sw('controlCampo')+
+      (()=>{ const L = String(v('campoPersonas')).split(/[,;|\s]+/).filter(Boolean);
+        const gente = EMP.filter(e=>e.activo || L.indexOf(String(e.id))>=0).sort((a, b)=>String(a.nombre).localeCompare(String(b.nombre), 'es'));
+        return '<div class="frow"><div><label>Quiénes pueden pedirlo</label>'+
+          '<input type="hidden" id="ctl_campoPersonas" data-opt="campoPersonas" value="'+esc(v('campoPersonas'))+'">'+
+          '<div class="selUops" id="ctlCampoP">'+gente.map(e=>'<label class="selUop"><input type="checkbox" class="selUx campoPx" value="'+esc(e.id)+'"'+
+            (L.indexOf(String(e.id))>=0?' checked':'')+'> <b>'+esc(e.nombre)+'</b>'+(e.activo ? '' : ' <span class="tag tag-neutral" style="font-size:10px">inactivo</span>')+'</label>').join('')+
+          (gente.length ? '' : '<span style="font-size:12.5px;color:var(--muted)">No hay personas activas.</span>')+'</div></div></div>'; })()+
+      txt('campoAprobadores', 'Usuarios que lo aprueban', 'barbara', 'Separados por coma. Vacío: los mismos que aprueban la gestión externa. Nadie aprueba el suyo.')+
+    '</div>'+
+
     '<div class="cfg" style="grid-column:1/-1"><h3>Marcas enviadas tarde'+estado('controlDiferidos')+'</h3>'+
       '<p class="hint">Las marcas que salen de la cola del celular (sin señal) nunca se rechazan; las sospechosas quedan <b>por revisar</b>: '+
         'las que llegan con muchas horas de retraso, las que con la hora de llegada tendrían tardanza y las de un reloj adelantado. '+
@@ -13871,7 +14066,7 @@ async function tabControles(b){
           'Vacía: no hay copias y salen los correos de siempre.')+
       (()=>{ const sel = (v('copiaTipos')||COPIA_TIPOS_DEF).split(/[,;|\s]+/).map(x=>x.trim().toUpperCase());
         return '<div class="frow"><div><label>Qué solicitudes llevan copia</label><div style="display:flex;flex-wrap:wrap;gap:6px 16px">'+
-          TIPOS_COPIA.map(([k,t])=>'<label style="display:flex;gap:6px;align-items:center;font-weight:500;margin:0">'+
+          TIPOS_COPIA.concat(ctlOn('controlCampo') ? [['CAMPO','Día de campo']] : []).map(([k,t])=>'<label style="display:flex;gap:6px;align-items:center;font-weight:500;margin:0">'+
             '<input type="checkbox" class="ctlCopiaTipo" value="'+k+'"'+(sel.indexOf(k)>=0?' checked':'')+'> '+esc(t)+'</label>').join('')+
           '</div>'+ayuda('Las demás siguen con sus correos de siempre.')+'</div></div>'; })()+
       '<div class="frow"><div><label>Jefa o jefe del área</label><select id="ctl_copiaJefe" data-opt="copiaJefe">'+
@@ -13958,6 +14153,9 @@ async function tabControles(b){
 
   pintarKioscos(b);
   pintarSelectores(b, us); atarSelectores(b, us);
+  // Día de campo: las casillas de personas escriben su campo oculto (ids de Personal, separados por coma)
+  b.querySelectorAll('.campoPx').forEach(c=>c.addEventListener('change', ()=>{
+    b.querySelector('#ctl_campoPersonas').value = Array.from(b.querySelectorAll('.campoPx:checked')).map(x=>x.value).join(','); }));
   // La evidencia necesita Incidencias: el aviso sigue a los dos interruptores antes de guardar
   const swInc = b.querySelector('#ctl_controlIncidencias'), avEvid = ()=>{ b.querySelector('#ctlEvidNec').style.display = swInc.value==='1' ? 'none' : ''; };
   swInc.addEventListener('change', avEvid);
@@ -13983,6 +14181,11 @@ async function tabControles(b){
     b.querySelectorAll('[data-ctl]').forEach(s=>{ val[s.dataset.ctl] = s.value==='1' ? 'true' : ''; });
     b.querySelectorAll('[data-opt]').forEach(i=>{ val[i.dataset.opt] = String(i.value||'').trim(); });
     ['manualUsuarios','casaAprobadores','aprobadoresSuplentes','llaveAprobadores','gestionAprobadores','evidenciaLectores'].forEach(k=>{ val[k] = listaUsuariosCtl(val[k]).join(','); });
+    // Día de campo: mientras nunca se usó, no viaja (guardar manda lo mismo que la versión anterior)
+    if(val.campoAprobadores) val.campoAprobadores = listaUsuariosCtl(val.campoAprobadores).join(',');
+    if(val.campoPersonas) val.campoPersonas = String(val.campoPersonas).split(/[,;|\s]+/).filter(Boolean).filter((x,i,a)=>a.indexOf(x)===i).join(',');
+    ['controlCampo','campoPersonas','campoAprobadores'].forEach(k=>{ if(val[k]==='' && CTL[k]==null) delete val[k]; });
+    if(val.controlCampo==='true' && !val.campoPersonas) return err('Día de campo: marca al menos una persona que pueda pedirlo.');
     val.llaveModo = llaveNorm(val.llaveModo) === 'apagado' ? '' : llaveNorm(val.llaveModo);
     if(val.llaveModo==='obligatorio' && llaveNorm(CTL.llaveModo)!=='obligatorio' && !confirm(
          'Huella obligatoria: desde ahora toda marca sin huella verificada queda POR REVISAR, y una firma que no corresponde se rechaza.\n\n'+
@@ -14033,11 +14236,11 @@ async function tabControles(b){
     if(us){
       const existen = new Set(us.map(u=>u.usuario));
       const nombrados = listaUsuariosCtl([val.manualUsuarios, val.casaAprobadores, val.aprobadoresSuplentes, val.llaveAprobadores, val.gestionAprobadores, val.evidenciaLectores].join(','))
-        .concat(copiaLista.filter(x=>x.indexOf('@')<0));
+        .concat(copiaLista.filter(x=>x.indexOf('@')<0)).concat(listaUsuariosCtl(val.campoAprobadores||''));
       const noExisten = nombrados.filter(u=>!existen.has(u));
       if(noExisten.length) return err('Estos usuarios no existen: <b>'+esc(noExisten.join(', '))+'</b>. '+
         (b.querySelector('.selU') ? 'Desmarca los que dicen «no existe».' : 'Escribe el usuario con el que entran al panel (Configuración → Usuarios).'));
-      const enciende = ['controlCelulares','controlManuales','controlCasa','controlDiferidos','controlGestion'].some(k=>val[k]==='true') || val.llaveModo!=='';
+      const enciende = ['controlCelulares','controlManuales','controlCasa','controlDiferidos','controlGestion','controlCampo'].some(k=>val[k]==='true') || val.llaveModo!=='';
       const listas = nombrados;
       const sinV = us.filter(u=>u.activo && !u.empId && u.rol!=='servicio' &&
         (u.rol==='admin' || u.rol==='permisos' || u.rol==='area' || listas.indexOf(u.usuario)>=0));
