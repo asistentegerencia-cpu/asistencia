@@ -132,6 +132,11 @@ var COLS_INC = {
 };
 function colsInc(k) { return COLS[k].concat(COLS_V27[k] || [], COLS_INC[k]); }
 
+/* Día de campo (controlCampo, apagado de fábrica): el plan del día (JSON), la hora de «Llegué a la primera visita»
+   y dónde estaba al tocarlo. Mismas reglas: al final de todo, y solo la primera vez que se pide un día de campo. */
+var COLS_CAMPO = { per: ['campo_plan', 'campo_llegada', 'campo_ubic'] };
+function colsCampo(k) { return colsInc(k).concat(COLS_CAMPO[k]); }
+
 /* ══════════════════════════════════════════════════════════════
    ENTRADA HTTP
    ══════════════════════════════════════════════════════════════ */
@@ -284,7 +289,8 @@ function enrutar(p) {
     // 31: permiso «Gestión externa» (controlGestion, apagado de fábrica).
     // 32: 'resolver' acepta varios días de una vez (ids). Con un solo id, igual que antes.
     // 35: incidencias con evidencia, etapas 4 a 7 (evidencia, B4/B7, B5 y consola) y aviso de casa en horas.
-    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 35, ultimoCalentar: ultimoCalentar(),
+    // 36: permiso «Día de campo» y «Llegué a la primera visita» (controlCampo, apagado de fábrica).
+    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 36, ultimoCalentar: ultimoCalentar(),
                                  hora: ahoraISO().hora, fecha: ahoraISO().fecha };
     case 'arranque':    rol = rolDe(p);
                         return arranque(rol === 'servicio' ? '' : rol, p);
@@ -299,6 +305,8 @@ function enrutar(p) {
     // Incidencias, etapa 4: la foto de la incidencia (con el DNI y desde el celular del pedido).
     // Apagado responde como una acción desconocida, igual que antes.
     case 'evidencia':   return evidenciaSubir(p);
+    // Día de campo: «Llegué a la primera visita», desde el celular que marcó la entrada. Apagado: desconocida.
+    case 'campollegue': return campoLlegue(p);
     // Punto fijo de recepción: las pide el equipo con su secreto (activar, con su código)
     case 'kioscoactivar': return kioscoActivar(p);
     case 'kioscoestado':  return kioscoEstado(p);
@@ -458,6 +466,8 @@ function mios(p) {
                   dias: emp.dias, avisosJefe: avisosJefe(emp, emps) } };
   // Punto fijo: su DNI no sirve en el equipo (repetido, por ejemplo). Apagado, no viaja.
   if (controlActivo(leerConfig(), 'controlKiosco')) r.emp.sinKiosco = kioscoSinDni_().indexOf(emp.id) >= 0;
+  // Día de campo: si esta persona lo puede pedir (la lista no viaja a los celulares). Apagado, no viaja.
+  if (controlActivo(leerConfig(), 'controlCampo')) r.emp.campo = campoHabilitado_(leerConfig(), emp.id);
   return r;
 }
 
@@ -1547,6 +1557,8 @@ function leerPermisosDeHoja() {
       }
     }
     if (f.memorandum) o.memorandum = String(f.memorandum).split(' ')[0];
+    // Día de campo: el plan y la hora de «Llegué» (la ubicación, solo para el panel: ver sinConstancia)
+    if (o.tipo === 'CAMPO') campoEnPermiso_(o, f);
     return o;
   });
 }
@@ -1572,7 +1584,9 @@ function pedirPermiso(p) {
   if (!emp.activo) return { ok: false, motivo: 'inactivo', error: 'Ese colaborador ya no está activo.' };
 
   var tipo = String(p.tipo || '').toUpperCase();
-  if (TIPOS_PERMISO.indexOf(tipo) < 0 || (tipo === 'GESTION' && !controlActivo(leerConfig(), 'controlGestion'))) {
+  // Día de campo: solo con controlCampo encendido; apagado se rechaza como un tipo desconocido, igual que antes
+  var esCampo = tipo === 'CAMPO' && controlActivo(leerConfig(), 'controlCampo');
+  if ((TIPOS_PERMISO.indexOf(tipo) < 0 && !esCampo) || (tipo === 'GESTION' && !controlActivo(leerConfig(), 'controlGestion'))) {
     return { ok: false, error: 'Tipo de permiso no válido.' };
   }
 
@@ -1634,7 +1648,11 @@ function pedirPermiso(p) {
   var gestion = tipo === 'GESTION' ? validarGestion(emp, fecha, p, hoy) : null;
   if (gestion && gestion.error) return { ok: false, motivo: gestion.motivo || '', error: gestion.error };
   if (gestion) { p.hora = gestion.hora; p.horaFin = ''; p.motivo = gestion.texto; }
-  var constancia = tipo === 'ENTRADA_FALLIDA' ? constanciaCelular(emp, p) : gestion ? constanciaGestion(emp, p) : '';
+  // Día de campo (controlCampo): el plan se valida entero aquí, nunca solo en la app
+  var campo = esCampo ? validarCampo_(emp, fecha, p, hoy) : null;
+  if (campo && campo.error) return { ok: false, motivo: campo.motivo || '', error: campo.error };
+  if (campo) { p.hora = campo.hora; p.horaFin = ''; p.motivo = campo.texto; }
+  var constancia = tipo === 'ENTRADA_FALLIDA' ? constanciaCelular(emp, p) : gestion ? constanciaGestion(emp, p) : campo ? constanciaCampo_(emp, p) : '';
   // La ubicación de una gestión se ve solo en el panel: a los correos va solo de quién es el celular
   var constanciaCorreo = gestion ? constancia.split(' · ')[0] : constancia;
   if (tipo === 'JORNADA') {
@@ -1732,7 +1750,7 @@ function pedirPermiso(p) {
     // duplicados de quien toca el botón dos veces y administración no sabe cuál resolver.
     // (Incidencias: con la hoja recién leída. La memoria se leyó antes del candado
     // y no ve lo que otro pedido escribió mientras este esperaba.)
-    var perLock = (inc || gestion) ? leerPermisosDeHoja() : null;
+    var perLock = (inc || gestion || campo) ? leerPermisosDeHoja() : null;
     var yaHay = (perLock || leerPermisos()).filter(function (x) {
       return String(x.empId) === emp.id && x.fecha === fecha &&
              x.tipo === tipo && x.estado === 'PENDIENTE';
@@ -1749,6 +1767,14 @@ function pedirPermiso(p) {
       if (yaAprobada) return { ok: true, duplicado: true, permiso: sinConstancia(yaAprobada),
                                aviso: 'Ya tienes aprobada esa gestión: ese día marca tu entrada desde donde estés.' };
     }
+    // Un solo día de campo vigente por persona y día (el pendiente ya lo devolvió yaHay)
+    if (campo) {
+      var campoVigente = perLock.filter(function (x) {
+        return String(x.empId) === emp.id && x.tipo === 'CAMPO' && x.fecha === fecha && x.estado === 'APROBADO';
+      })[0];
+      if (campoVigente) return { ok: true, duplicado: true, permiso: sinConstancia(campoVigente),
+                                 aviso: 'Ya tienes aprobado un día de campo para ese día.' };
+    }
     if (inc && tipo === 'ENTRADA_FALLIDA' && perLock.some(function (x) {
       return String(x.empId) === emp.id && x.tipo === 'ENTRADA_FALLIDA' && x.fecha === fecha && x.estado !== 'RECHAZADO';
     })) return { ok: false, error: 'Ya registraste tu llegada de hoy. Ahora puedes marcar tu salida.' };
@@ -1759,7 +1785,7 @@ function pedirPermiso(p) {
     }
 
     var conCopia = !!plan && String(p.sinCorreo) !== 'true';
-    var h = asegurarColumnas(HOJA.per, (plan || inc || conConstancia) ? colsInc('per') : casa ? colsV27('per') : COLS.per);
+    var h = asegurarColumnas(HOJA.per, campo ? colsCampo('per') : (plan || inc || conConstancia) ? colsInc('per') : casa ? colsV27('per') : COLS.per);
     var colsDeInc = inc ? cerrarIncidencia(cfgInc, emp, fecha, inc, perLock) : {};
     var envCopia = conCopia ? envioCopia(plan) : null;
     var id = 'P' + new Date().getTime() + Math.floor(Math.random() * 900 + 100);
@@ -1767,6 +1793,7 @@ function pedirPermiso(p) {
     var pideFoto = conConstancia || !!(inc && inc.pideFoto);
     // El identificador de este pedido (al azar, lo pone la app) espera en evidencia_meta hasta que llegue la foto
     if (pideFoto && pidPedido_(p)) colsConst.evidencia_meta = 'pedido:' + pidPedido_(p);
+    if (campo) colsConst.campo_plan = campo.json;
     anexar(h, HOJA.per, COLS.per, mezclar(mezclar(colsDeInc, colsConst), {
       // En una gestión, el momento del pedido decide si se adelantó (gestionAdelantada)
       ts_servidor: gestion ? gestion.pedida : new Date(), id: id, emp_id: emp.id, nombre: emp.nombre, tipo: tipo,
@@ -1796,7 +1823,7 @@ function pedirPermiso(p) {
             : inc && inc.memorandum === 'CORRESPONDE' ? 'Corresponde memorándum: ' + inc.n + ' olvidos de salida ' + inc.periodo +
               ' (días ' + listaDias(inc.dias) + ').'
             : inc && inc.memorandum === 'NO_APLICA' ? 'Pasó el tope de olvidos de salida, pero no está en planilla: el memorándum no aplica.'
-            : gestion ? gestion.efecto : '' });
+            : gestion ? gestion.efecto : campo ? campo.efecto : '' });
         if (res.cambio) anotarPermiso(id, { copias: res.texto });
         if (/^falló/.test(res.texto)) {
           registrarAlerta('COPIA DE SOLICITUD FALLÓ', emp, 'La copia de la solicitud del ' + fecha + ' no llegó a todos: ' +
@@ -1816,9 +1843,9 @@ function pedirPermiso(p) {
     if (String(p.sinCorreo) !== 'true') correos.push(avisarPorCorreo.bind(null, leerConfig(), 'Nueva solicitud de permiso',
       (constanciaCorreo && constanciaCorreo.indexOf('ALERTA') === 0 ? constanciaCorreo + '\n\n' : '') +
       emp.nombre + ' solicitó un permiso.\n\n' +
-      'Tipo: ' + (gestion ? 'Gestión externa' : tipo) + '\nFecha: ' + fecha + (p.hora ? '\nHora: ' + p.hora : '') + '\n' +
-      'Motivo: ' + (gestion ? textoSeguro(motivo) : motivo) + '\n' +
-      (gestion ? gestion.efecto + '\n' : '') +
+      'Tipo: ' + (gestion ? 'Gestión externa' : campo ? 'Día de campo' : tipo) + '\nFecha: ' + fecha + (p.hora ? '\nHora: ' + p.hora : '') + '\n' +
+      'Motivo: ' + (gestion || campo ? textoSeguro(motivo) : motivo) + '\n' +
+      (gestion ? gestion.efecto + '\n' : campo ? campo.efecto + '\n' : '') +
       (falloAdjunto ? 'Certificado: no se pudo guardar la foto (' + falloAdjunto + '). Pídesela a la persona.\n' : '') +
       (constanciaCorreo ? 'Celular: ' + constanciaCorreo + '\n' : '') + '\n' +
       'Apruébalo o recházalo en el panel, pestaña Permisos.'));
@@ -1826,6 +1853,7 @@ function pedirPermiso(p) {
     // Y a su jefe de área, que es quien da el primer visto bueno.
     if (String(p.sinCorreo) !== 'true') correos.push(gestion
       ? avisarJefes.bind(null, emp, 'Gestión externa', fecha, textoSeguro(motivo))
+      : campo ? avisarJefes.bind(null, emp, 'Día de campo', fecha, textoSeguro(motivo))
       : avisarJefes.bind(null, emp, tipo, fecha, motivo));
     }
 
@@ -1859,6 +1887,7 @@ function pedirPermiso(p) {
                     hora: horaTexto(p.hora || ''), horaFin: horaTexto(p.horaFin || ''),
                     adjunto: adjuntoUrl };
     if (gestion && gestion.porMarcar) permiso.porMarcar = true;
+    if (campo) permiso.campo = campo.plan;
     if (conConstancia) { permiso.pideConstancia = true; permiso.pideEvidencia = true; }
     if (inc) {
       if (inc.memorandum) permiso.memorandum = inc.memorandum;
@@ -1877,7 +1906,7 @@ function pedirPermiso(p) {
                       : inc && inc.codigo === 'CASA_EMERGENCIA' && evidenciaActiva(cfgInc) && controlActivo(cfgInc, 'controlCasa')
                         ? 'Pedido de emergencia registrado. Puedes marcar desde casa; RR.HH. lo revisará.'
                       : casa && casa.sinAviso ? casa.aviso
-                      : gestion ? gestion.aviso : undefined };
+                      : gestion ? gestion.aviso : campo ? campo.aviso : undefined };
     if (falloAdjunto) resp.avisoAdjunto = 'Tu solicitud quedó registrada, pero la foto del certificado no se pudo guardar. ' +
                                           'Envíasela a Administración.';
     return resp;
@@ -1929,9 +1958,9 @@ function mismoCelular_(celda, dev) {
 
 /** Copia del permiso sin la constancia del celular: es para Administración, no para el celular. */
 function sinConstancia(x) {
-  if (!x || !x.constancia) return x;
+  if (!x || (!x.constancia && !x.campoUbic)) return x;
   var c = {};
-  for (var k in x) if (x.hasOwnProperty(k) && k !== 'constancia') c[k] = x[k];
+  for (var k in x) if (x.hasOwnProperty(k) && k !== 'constancia' && k !== 'campoUbic') c[k] = x[k];
   return c;
 }
 
@@ -2312,7 +2341,7 @@ function resolverPermiso(p) {
         if (String(p.sinCorreo) !== 'true') {
           avisado = avisarAlColaborador(String(datos[i][cEmp]), decision, String(datos[i][cTipo]),
             fechaTexto(datos[i][cFecha]), String(datos[i][cMot] || ''), String(p.comentario || ''),
-            String(p.resueltoPor || 'Administración'), ges ? ges.paraLaPersona : '');
+            String(p.resueltoPor || 'Administración'), ges ? ges.paraLaPersona : notaCampo_(tipoP, decision));
         }
         var resp = { ok: true, id: id, estado: decision, marcajesCreados: creados, avisado: avisado };
         if (ges) resp.aviso = ges.aviso;
@@ -2356,8 +2385,9 @@ function avisarAlColaborador(empId, decision, tipo, fecha, motivo, comentario, q
   var NOMBRES = { TARDANZA: 'Llegar tarde', SALIDA_ANTES: 'Salir antes', DIA: 'Día de permiso',
                   CASA: 'Trabajar desde casa', JORNADA: 'Trabajé y no marqué',
                   SALIDA_OLVIDO: 'Olvidé marcar mi salida', ENTRADA_FALLIDA: 'No pude marcar mi entrada',
-                  ENTRADA_OLVIDO: 'Olvidé marcar mi entrada', GESTION: 'Gestión externa' };
+                  ENTRADA_OLVIDO: 'Olvidé marcar mi entrada', GESTION: 'Gestión externa', CAMPO: 'Día de campo' };
   var que = NOMBRES[tipo] || tipo;
+  if (tipo === 'CAMPO') motivo = textoSeguro(motivo);
   if (tipo === 'GESTION') {
     que = (motivo.match(/^\[([^\]]+)\]/) || [])[1] || que;        // con el lugar
     motivo = textoSeguro(motivo);
@@ -2744,7 +2774,7 @@ function jefePermisos(p) {
   var mios = leerPermisos().filter(function (x) {
     return x.empId !== a.emp.id && a.jefe.areas.indexOf(areaDe[x.empId]) >= 0;
   }).map(function (x) {
-    if (x.tipo !== 'GESTION') return x;
+    if (x.tipo !== 'GESTION') return x.campoUbic ? sinConstancia(x) : x;    // día de campo: sin la ubicación de «Llegué»
     var y = sinConstancia(x);                                   // su ubicación se ve solo en el panel
     if (/^ALERTA/.test(x.constancia || '')) y.otroCelular = true;   // pero que no la pidió desde el suyo, sí
     return y;
@@ -3572,6 +3602,11 @@ function marcar(p, kio) {
     if (celularNuevo && celularNuevo.compartidoCon) revision.push('CELULAR_COMPARTIDO');
     if (reglaKio && reglaKio.codigo) revision.push(reglaKio.codigo);
     if (kio && kio.codigo) revision.push(kio.codigo);
+    // Día de campo: la salida de un día sin «Llegué a la primera visita» queda por revisar (nunca se bloquea)
+    if (tipo === 'SALIDA' && !kio && !manualAdmin && controlActivo(cfg, 'controlCampo') && campoSinLlegada_(emp.id, fecha)) {
+      revision.push('CAMPO_SIN_LLEGADA');
+      hMar = asegurarColumnas(HOJA.mar, llave ? colsLlaveMar() : colsV27('mar'));
+    }
     // Se mide contra la sede más cercana de las que le corresponden a la persona
     // (oficina, fundo o cualquiera). Sin sedes adicionales, es la oficina de siempre.
     // El equipo de recepción no se mueve: su sede es la del alta.
@@ -3629,12 +3664,14 @@ function marcar(p, kio) {
     var horaGes = diferido && fecha === t.fecha && aMin(String(hora).slice(0, 5)) > aMin(t.hora) + 2 ? t.hora : hora;
     var gestion = vaAValidarGps && !permisoCasa && (sinCoords || fueraZona)
       ? gestionParaMarcar(cfg, emp, fecha, horaGes, marTodos()) : null;
+    // Día de campo aprobado (controlCampo): abre la entrada desde donde empiece, desde una hora antes. Apagado, null.
+    var campoMar = vaAValidarGps && !permisoCasa && !gestion && (sinCoords || fueraZona) ? campoParaMarcar_(cfg, emp, fecha, horaGes) : null;
     // Etapa 6 (B5): casa por emergencia pendiente. Sin aprobación previa abre la marca desde
     // casa y queda por revisar; con ella, no abre nada (el intento se anota más abajo). Solo
     // cuenta para la marca que sin ese pedido se habría bloqueado: la salida, la de quien
     // trabaja remoto o la que ya abre una gestión aprobada siguen como siempre, y rechazar
     // el pedido no las toca.
-    var emerg = vaAValidarGps && !permisoCasa && !gestion && (sinCoords || fueraZona) ? casaEmergenciaVigente(cfg, emp.id, fecha) : null;
+    var emerg = vaAValidarGps && !permisoCasa && !gestion && !campoMar && (sinCoords || fueraZona) ? casaEmergenciaVigente(cfg, emp.id, fecha) : null;
     if (emerg && !emerg.previa) {
       permisoCasa = emerg;
       revision.push('INCIDENCIA_CASA');
@@ -3653,7 +3690,7 @@ function marcar(p, kio) {
       return { ok: false, motivo: sinCoords ? 'sin_ubicacion' : 'fuera_zona',
                error: 'Tu pedido de emergencia pasó el tope del mes: RR.HH. tiene que aprobarlo antes. Cuando lo apruebe podrás marcar.' };
     }
-    if (vaAValidarGps && !permisoCasa && !gestion) {
+    if (vaAValidarGps && !permisoCasa && !gestion && !campoMar) {
       if (sinCoords) {
         registrarBloqueoServidor(emp, cfg, p, 'sin_ubicacion', tipo, null, diferido);
         return { ok: false, motivo: 'sin_ubicacion',
@@ -3819,7 +3856,7 @@ function marcar(p, kio) {
       dist: dist, fuera_zona: fueraZona ? 'SI' : 'NO', gps: p.gps || '',
       // El texto del cierre de la noche (motivoDeFila) va también en la marca que
       // queda por revisar: sin él, un segundo toque de esa salida no se reconocería.
-      motivo: conGestion(gestion, autorManual ? autorManual.motivo
+      motivo: conGestion(gestion || campoMar, autorManual ? autorManual.motivo
             : revision.length ? (function (base) { return (base ? base + ' · ' : '') + textoRevision(revision, retrasoMin); })
                                 (motivoDeFila(String(p.motivo || ''), motivoCierre, false))
             : motivoDeFila(String(p.motivo || ''), motivoCierre, diferido)),
@@ -4237,10 +4274,12 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       // Permiso «Gestión externa» y quién lo aprueba (vacía: quien aprueba permisos)
                       'controlGestion', 'gestionAprobadores',
                       // Constancia de la gestión: '' (no se pide, de fábrica) u OBLIGATORIA
-                      'gestionFoto'];
+                      'gestionFoto',
+                      // Día de campo: el interruptor, quiénes lo piden (ids de Personal) y quiénes lo aprueban
+                      'controlCampo', 'campoPersonas', 'campoAprobadores'];
 // Las que nombran usuarios o correos: no viajan a los celulares
 var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia', 'llaveAprobadores',
-                               'copiaSolicitudes', 'evidenciaLectores', 'gestionAprobadores'];
+                               'copiaSolicitudes', 'evidenciaLectores', 'gestionAprobadores', 'campoPersonas', 'campoAprobadores'];
 
 function controlActivo(cfg, k) {
   var v = String(cfg && cfg[k] != null ? cfg[k] : '').trim().toLowerCase();
@@ -4437,12 +4476,13 @@ function controlResolver(cfg, p, tipo, decision, emp, vistoJefe) {
   var ctlMan = controlActivo(cfg, 'controlManuales') && TIPOS_CON_MARCA.indexOf(tipo) >= 0 && decision === 'APROBADO';
   var ctlCasa = controlActivo(cfg, 'controlCasa') && tipo === 'CASA';
   var ctlGes = controlActivo(cfg, 'controlGestion') && tipo === 'GESTION';
-  var vinculo = decision === 'APROBADO' && (algunControl(cfg) || ctlGes);
-  if (!ctlMan && !ctlCasa && !ctlGes && !vinculo) return '';
+  var ctlCampo = controlActivo(cfg, 'controlCampo') && tipo === 'CAMPO';
+  var vinculo = decision === 'APROBADO' && (algunControl(cfg) || ctlGes || ctlCampo);
+  if (!ctlMan && !ctlCasa && !ctlGes && !ctlCampo && !vinculo) return '';
   var x = quienPide(p);
   if (!x) return 'Para resolver este permiso entra al panel con tu usuario.';
   if (vinculo && !x.empId) return MSG_SIN_VINCULO;
-  if (!ctlMan && !ctlCasa && !ctlGes) return mismaPersona(x, emp) ? 'No puedes resolver tu propio permiso. Lo tiene que resolver otra persona.' : '';
+  if (!ctlMan && !ctlCasa && !ctlGes && !ctlCampo) return mismaPersona(x, emp) ? 'No puedes resolver tu propio permiso. Lo tiene que resolver otra persona.' : '';
   if (mismaPersona(x, emp)) return 'No puedes resolver tu propio permiso. Lo tiene que resolver otra persona.';
   if (ctlMan && !autorizadoPorLista(cfg, 'manualUsuarios', x, emp, esAdministrador)) {
     return 'Aprobar este permiso escribe marcas en la asistencia, y eso solo lo hace quien carga las marcas manuales.';
@@ -4453,6 +4493,17 @@ function controlResolver(cfg, p, tipo, decision, emp, vistoJefe) {
     var jefeRechazaG = decision === 'RECHAZADO' && x.rol === 'area';
     if (!jefeRechazaG && !autorizadoPorLista(cfg, listaDeGestion(cfg), x, emp, function (q) { return apruebaPorRol(q) || q.rol === 'area'; })) {
       return 'La gestión externa la resuelve quien indica Configuración.';
+    }
+  }
+  if (ctlCampo) {
+    // Lo aprueba Administración (la lista del día de campo o, vacía, la de la gestión externa); la jefatura
+    // da su visto desde la app y, desde el panel, solo puede rechazarlo. Con jefe de área, sin su visto no se aprueba.
+    var jefeRechazaC = decision === 'RECHAZADO' && x.rol === 'area';
+    if (!jefeRechazaC && !autorizadoPorLista(cfg, listaDeCampo_(cfg), x, emp, apruebaPorRol)) {
+      return 'El día de campo lo resuelve quien indica Configuración.';
+    }
+    if (decision === 'APROBADO' && tieneJefe(emp) && String(vistoJefe || '').toUpperCase() !== 'SI') {
+      return 'Falta el visto bueno del jefe de área.';
     }
   }
   if (ctlCasa) {
@@ -4474,8 +4525,8 @@ function controlResolver(cfg, p, tipo, decision, emp, vistoJefe) {
 function puedeResolverPorLista(p) {
   var cfg = leerConfig();
   var ctlCasa = controlActivo(cfg, 'controlCasa'), ctlMan = controlActivo(cfg, 'controlManuales');
-  var ctlGes = controlActivo(cfg, 'controlGestion');
-  if (!ctlCasa && !ctlMan && !ctlGes) return false;
+  var ctlGes = controlActivo(cfg, 'controlGestion'), ctlCampo = controlActivo(cfg, 'controlCampo');
+  if (!ctlCasa && !ctlMan && !ctlGes && !ctlCampo) return false;
   var x = usuarioDe(p);
   if (!x || x.rol === 'servicio' || !x.empId) return false;
   var id = String(p.id || '');
@@ -4486,6 +4537,7 @@ function puedeResolverPorLista(p) {
   if (ctlCasa && per.tipo === 'CASA') return autorizadoPorLista(cfg, 'casaAprobadores', x, emp, nadie);
   if (ctlMan && TIPOS_CON_MARCA.indexOf(per.tipo) >= 0) return autorizadoPorLista(cfg, 'manualUsuarios', x, emp, nadie);
   if (ctlGes && per.tipo === 'GESTION') return autorizadoPorLista(cfg, listaDeGestion(cfg), x, emp, nadie);
+  if (ctlCampo && per.tipo === 'CAMPO') return autorizadoPorLista(cfg, listaDeCampo_(cfg), x, emp, nadie);
   return false;
 }
 
@@ -4698,6 +4750,221 @@ function esLlegadaPorPermiso(x) {
 function listaDeGestion(cfg) {
   return !listaUsuarios(cfg.gestionAprobadores).length && controlActivo(cfg, 'controlManuales') &&
          listaUsuarios(cfg.manualUsuarios).length ? 'manualUsuarios' : 'gestionAprobadores';
+}
+
+/* ══════════════════════════════════════════════════════════════
+   DÍA DE CAMPO (interruptor controlCampo, apagado de fábrica)
+   Quien empieza el día en casa o en la oficina y sale a visitas programadas (cobranza).
+   Lo pide la víspera quien esté en campoPersonas (ids de Personal), con lo mínimo: el día,
+   dónde empieza (casa, oficina o la primera visita), la hora de la primera visita y dónde
+   termina; si empieza en casa, qué hará. La hora de inicio NO la escribe la persona: es la
+   de entrada de su horario de ese día (horarioDe), o la de su turno si ese día no tiene.
+   La jefatura da su visto desde la app y lo aprueba quien diga campoAprobadores (vacía:
+   la lista de la gestión externa, o quien aprueba permisos). Nadie aprueba lo suyo.
+   Aprobado: ese día la entrada se marca desde donde esté, desde una hora antes del inicio
+   (sin la regla de sede ni el equipo de recepción) y se guarda la ubicación como siempre.
+   «Llegué a la primera visita» (acción campollegue) guarda la hora del servidor y la
+   ubicación en la PROPIA fila del permiso (campo_llegada, campo_ubic): no es una marca, así
+   la tardanza, la jornada, los reportes y el Excel no cambian. Solo desde el celular que
+   marcó la entrada de hoy (la misma identidad que el marcaje); dos toques, un registro.
+   Por revisar (las marcas, con el mecanismo de siempre): la entrada, si «Llegué» llegó más
+   de 60 min después de la hora de la primera visita; la salida, si no hubo «Llegué».
+   La ubicación de la casa no se juzga y nada de esto bloquea una marca.
+   Apagado: el tipo se rechaza como desconocido, la acción no existe y nada de esto corre.
+   ══════════════════════════════════════════════════════════════ */
+
+var CAMPO_INICIO = { CASA: 'casa', OFICINA: 'oficina', VISITA: 'la primera visita' };
+var CAMPO_ACT = { LEADS: 'gestión de leads', COBRANZA: 'llamadas de cobranza', PREPARAR: 'preparar visitas', OTRO: 'otro' };
+var CAMPO_FIN = { ULTIMA: 'la última visita', OFICINA: 'la oficina' };
+var CAMPO_TARDE_MIN = 60;
+
+/* ¿Esa persona puede pedirlo? (campoPersonas: ids de Personal separados por coma) */
+function campoHabilitado_(cfg, empId) {
+  return String((cfg && cfg.campoPersonas) || '').split(/[,;|\s]+/).filter(function (x) { return x; })
+    .indexOf(String(empId)) >= 0;
+}
+
+/* Con qué lista se aprueba: la propia; vacía, la de la gestión externa (o quien aprueba permisos). */
+function listaDeCampo_(cfg) {
+  return listaUsuarios(cfg.campoAprobadores).length ? 'campoAprobadores' : listaDeGestion(cfg);
+}
+
+/* Texto de una línea, sin corchetes, corto y nunca empezando como fórmula. */
+function limpioCampo_(v, largo) {
+  var s = limpioGestion(v, largo);
+  return /^[=+\-@]/.test(s) ? txtBloq(s.slice(0, largo - 1), largo) : s;
+}
+
+/* La hora en que empieza: la de entrada de su horario de ese día; si no tiene, la de su turno. */
+function inicioCampo_(emp, fecha, cfg) {
+  var h = horarioDe(emp, fecha, cfg, leerProgramacion());
+  var t = turnoDe(cfg, emp.turno) || {};
+  return horaTexto((h && h.in) || t.entrada || '09:00');
+}
+
+/* «09:00 casa, gestión de leads · 1.ª visita 10:00 Breña · termina en la última visita» */
+function textoPlanCampo_(hora, plan) {
+  var empieza = plan.inicio === 'VISITA' ? 'en la primera visita' : 'en ' + CAMPO_INICIO[plan.inicio];
+  var que = plan.inicio === 'CASA' ? ', ' + (plan.act === 'OTRO' ? plan.actTxt : CAMPO_ACT[plan.act]) : '';
+  return hora + ' ' + empieza + que + ' · 1.ª visita ' + plan.vHora + (plan.vLugar ? ' ' + plan.vLugar : '') +
+         ' · termina en ' + CAMPO_FIN[plan.fin];
+}
+
+/* {error, motivo} o {hora, plan, json, texto, aviso, efecto}. No confía en nada de la app. */
+function validarCampo_(emp, fecha, p, hoy) {
+  var cfg = leerConfig();
+  if (!campoHabilitado_(cfg, emp.id)) {
+    return { motivo: 'no_habilitado', error: 'No tienes habilitado el día de campo. Si lo necesitas, pídelo a RR.HH.' };
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return { error: 'Indica el día.' };
+  if (fecha > diaDespues(hoy, 60)) return { error: 'Un día de campo se puede pedir hasta con 60 días de anticipación.' };
+  var re = /^([01]\d|2[0-3]):[0-5]\d$/;
+  var inicio = String(p.inicio || '').trim().toUpperCase();
+  if (!CAMPO_INICIO.hasOwnProperty(inicio)) return { error: 'Indica dónde empiezas: casa, oficina o la primera visita.' };
+  var vHora = horaTexto(String(p.visitaHora || '').trim());
+  if (!re.test(vHora)) return { error: 'Indica a qué hora es tu primera visita.' };
+  var hora = inicioCampo_(emp, fecha, cfg);
+  // Quien empieza en la visita misma, si es antes de su hora de entrada, empieza a esa hora
+  if (inicio === 'VISITA' && aMin(vHora) < aMin(hora)) hora = vHora;
+  if (aMin(vHora) < aMin(hora)) {
+    return { motivo: 'visita_antes', error: 'La primera visita (' + vHora + ') no puede ser antes de tu hora de inicio (' + hora + ').' };
+  }
+  if (fecha === hoy && aMin(ahoraISO().hora) >= aMin(hora)) {
+    return { motivo: 'hora_pasada', error: 'Para hoy solo se puede pedir antes de tu hora de inicio (' + hora + ').' };
+  }
+  var act = '', actTxt = '';
+  if (inicio === 'CASA') {
+    act = String(p.actividad || 'LEADS').trim().toUpperCase();
+    if (!CAMPO_ACT.hasOwnProperty(act)) return { error: 'Indica qué harás en casa.' };
+    if (act === 'OTRO') {
+      actTxt = limpioCampo_(p.actividadTxt, 60);
+      if (actTxt.length < 4) return { error: 'Escribe qué harás en casa.' };
+    }
+  }
+  var vLugar = limpioCampo_(p.visitaLugar, 60);
+  var fin = String(p.fin || 'ULTIMA').trim().toUpperCase();
+  if (!CAMPO_FIN.hasOwnProperty(fin)) return { error: 'Indica dónde terminas: en la última visita o en la oficina.' };
+  var plan = { inicio: inicio, act: act, actTxt: actTxt, vHora: vHora, vLugar: vLugar, fin: fin };
+  return { hora: hora, plan: plan, json: JSON.stringify(plan), texto: '[Día de campo] ' + textoPlanCampo_(hora, plan),
+           aviso: 'Si te lo aprueban, ese día marca tu entrada donde empieces, desde las ' + horaGestion(hora) +
+                  ', toca «Llegué» en tu primera visita y marca tu salida donde termines.',
+           efecto: 'Al aprobarlo no se escribe ninguna marca: ese día marca su entrada y su salida desde donde esté y toca «Llegué» en la primera visita.' };
+}
+
+/* De quién es el celular con el que lo pidió. Nunca la ubicación del pedido. */
+function constanciaCampo_(emp, p) {
+  return constanciaCelular(emp, { deviceId: p.deviceId, equipo: p.equipo }).split(' · ').slice(0, -1).join(' · ');
+}
+
+/* Lo del día de campo en el objeto del permiso (leerPermisosDeHoja). */
+function campoEnPermiso_(o, f) {
+  var plan = null;
+  try { plan = JSON.parse(String(f.campo_plan || '').replace(/^'/, '')); } catch (e) { plan = null; }
+  if (plan && typeof plan === 'object') {
+    o.campo = {};
+    ['inicio', 'act', 'actTxt', 'vHora', 'vLugar', 'fin'].forEach(function (k) { o.campo[k] = String(plan[k] == null ? '' : plan[k]).slice(0, 60); });
+  }
+  if (f.campo_llegada) o.campoLlego = horaTexto(String(f.campo_llegada).replace(/^'/, ''));
+  if (f.campo_ubic) o.campoUbic = String(f.campo_ubic).replace(/^'/, '').slice(0, 80);
+}
+
+/* La nota del correo a la persona cuando se lo aprueban ('' para todo lo demás). */
+function notaCampo_(tipo, decision) {
+  return tipo === 'CAMPO' && decision === 'APROBADO'
+    ? 'Ese día marca tu entrada donde empieces, toca «Llegué» en tu primera visita y marca tu salida donde termines.' : '';
+}
+
+/* El día de campo aprobado de esa persona y fecha, leído de la hoja (lo recién aprobado vale al instante). */
+function campoAprobado_(empId, fecha) {
+  return leerPermisosDeHoja().filter(function (x) {
+    return x.tipo === 'CAMPO' && x.estado === 'APROBADO' && String(x.empId) === String(empId) && x.fecha === fecha;
+  })[0] || null;
+}
+
+/* ¿Abre esta entrada fuera de la sede? Solo si la marca se iba a rechazar. */
+function campoParaMarcar_(cfg, emp, fecha, hora) {
+  if (!controlActivo(cfg, 'controlCampo')) return null;
+  var x = campoAprobado_(emp.id, fecha);
+  if (!x || aMin(String(hora).slice(0, 5)) < aMin(x.hora) - GESTION_MARGEN_MIN) return null;
+  return { motivo: '[Día de campo]', id: x.id };
+}
+
+/* ¿Día de campo aprobado sin «Llegué»? (para la salida) */
+function campoSinLlegada_(empId, fecha) {
+  var x = campoAprobado_(empId, fecha);
+  return !!x && !x.campoLlego;
+}
+
+/**
+ * «Llegué a la primera visita». La pide el celular con el DNI y su identificador, que tiene que
+ * ser el MISMO que marcó la entrada de hoy (la identidad del marcaje: nunca basta el DNI). Guarda
+ * la hora del servidor y la ubicación en la fila del permiso. Repetida (doble toque o reintento),
+ * devuelve la ya guardada. Si llegó más de 60 min después de la hora de la visita, la entrada
+ * del día queda POR_REVISAR (CAMPO_LLEGADA_TARDE). Apagado: acción desconocida, como antes.
+ */
+function campoLlegue(p) {
+  var cfg = leerConfig();
+  if (!controlActivo(cfg, 'controlCampo')) return accionDesconocida_('campollegue');
+  var emp = buscarEmp(leerPersonal(), p.ident || p.dni || '');
+  if (!emp)        return { ok: false, motivo: 'no_encontrado', error: 'No encontramos ese dato en el registro de personal.' };
+  if (!emp.activo) return { ok: false, motivo: 'inactivo', error: 'Ese colaborador ya no está activo.' };
+  if (p.empId && String(p.empId) !== String(emp.id)) {
+    return { ok: false, motivo: 'no_coincide', error: 'El documento no corresponde a ese colaborador.' };
+  }
+  var dev = String(p.deviceId || '');
+  if (!dev) return { ok: false, motivo: 'sin_dispositivo', error: 'No se pudo identificar este celular. Prueba a recargar la página.' };
+  var t = ahoraISO();
+  var x = campoAprobado_(emp.id, t.fecha);
+  if (!x) return { ok: false, motivo: 'sin_campo', error: 'Hoy no tienes un día de campo aprobado.' };
+  var lat = numeroLectura(p.lat), lng = numeroLectura(p.lng), prec = numeroLectura(p.precision);
+  if (lat === null || lng === null || !isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return { ok: false, motivo: 'sin_ubicacion', error: 'No tenemos tu ubicación. Actívala y toca Reintentar.' };
+  }
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var entrada = filasUltimas(HOJA.mar, COLS.mar, 400).filter(function (m) {
+      return String(m.emp_id) === emp.id && String(m.tipo) === 'ENTRADA' && fechaTexto(m.fecha) === t.fecha;
+    })[0];
+    if (!entrada) return { ok: false, motivo: 'sin_entrada', error: 'Primero marca tu entrada.' };
+    if (!mismoCelular_(entrada.dispositivo, dev)) {
+      return { ok: false, motivo: 'otro_dispositivo', error: 'Toca «Llegué» desde el mismo celular con el que marcaste tu entrada.' };
+    }
+    asegurarColumnas(HOJA.per, colsCampo('per'));
+    var y = permisoPorId_(x.id);
+    if (!y || String(y.f.estado) !== 'APROBADO') return { ok: false, motivo: 'sin_campo', error: 'Hoy no tienes un día de campo aprobado.' };
+    var ya = String(y.f.campo_llegada || '').replace(/^'/, '');
+    if (ya) return { ok: true, duplicado: true, llegada: { hora: horaTexto(ya) }, aviso: 'Ya registraste tu llegada a las ' + horaTexto(ya) + '.' };
+    var plan = {};
+    try { plan = JSON.parse(String(y.f.campo_plan || '').replace(/^'/, '')) || {}; } catch (e) { plan = {}; }
+    var u = ubicacionEnSedes(emp, cfg, lat, lng);
+    escribirCeldas_(y, { campo_llegada: "'" + t.hora,
+      campo_ubic: "'" + lat.toFixed(5) + ',' + lng.toFixed(5) + (prec !== null && isFinite(prec) && prec >= 0 ? ',' + Math.round(prec) : ',') +
+                  (u.dist === null ? '' : ',' + u.dist) });
+    var tarde = /^\d{2}:\d{2}$/.test(String(plan.vHora || '')) && aMin(t.hora) > aMin(plan.vHora) + CAMPO_TARDE_MIN;
+    if (tarde) campoMarcarRevision_(entrada.id, 'CAMPO_LLEGADA_TARDE', 'llegó a la primera visita a las ' + t.hora + ' (era a las ' + plan.vHora + ')');
+    olvidar();
+    return { ok: true, llegada: { hora: t.hora, tarde: tarde }, aviso: 'Llegada registrada a las ' + t.hora + '.' };
+  } finally { lock.releaseLock(); }
+}
+
+/* Deja una marca POR_REVISAR con ese código (dentro del candado). */
+function campoMarcarRevision_(id, codigo, nota) {
+  asegurarColumnas(HOJA.mar, colsV27('mar'));
+  var m = marcasRecientes(400);
+  var col = function (k) { return m.cab.indexOf(k) + 1; };
+  if (!col('revision') || !col('revision_motivo')) return false;
+  for (var i = m.filas.length - 1; i >= 0; i--) {
+    var o = m.filas[i];
+    if (String(o.id) !== String(id)) continue;
+    var cods = String(o.revision_motivo || '').split(',').filter(function (c) { return c; });
+    if (cods.indexOf(codigo) < 0) cods.push(codigo);
+    m.h.getRange(o._fila, col('revision')).setValue('POR_REVISAR');
+    m.h.getRange(o._fila, col('revision_motivo')).setValue(cods.join(','));
+    m.h.getRange(o._fila, col('motivo')).setValue(celda_((String(o.motivo || '') ? String(o.motivo) + ' · ' : '') + 'Por revisar: ' + nota));
+    return true;
+  }
+  return false;
 }
 
 /* ── Trabajo desde casa (controlCasa) ── */
@@ -4996,6 +5263,7 @@ function reglaUbicacionInc(emp, cfg, p, fecha, hora) {
   if (tramo && tramo.modalidad === 'REMOTO') return out;
   if (permisoAprobado(emp.id, fecha, 'CASA')) return out;
   if (controlActivo(cfg, 'controlGestion') && permisoAprobado(emp.id, fecha, 'GESTION')) return out;
+  if (controlActivo(cfg, 'controlCampo') && permisoAprobado(emp.id, fecha, 'CAMPO')) return out;
   if (lat === null || lng === null) { out.motivo = 'SIN_UBICACION'; return out; }
   if (!cfg.lat) return out;                                   // sin sede configurada no hay con qué comparar
   var max = numeroCfg(cfg, 'incidenciaDistMax', 300, false);
@@ -5274,7 +5542,8 @@ function avisoPrevia(inc, tipo, hora) {
 var INC_COPIA_TIPOS = 'ENTRADA_FALLIDA,SALIDA_OLVIDO,ENTRADA_OLVIDO,JORNADA,CASA';
 var NOMBRE_SOLICITUD = { TARDANZA: 'Llegar tarde', SALIDA_ANTES: 'Salir antes', DIA: 'Día de permiso',
   CASA: 'Trabajar desde casa', JORNADA: 'Trabajé y no marqué', SALIDA_OLVIDO: 'Olvidé marcar mi salida',
-  ENTRADA_FALLIDA: 'No pude marcar mi entrada', ENTRADA_OLVIDO: 'Olvidé marcar mi entrada', GESTION: 'Gestión externa' };
+  ENTRADA_FALLIDA: 'No pude marcar mi entrada', ENTRADA_OLVIDO: 'Olvidé marcar mi entrada', GESTION: 'Gestión externa',
+  CAMPO: 'Día de campo' };
 var CUOTA_RESERVA = 10;   // correos que se guardan para las alertas de seguridad del día
 
 function correoValido(x) {
@@ -5502,7 +5771,9 @@ var TEXTO_REVISION = {
   KIOSCO_SIN_FOTO: 'el equipo de recepción no pudo tomar la foto',
   KIOSCO_FOTO_FALLO: 'la foto del equipo de recepción no se pudo guardar',
   KIOSCO_FOTO_OSCURA: 'la foto de recepción salió tapada o sin una cara a la vista',
-  KIOSCO_DIFERIDO: 'entrada desde el celular enviada con retraso, cuando tocaba el equipo de recepción'
+  KIOSCO_DIFERIDO: 'entrada desde el celular enviada con retraso, cuando tocaba el equipo de recepción',
+  CAMPO_SIN_LLEGADA: 'día de campo sin «Llegué a la primera visita»',
+  CAMPO_LLEGADA_TARDE: 'día de campo: tocó «Llegué» más de una hora después de la primera visita'
 };
 
 function textoRevision(rev, retrasoMin) {
@@ -6352,7 +6623,7 @@ function destinatariosResumen(cfg, personal) {
 function fechaCortaSrv(f) { return f.slice(8, 10) + '/' + f.slice(5, 7); }
 var NOMBRE_PERMISO = { TARDANZA: 'llegar tarde', SALIDA_ANTES: 'salir antes', DIA: 'día de permiso',
   CASA: 'desde casa', JORNADA: 'trabajé y no marqué', SALIDA_OLVIDO: 'olvidó la salida',
-  ENTRADA_FALLIDA: 'no pudo marcar', ENTRADA_OLVIDO: 'olvidó la entrada', GESTION: 'gestión externa' };
+  ENTRADA_FALLIDA: 'no pudo marcar', ENTRADA_OLVIDO: 'olvidó la entrada', GESTION: 'gestión externa', CAMPO: 'día de campo' };
 function nombreCorto(n) {
   return String(n || '').toLowerCase().split(' ').slice(0, 2)
     .map(function (w) { return w.charAt(0).toUpperCase() + w.slice(1); }).join(' ');
@@ -7750,6 +8021,7 @@ function kioscoExento_(emp, fecha, hora, cfg, prog, permisos) {
   var em = casaEmergenciaVigente(cfg, emp.id, fecha, permisos);       // etapa 6; apagado, null
   if (em && !em.previa) return true;
   if (controlActivo(cfg, 'controlGestion') && aprobado('GESTION')) return true;
+  if (controlActivo(cfg, 'controlCampo') && aprobado('CAMPO')) return true;           // día de campo
   return leerAusencias().some(function (a) {
     return String(a.empId) === emp.id && a.tipo === 'COMISION' && a.desde <= fecha && a.hasta >= fecha;
   });
