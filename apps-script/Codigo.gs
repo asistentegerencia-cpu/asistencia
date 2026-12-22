@@ -4939,8 +4939,9 @@ function campoLlegue(p) {
       return String(m.emp_id) === emp.id && String(m.tipo) === 'ENTRADA' && fechaTexto(m.fecha) === t.fecha;
     })[0];
     if (!entrada) return { ok: false, motivo: 'sin_entrada', error: 'Primero marca tu entrada.' };
-    if (!mismoCelular_(entrada.dispositivo, dev)) {
-      return { ok: false, motivo: 'otro_dispositivo', error: 'Toca «Llegué» desde el mismo celular con el que marcaste tu entrada.' };
+    // Su celular: el de la entrada de hoy o el vinculado a su nombre (si marcó en el equipo de recepción)
+    if (!mismoCelular_(entrada.dispositivo, dev) && !mismoCelular_(leerDispositivos()[emp.id], dev)) {
+      return { ok: false, motivo: 'otro_dispositivo', error: 'Toca «Llegué» desde tu celular, el mismo con el que marcas.' };
     }
     asegurarColumnas(HOJA.per, colsCampo('per'));
     var y = permisoPorId_(x.id);
