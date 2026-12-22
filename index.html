@@ -4589,7 +4589,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-22.6';
+const APP_VERSION = '2026-12-22.7';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -6714,7 +6714,9 @@ function pintarCampo(emp){
   if(bt && boton && (bt.dataset.ocupado || bt._reintenta)) return;
   box.innerHTML = '<div class="alert alert-info" style="text-align:left;margin-bottom:12px"><b>Hoy: día de campo</b> · '+esc(textoPlanCampo(p, true))+
       (llego ? '<br>✓ Llegaste a la 1.ª visita a las <b>'+esc(llego)+'</b>' : '')+'</div>'+
-    (boton ? '<button class="btn" id="btnLlegue" style="width:100%;margin-bottom:6px">Llegué a la primera visita</button><div id="llegueMsg" style="margin-bottom:12px"></div>' : '');
+    (boton ? '<button class="btn" id="btnLlegue" style="width:100%;margin-bottom:6px">Llegué a la primera visita</button>'+
+      '<div id="llegueAyuda" style="font-size:13px;color:var(--gray-700);margin:0 0 4px;text-align:center">'+(((p.campo||{}).inicio)==='VISITA' ? 'Ya estás en tu visita: tócalo ahora.' : 'Tócalo cuando llegues a tu primera visita.')+'</div>'+
+      '<div id="llegueMsg" style="margin-bottom:12px"></div>' : '');
   if(boton) box.querySelector('#btnLlegue').onclick = ()=>tocarLlegue(emp, p, box.querySelector('#btnLlegue'));
 }
 /* ¿Su entrada de hoy sigue en la cola del celular (sin señal, o B8 todavía enviándola)? */
