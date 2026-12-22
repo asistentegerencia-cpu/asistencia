@@ -3299,7 +3299,8 @@ function textoPlanCampo(p, tu){
 /* Cómo va el día según el plan: {ok, txt} o null si todavía no empezó */
 /* Lo que el servidor dejó por revisar en las marcas de ese día (las que calcula esta función no se repiten) */
 const CAMPO_REV_TXT = {CAMPO_SIN_UBICACION:'entrada sin ubicación', CAMPO_LLEGADA_EN_INICIO:'tocó «Llegué» donde marcó su entrada',
-  CAMPO_HORA_CELULAR:'la hora de su celular no coincidía', CAMPO_LLEGADA_HUELLA:'«Llegué» sin su huella', CAMPO_ANULADO:'día de campo rechazado o borrado'};
+  CAMPO_HORA_CELULAR:'la hora de su celular no coincidía', CAMPO_LLEGADA_HUELLA:'«Llegué» sin su huella', CAMPO_ANULADO:'día de campo rechazado o borrado',
+  CAMPO_INICIO_FUERA:'dijo que empezaba en la oficina y marcó lejos'};
 function campoEstado(p, ahoraISO){
   const llego = p.campoLlego || CAMPO_LLEGUE[p.id], c = p.campo || {}, j = jornadaDe(p.empId, p.fecha);
   const por = [];
@@ -4249,6 +4250,7 @@ const RAZON_REVISION = {
   CAMPO_HORA_CELULAR:'Día de campo: la hora del celular al tocar «Llegué» no coincidía con la del servidor',
   CAMPO_LLEGADA_HUELLA:'Día de campo: «Llegué» sin la huella comprobada',
   CAMPO_ANULADO:'Día de campo rechazado o borrado después de usarlo',
+  CAMPO_INICIO_FUERA:'Día de campo: dijo que empezaba en la oficina y marcó su entrada lejos de la sede',
   DECLARADO_TARDE:'Salida declarada con muchas horas de retraso',
   MOTIVO_FUERA_DE_LISTA:'Marca manual con un motivo fuera de la lista',
   MOTIVO_SIN_DETALLE:'Marca manual «Otro» sin detalle suficiente',
@@ -4587,7 +4589,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-22.5';
+const APP_VERSION = '2026-12-22.6';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -6758,7 +6760,9 @@ async function leerUbicacionCampo(){
 /* Repetirlo no duplica: el servidor devuelve la llegada que ya guardó */
 async function tocarLlegue(emp, p, bt){
   const decir = (t, malo)=>{ const n = document.getElementById('llegueMsg'); if(n) n.innerHTML = t ? '<div class="alert '+(malo ? 'alert-bad' : 'alert-info')+'" role="status" style="text-align:left;margin:0">'+esc(t)+'</div>' : ''; };
-  const horaCel = hhmm(new Date());
+  // La hora del PRIMER toque, guardada en el celular: cada Reintentar la manda igual (no se recalcula)
+  const horaCel = campoLocal(p.id).toque || hhmm(new Date());
+  if(!campoLocal(p.id).toque) campoRecordar(p.id, Object.assign({}, campoLocal(p.id), {toque: horaCel}));
   const firma = llaveFirmaLlegue(emp);        // dentro del toque, como al marcar (huella apagada: null)
   await conBoton(bt, 'Buscando tu ubicación…', async pinta=>{
     await leerUbicacionCampo();
