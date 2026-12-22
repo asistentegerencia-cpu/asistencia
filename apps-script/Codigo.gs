@@ -1121,7 +1121,8 @@ function arranque(rol, p) {
     r.aus = leerAusencias();
     // Una sola lectura de Dispositivos para el mapa y el total de filas (antes eran dos)
     var filasDev = filas(HOJA.dev, COLS.dev);
-    r.dispositivos = leerDispositivos(filasDev);
+    // El celular de cada persona (deviceId) solo a Administración: ninguna pantalla de la vista lo usa
+    if (rol === 'admin') r.dispositivos = leerDispositivos(filasDev);
     // v27: los celulares nuevos que esperan aprobación, {empId: {pend, desde}}
     if (controlActivo(cfg, 'controlCelulares')) r.celularesPendientes = celularesPendientes();
     // Huella: las llaves de cada persona (sin la parte pública), solo con llaveModo encendido
@@ -1160,9 +1161,7 @@ function arranque(rol, p) {
     var mio = function (x) { return !!amb.ids[String(x.empId)]; };
     r.emp = leerPersonal().filter(function (e) { return !!amb.ids[e.id]; });
     r.aus = leerAusencias().filter(mio);
-    var disp = leerDispositivos(), dsp = {};
-    for (var id in disp) if (disp.hasOwnProperty(id) && amb.ids[id]) dsp[id] = disp[id];
-    r.dispositivos = dsp;
+    // Sin `dispositivos` (el celular de cada persona): ninguna pantalla del jefe de área lo usa
     r.dispositivosFilas = null;
     r.alertas = leerAlertas(60).filter(mio);
     filasBloqueosParaPanel(cfg, r);
@@ -2302,6 +2301,10 @@ function resolverPermiso(p) {
           return { ok: true, id: id, estado: decision, marcajesCreados: 0, yaEstaba: true };
         }
         var estabaAprobado = String(datos[i][cEstado]) === 'APROBADO';
+        // Día de campo rechazado y vuelto a aprobar: deja de contar como anulado (el cierre del día vuelve a valer)
+        var cCie = cab.indexOf('campo_cierre');
+        if (tipoP === 'CAMPO' && decision === 'APROBADO' && cCie >= 0 && /^'?ANULADO/.test(String(datos[i][cCie] || '')) &&
+            controlActivo(cfgR, 'controlCampo')) h.getRange(i + 1, cCie + 1).setValue('');
         h.getRange(i + 1, cEstado + 1).setValue(decision);
         h.getRange(i + 1, cPor + 1).setValue(celda_(String(p.resueltoPor || 'Administración')));
         h.getRange(i + 1, cEl + 1).setValue("'" + ahoraISO().fecha);
@@ -3689,6 +3692,11 @@ function marcar(p, kio) {
       ? gestionParaMarcar(cfg, emp, fecha, horaGes, marTodos()) : null;
     // Día de campo aprobado (controlCampo): abre la entrada desde donde empiece, desde una hora antes. Apagado, null.
     var campoMar = vaAValidarGps && !permisoCasa && !gestion && (sinCoords || fueraZona) ? campoParaMarcar_(cfg, emp, fecha, horaGes) : null;
+    // Dijo que empezaba en la oficina y la entrada es lejos de la sede: se registra, por revisar
+    if (campoMar && !sinCoords && fueraZona && campoMar.inicio === 'OFICINA') {
+      revision.push('CAMPO_INICIO_FUERA');
+      hMar = asegurarColumnas(HOJA.mar, llave ? colsLlaveMar() : colsV27('mar'));
+    }
     if (campoMar && sinCoords) {
       revision.push('CAMPO_SIN_UBICACION');
       hMar = asegurarColumnas(HOJA.mar, llave ? colsLlaveMar() : colsV27('mar'));
@@ -4942,7 +4950,7 @@ function campoAprobado_(cfg, empId, fecha) {
 function campoParaMarcar_(cfg, emp, fecha, hora) {
   var x = campoAprobado_(cfg, emp.id, fecha);
   if (!x || aMin(String(hora).slice(0, 5)) < aMin(x.hora) - GESTION_MARGEN_MIN) return null;
-  return { motivo: '[Día de campo]', id: x.id };
+  return { motivo: '[Día de campo]', id: x.id, inicio: String((x.campo || {}).inicio || '') };
 }
 
 /* ¿Día de campo aprobado sin «Llegué»? (para la salida) */
@@ -5081,14 +5089,16 @@ function campoLlegue(p) {
                   (u.dist === null ? '' : ',' + u.dist) });
     var tarde = /^\d{2}:\d{2}$/.test(String(plan.vHora || '')) && aMin(t.hora) > aMin(plan.vHora) + CAMPO_TARDE_MIN;
     if (tarde) campoMarcarRevision_(entrada.id, 'CAMPO_LLEGADA_TARDE', 'llegó a la primera visita a las ' + t.hora + ' (era a las ' + plan.vHora + ')');
-    // Empezó en casa y «Llegué» quedó a menos de 200 m de esa entrada (la casa misma no se juzga)
+    // «Llegué» a menos de 200 m de la entrada (la casa misma no se juzga). Con cualquier inicio salvo la primera visita,
+    // donde la entrada ES la visita y el mismo sitio es lo esperado.
     var eLat = numeroLectura(entrada.lat), eLng = numeroLectura(entrada.lng);
-    if (plan.inicio === 'CASA' && eLat !== null && eLng !== null && isFinite(eLat) && isFinite(eLng) &&
+    if (plan.inicio !== 'VISITA' && eLat !== null && eLng !== null && isFinite(eLat) && isFinite(eLng) &&
         haversine(eLat, eLng, lat, lng) < CAMPO_MISMO_SITIO_M) {
       campoMarcarRevision_(entrada.id, 'CAMPO_LLEGADA_EN_INICIO', 'tocó «Llegué» a menos de ' + CAMPO_MISMO_SITIO_M + ' m de donde marcó su entrada');
     }
     // La hora del celular, a más de 10 min de la del servidor
     var desfase = horaCel ? Math.abs(aMin(horaCel) - aMin(t.hora)) : 0;
+    desfase = Math.min(desfase, 1440 - desfase);     // 23:58 contra 00:03 son 5 minutos
     if (desfase > CAMPO_DESFASE_MIN) {
       campoMarcarRevision_(entrada.id, 'CAMPO_HORA_CELULAR', 'al tocar «Llegué» su celular decía ' + horaCel + ' y el servidor ' + t.hora);
     }
@@ -5930,7 +5940,8 @@ var TEXTO_REVISION = {
   CAMPO_LLEGADA_EN_INICIO: 'día de campo: tocó «Llegué» en el mismo lugar donde marcó su entrada',
   CAMPO_HORA_CELULAR: 'día de campo: la hora del celular al tocar «Llegué» no coincide con la del servidor',
   CAMPO_LLEGADA_HUELLA: 'día de campo: «Llegué» sin la huella comprobada',
-  CAMPO_ANULADO: 'día de campo rechazado o borrado después de usarlo'
+  CAMPO_ANULADO: 'día de campo rechazado o borrado después de usarlo',
+  CAMPO_INICIO_FUERA: 'día de campo: dijo que empezaba en la oficina y marcó su entrada lejos de la sede'
 };
 
 function textoRevision(rev, retrasoMin) {
@@ -6010,9 +6021,11 @@ function revisarMarcas(p) {
       if (String(o.revision_motivo || '').split(',').indexOf('INCIDENCIA_CASA') >= 0 && pedidoDeLaMarca_(o)) {
         noAplica.push(String(o.id)); deCasa++; return;
       }
-      var nota;
+      var nota, quedanCampo = [];
       if (decision === 'RECHAZADA') {
         var cods = String(o.revision_motivo || '').split(',').filter(function (c) { return c; });
+        // Los del día de campo no son de hora: se corrige la hora y la marca sigue POR_REVISAR con ellos (apagado no existen)
+        quedanCampo = cods.filter(function (c) { return c.indexOf('CAMPO_') === 0; });
         var llegada = new Date(o.ts_servidor);
         var fecha = fechaTexto(o.fecha);
         // (un código del día de campo al lado no lo impide: la hora se corrige igual y el código queda anotado)
@@ -6032,11 +6045,13 @@ function revisarMarcas(p) {
           m.h.getRange(o._fila, col('tardanza')).setValue(ev.tardanza || 0);
           m.h.getRange(o._fila, col('anticipada')).setValue(ev.anticipada || 0);
         }
-        nota = 'rechazada (vale la hora de llegada; el celular decía ' + horaTexto(o.hora) + ')';
+        nota = 'rechazada (vale la hora de llegada; el celular decía ' + horaTexto(o.hora) + ')' +
+               (quedanCampo.length ? '; sigue por revisar por el día de campo' : '');
       } else {
         nota = 'aprobada';
       }
-      m.h.getRange(o._fila, col('revision')).setValue(decision);
+      if (quedanCampo.length) m.h.getRange(o._fila, col('revision_motivo')).setValue(quedanCampo.join(','));
+      else m.h.getRange(o._fila, col('revision')).setValue(decision);
       m.h.getRange(o._fila, col('motivo')).setValue(celda_(String(o.motivo || '') + ' · ' + nota + ' por ' + firma + ' el ' + ahoraISO().fecha));
       hechas++;
     });
