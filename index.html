@@ -3297,13 +3297,21 @@ function textoPlanCampo(p, tu){
     (c.fin==='OFICINA' ? 'la oficina' : 'la última visita');
 }
 /* Cómo va el día según el plan: {ok, txt} o null si todavía no empezó */
+/* Lo que el servidor dejó por revisar en las marcas de ese día (las que calcula esta función no se repiten) */
+const CAMPO_REV_TXT = {CAMPO_SIN_UBICACION:'entrada sin ubicación', CAMPO_LLEGADA_EN_INICIO:'tocó «Llegué» donde marcó su entrada',
+  CAMPO_HORA_CELULAR:'la hora de su celular no coincidía', CAMPO_LLEGADA_HUELLA:'«Llegué» sin su huella', CAMPO_ANULADO:'día de campo rechazado o borrado'};
 function campoEstado(p, ahoraISO){
   const llego = p.campoLlego || CAMPO_LLEGUE[p.id], c = p.campo || {}, j = jornadaDe(p.empId, p.fecha);
+  const por = [];
+  MAR.filter(m=>m.empId===p.empId && m.fecha===p.fecha && m.revision==='POR_REVISAR').forEach(m=>
+    String(m.revisionMotivo||'').split(',').forEach(k=>{ const t = CAMPO_REV_TXT[k]; if(t && por.indexOf(t)<0) por.push(t); }));
   if(llego){
     const tarde = c.vHora && toMin(llego) > toMin(c.vHora) + CAMPO_TARDE_MIN;
-    return tarde ? {ok:false, txt:'Por revisar: llegó a la 1.ª visita a las '+llego+' (era a las '+c.vHora+')'} : {ok:true, txt:'Según plan'};
-  }
-  if(p.fecha < (ahoraISO||hoyISO()) || j.salida) return {ok:false, txt:'Por revisar: no marcó «Llegué» en la 1.ª visita'};
+    if(tarde) por.unshift('llegó a la 1.ª visita a las '+llego+' (era a las '+c.vHora+')');
+    if(j.salida && toMin(j.salida.hora) < toMin(llego)) por.unshift('tocó «Llegué» después de su salida');
+  } else if(p.fecha < (ahoraISO||hoyISO()) || j.salida) por.unshift('no marcó «Llegué» en la 1.ª visita');
+  if(por.length) return {ok:false, txt:'Por revisar: '+por.join('; ')};
+  if(llego) return {ok:true, txt:'Según plan'};
   return j.entrada ? {ok:true, txt:'En camino a la 1.ª visita'} : null;
 }
 /* Incidencias: una llegada con aprobación previa (requierePrevia) todavía sin aprobar
@@ -4236,6 +4244,11 @@ const RAZON_REVISION = {
   DIFERIDO_GESTION:'Entrada de una gestión externa enviada sin señal; vale la hora del celular',
   CAMPO_SIN_LLEGADA:'Día de campo sin «Llegué a la primera visita»',
   CAMPO_LLEGADA_TARDE:'Día de campo: tocó «Llegué» más de una hora después de la primera visita',
+  CAMPO_SIN_UBICACION:'Día de campo: entrada sin ubicación',
+  CAMPO_LLEGADA_EN_INICIO:'Día de campo: tocó «Llegué» en el mismo lugar donde marcó su entrada',
+  CAMPO_HORA_CELULAR:'Día de campo: la hora del celular al tocar «Llegué» no coincidía con la del servidor',
+  CAMPO_LLEGADA_HUELLA:'Día de campo: «Llegué» sin la huella comprobada',
+  CAMPO_ANULADO:'Día de campo rechazado o borrado después de usarlo',
   DECLARADO_TARDE:'Salida declarada con muchas horas de retraso',
   MOTIVO_FUERA_DE_LISTA:'Marca manual con un motivo fuera de la lista',
   MOTIVO_SIN_DETALLE:'Marca manual «Otro» sin detalle suficiente',
@@ -4574,7 +4587,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-22.4';
+const APP_VERSION = '2026-12-22.5';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -6441,7 +6454,7 @@ function gpsPermite(tipo, estado){
     if(casaEmergenciaAbre(e.id, hoyISO())) return true;
     // Gestión externa aprobada por adelantado: esa entrada se marca desde donde esté
     if(gestionHabilita(e.id, hoyISO(), hhmm())) return true;
-    if(campoHabilita(e.id, hoyISO(), hhmm())) return true;        // día de campo aprobado, desde una hora antes
+    if(campoHabilita(e.id, hoyISO(), hhmm())) return estado!=='pendiente';    // día de campo aprobado: desde una hora antes, con la lectura del GPS hecha
   }
   if(CFG.gpsModo==='off') return true;
   if(CFG.gpsModo==='advertir') return estado!=='pendiente';
@@ -6702,6 +6715,37 @@ function pintarCampo(emp){
     (boton ? '<button class="btn" id="btnLlegue" style="width:100%;margin-bottom:6px">Llegué a la primera visita</button><div id="llegueMsg" style="margin-bottom:12px"></div>' : '');
   if(boton) box.querySelector('#btnLlegue').onclick = ()=>tocarLlegue(emp, p, box.querySelector('#btnLlegue'));
 }
+/* ¿Su entrada de hoy sigue en la cola del celular (sin señal, o B8 todavía enviándola)? */
+function campoEntradaEnCola(emp){
+  const hoy = hoyISO();
+  return COLA.some(x=>x && x.id===emp.id && x.tipo==='ENTRADA' && (x.fecha||hoy)===hoy) ||
+         MAR.some(x=>x && x.empId===emp.id && x.tipo==='ENTRADA' && x.fecha===hoy && marPendiente(x));
+}
+/* La huella para «Llegué»: como llavePedirFirma, con su propio desafío (LLEGUE), que no sirve como marca. */
+function llaveFirmaLlegue(emp){
+  if(!emp || !hayServidor() || llaveModoActual(emp)==='apagado') return null;
+  const st = llaveEstado(emp.id), llaves = llaveVivas(st);
+  if(st.exenta || !llaves.length) return null;
+  const now = new Date(), fecha = hoyISO(now), hora = hhmm(now), cid = nuevoCid();
+  const base = {cid, ctrl:null};
+  const sop = llaveSoporte();
+  if(!sop.ok) return Object.assign(base, {promesa: Promise.resolve({llaveError: 'sin soporte ('+sop.razon+(sop.que?' '+sop.que:'')+')'})});
+  if(!st.ficha) return Object.assign(base, {promesa: Promise.resolve({llaveError: 'sin ficha (el celular no pudo hablar con el servidor)'})});
+  const ficha = st.ficha, dev = idDispositivo();
+  const reto = llaveSha256(new TextEncoder().encode(['ASIS1','M',ficha,emp.id,cid,'LLEGUE',fecha,hora,dev].join('|')));
+  base.ctrl = (typeof AbortController!=='undefined') ? new AbortController() : null;
+  let pedido;
+  try{
+    pedido = navigator.credentials.get(Object.assign({publicKey:{
+      challenge: reto, userVerification:'required', timeout:60000,
+      allowCredentials: llaves.map(k=>({type:'public-key', id:llaveDeB64u(k.id), transports:['internal','hybrid']}))
+    }}, base.ctrl ? {signal: base.ctrl.signal} : {}));
+  }catch(e){ pedido = Promise.reject(e); }
+  base.promesa = pedido.then(c=>({llave:{ficha, credId:c.id, authenticatorData:llaveB64u(c.response.authenticatorData),
+                                         clientDataJSON:llaveB64u(c.response.clientDataJSON), firma:llaveB64u(c.response.signature), fecha, hora}}),
+                             e=>({llaveError: (e && e.name) || 'Error'}));
+  return base;
+}
 /* La ubicación, con la misma lectura del marcaje; con el GPS apagado en Configuración, una lectura directa */
 async function leerUbicacionCampo(){
   if(CFG.gpsModo!=='off'){ await refrescarUbicacion(true); return; }
@@ -6714,13 +6758,20 @@ async function leerUbicacionCampo(){
 /* Repetirlo no duplica: el servidor devuelve la llegada que ya guardó */
 async function tocarLlegue(emp, p, bt){
   const decir = (t, malo)=>{ const n = document.getElementById('llegueMsg'); if(n) n.innerHTML = t ? '<div class="alert '+(malo ? 'alert-bad' : 'alert-info')+'" role="status" style="text-align:left;margin:0">'+esc(t)+'</div>' : ''; };
+  const horaCel = hhmm(new Date());
+  const firma = llaveFirmaLlegue(emp);        // dentro del toque, como al marcar (huella apagada: null)
   await conBoton(bt, 'Buscando tu ubicación…', async pinta=>{
     await leerUbicacionCampo();
-    if(GEO.lat==null) return 'No tenemos tu ubicación. Activa el GPS y toca Reintentar.';
+    if(GEO.lat==null){ llaveSoltar(firma); return 'No tenemos tu ubicación. Activa el GPS y toca Reintentar.'; }
+    let extra = {};
+    if(firma){ pinta('Usa tu huella o tu rostro…'); extra = Object.assign({cid: firma.cid}, await firma.promesa); }
     pinta('Registrando…');
-    const r = await api('campollegue', {ident: emp.dni || emp.id, empId: emp.id, deviceId: idDispositivo(),
-                                        lat: GEO.lat, lng: GEO.lng, precision: GEO.precision==null ? '' : GEO.precision}, {timeout:20000});
+    const r = await api('campollegue', Object.assign({ident: emp.dni || emp.id, empId: emp.id, deviceId: idDispositivo(), horaCel,
+                                        lat: GEO.lat, lng: GEO.lng, precision: GEO.precision==null ? '' : GEO.precision}, extra), {timeout:20000});
+    if(r && r.motivo==='sin_entrada' && campoEntradaEnCola(emp)) return 'Tu entrada todavía se está enviando, intenta en un momento.';
+    if(r && r.motivo==='ya_salio') setTimeout(()=>pintarCampo(emp), 0);
     if(!r || !r.ok) return rechazo(r, 'No se pudo registrar tu llegada.');
+    llaveTrasMarca(emp, r);
     CAMPO_LLEGUE[p.id] = r.llegada.hora; p.campoLlego = r.llegada.hora;
     toast('✓ Llegada registrada a las '+r.llegada.hora, 6000);
     setTimeout(()=>pintarCampo(emp), 0);
@@ -8036,6 +8087,16 @@ function pintarBoton(emp){
     al.innerHTML = '<div class="alert alert-info" style="text-align:left">Tu <b>gestión externa</b> de las '+esc(ges.hora)+
                    ' está aprobada: marca tu entrada desde donde estés. Se registra la hora de ahora'+
                    (GEO.lat!=null ? ' y tu ubicación' : '; tu ubicación no está disponible')+'.</div>';
+  } else if(!esSalida && GEO.estado!=='dentro' && campoHabilita(emp.id, hoyISO(), hhmm())){
+    hint.textContent = 'Entrada de tu día de campo';
+    if(GEO.estado==='error'){
+      al.innerHTML = '<div class="alert alert-warn" style="text-align:left"><b>'+esc(GEO.msg || 'Sin ubicación')+'.</b> Puedes marcar igual: tu entrada quedará por revisar.</div>'+
+        '<div style="display:flex;gap:10px;margin-bottom:14px"><button class="btn btn-line" id="gpsRetry">Reintentar</button>'+
+        '<button class="btn btn-line" id="gpsHelp">¿Cómo lo activo?</button></div>';
+      const r=$('#gpsRetry'), hp=$('#gpsHelp');
+      if(r)  r.onclick  = ()=>{ GEO.estado='pendiente'; GEO.msg='Obteniendo tu ubicación…'; pintarGps(); pintarBoton(emp); pedirUbicacion(()=>{ pintarGps(); pintarBoton(emp); }, true); };
+      if(hp) hp.onclick = ayudaUbicacion;
+    }
   } else if(GEO.estado==='fuera' && CFG.gpsModo==='advertir'){
     hint.textContent = 'Se registrará como marcaje fuera de zona';
     al.innerHTML = '<div class="alert alert-warn">'+esc(GEO.msg)+'. Tu marcaje quedará señalado para revisión.</div>';
