@@ -450,7 +450,7 @@ function mios(p) {
   });
   var misPermisos = leerPermisos().filter(function (x) {
     return String(x.empId) === String(emp.id);
-  }).map(sinConstancia);
+  }).map(sinConstancia).map(campoSinTextos_);
   // Y sus ausencias registradas: sin ellas, «Mis marcas» mostraría como falta
   // un día de vacaciones o de comisión.
   var misAusencias = leerAusencias().filter(function (x) {
@@ -1756,7 +1756,7 @@ function pedirPermiso(p) {
              x.tipo === tipo && x.estado === 'PENDIENTE';
     });
     if (yaHay.length) {
-      return { ok: true, duplicado: true, permiso: sinConstancia(yaHay[0]),
+      return { ok: true, duplicado: true, permiso: campoSinTextos_(sinConstancia(yaHay[0])),
                aviso: 'Ya tienes una solicitud pendiente para ese día.' };
     }
     if (gestion && gestion.porMarcar) {
@@ -1772,7 +1772,7 @@ function pedirPermiso(p) {
       var campoVigente = perLock.filter(function (x) {
         return String(x.empId) === emp.id && x.tipo === 'CAMPO' && x.fecha === fecha && x.estado === 'APROBADO';
       })[0];
-      if (campoVigente) return { ok: true, duplicado: true, permiso: sinConstancia(campoVigente),
+      if (campoVigente) return { ok: true, duplicado: true, permiso: campoSinTextos_(sinConstancia(campoVigente)),
                                  aviso: 'Ya tienes aprobado un día de campo para ese día.' };
     }
     if (inc && tipo === 'ENTRADA_FALLIDA' && perLock.some(function (x) {
@@ -4857,6 +4857,18 @@ function constanciaCampo_(emp, p) {
 }
 
 /* Lo del día de campo en el objeto del permiso (leerPermisosDeHoja). */
+/* Para lo que se abre solo con el DNI: el día de campo sin el lugar ni el texto de «otro» (tampoco en el motivo). */
+function campoSinTextos_(x) {
+  if (!x || x.tipo !== 'CAMPO' || !x.campo) return x;
+  var c = {}, k;
+  for (k in x) if (x.hasOwnProperty(k)) c[k] = x[k];
+  c.campo = {};
+  for (k in x.campo) if (x.campo.hasOwnProperty(k)) c.campo[k] = (k === 'vLugar' || k === 'actTxt') ? '' : x.campo[k];
+  c.motivo = '[Día de campo] ' + textoPlanCampo_(x.hora, { inicio: c.campo.inicio, act: c.campo.act, actTxt: 'otra tarea',
+                                                          vHora: c.campo.vHora, vLugar: '', fin: c.campo.fin });
+  return c;
+}
+
 function campoEnPermiso_(o, f) {
   var plan = null;
   try { plan = JSON.parse(String(f.campo_plan || '').replace(/^'/, '')); } catch (e) { plan = null; }

@@ -3281,8 +3281,16 @@ function campoInicioDe(emp, fechaISO){
 }
 const nombreOp = (lista, k)=>((lista.find(x=>x[0]===k)||[])[1]||'');
 /* «09:00 casa, gestión de leads · 1.ª visita 10:00 Breña · terminas en la última visita» */
+/* El lugar y el texto de «otro» no vuelven del servidor al celular: los recuerda el celular que hizo el pedido */
+function campoLocal(id){ try{ return JSON.parse(localStorage.getItem('ca_campo') || '{}')[id] || {}; }catch(e){ return {}; } }
+function campoRecordar(id, x){
+  try{ const m = JSON.parse(localStorage.getItem('ca_campo') || '{}'); m[id] = x;
+       const ks = Object.keys(m); if(ks.length > 20) delete m[ks[0]];
+       localStorage.setItem('ca_campo', JSON.stringify(m)); }catch(e){}
+}
 function textoPlanCampo(p, tu){
-  const c = p.campo || {};
+  const loc = campoLocal(p.id), c = Object.assign({}, p.campo || {});
+  c.vLugar = c.vLugar || loc.vLugar || ''; c.actTxt = c.actTxt || loc.actTxt || 'otra tarea';
   const ini = c.inicio==='VISITA' ? 'en la primera visita' : (nombreOp(CAMPO_INICIO_OP, c.inicio)||'').toLowerCase();
   const que = c.inicio==='CASA' ? ', '+(c.act==='OTRO' ? c.actTxt : nombreOp(CAMPO_ACT_OP, c.act).toLowerCase()) : '';
   return (p.hora||'')+' '+ini+que+' · 1.ª visita '+(c.vHora||'')+(c.vLugar ? ' '+c.vLugar : '')+' · '+(tu ? 'terminas' : 'termina')+' en '+
@@ -4566,7 +4574,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-22.3';
+const APP_VERSION = '2026-12-22.4';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -6768,6 +6776,7 @@ function pedirDiaCampo(emp){
         deviceId: idDispositivo(), equipo: infoEquipo()}, {timeout:30000});
       if(!r || !r.ok) return rechazo(r, 'No se pudo enviar.');
       if(r.permiso) PERMISOS = PERMISOS.filter(p=>p.id!==r.permiso.id).concat([r.permiso]);
+      if(r.permiso && !r.duplicado) campoRecordar(r.permiso.id, {vLugar: (r.permiso.campo||{}).vLugar || '', actTxt: (r.permiso.campo||{}).actTxt || ''});
       m.remove();
       toast(r.duplicado ? (r.aviso || 'Ya tenías ese pedido.') : 'Pedido enviado. '+(r.aviso||''), 7000);
       renderMark();
