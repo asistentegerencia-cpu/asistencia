@@ -627,6 +627,7 @@ function ico(n, extra){
           <div class="role" id="mkRole">—</div>
         </div>
         <div class="statusrow"><span class="chip chip-idle" id="gpsChip"><span class="dot"></span><span id="gpsTxt">Verificando ubicación…</span></span></div>
+        <div id="mkAvisoGral"></div>
         <div id="mkPend"></div>
         <div id="mkOtraApp"></div>
         <div id="mkAlert"></div>
@@ -4119,7 +4120,7 @@ const tagKiosco = m=> m.origen==='KIOSCO' ? '<span class="tag tag-neutral" style
    todo apagado se ve y funciona como siempre. Viven aparte de CFG a propósito,
    así los demás guardados de Configuración no los mandan (el servidor conserva lo
    que no llega) y solo los cambia la sección «Controles de marcas». */
-const CLAVES_CTL = ['controlCelulares','controlManuales','controlCasa','controlDiferidos','servicioN8n',
+const CLAVES_CTL = ['avisoApp','controlCelulares','controlManuales','controlCasa','controlDiferidos','servicioN8n',
   'manualUsuarios','aprobadoresSuplentes','casaAprobadores','casaDiasAnticipacion','casaHorasAnticipacion','casaJefe','casaTopeMes',
   'correoGerencia','diferidoHorasMax','diferidoMinRevisar','llaveModo','llaveAprobadores',
   // Incidencias con evidencia (interruptor controlIncidencias): solo las que ya actúan.
@@ -4589,7 +4590,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-22.7';
+const APP_VERSION = '2026-12-23.1';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -6656,6 +6657,7 @@ function renderMark(){
   pintarGps();
   pintarBoton(emp);
   pintarCampo(emp);
+  pintarAvisoGeneral();
   if(COLA_PREVIA) pintarRechazadas(emp);
   pintarDia(emp);
   pintarPermiso(emp);
@@ -6678,6 +6680,7 @@ function renderMark(){
     if($('#viewMark').classList.contains('hidden')) return;   // ya se fue de esta pantalla
     pintarBoton(emp);
     pintarCampo(emp);
+    pintarAvisoGeneral();
     pintarDia(emp);
     pintarPermiso(emp);
     pedirSalidaPendiente(emp);
@@ -6699,6 +6702,14 @@ function campoDiaHtml(p){
     linea('Llegó a la 1.ª visita', p.campoLlego || CAMPO_LLEGUE[p.id], u[0], u[1])+
     linea('Salida', j.salida && j.salida.hora, j.salida && j.salida.lat, j.salida && j.salida.lng)+
     (est ? '<div style="font-weight:700;color:'+(est.ok ? 'var(--ok-text)' : 'var(--danger-text)')+'">'+esc(est.txt)+'</div>' : '')+'</div>';
+}
+/* Aviso para todos (avisoApp, lo escribe Administración en Controles de marcas): una línea pequeña bajo el saludo.
+   Vacío, o en el equipo de recepción, no se muestra nada. */
+function pintarAvisoGeneral(){
+  const box = document.getElementById('mkAvisoGral'); if(!box) return;
+  const t = CFG.modoRecepcion ? '' : String(CTL.avisoApp || '').trim();
+  box.innerHTML = t ? '<div style="display:flex;gap:8px;align-items:flex-start;background:var(--navy-100);color:var(--navy-dark);border-radius:14px;'+
+    'padding:8px 12px;margin:0 0 12px;font-size:13px;font-weight:600;line-height:1.4;text-align:left"><span aria-hidden="true">ℹ️</span><span>'+esc(t)+'</span></div>' : '';
 }
 /* --- Día de campo en la pantalla del trabajador: la tarjeta con el plan y «Llegué a la primera visita» --- */
 function pintarCampo(emp){
@@ -14023,6 +14034,9 @@ async function tabControles(b){
       '<p class="hint" style="margin-bottom:0">Cada control viene <b>apagado</b> y, apagado, todo funciona como siempre. '+
         'Enciéndelos de a uno. Guardar aplica el cambio al instante; si cambias la hoja Config a mano, vuelve aquí y pulsa Guardar '+
         '(o Reparar), porque el servidor la recuerda hasta 15 minutos.</p>'+
+      '<div class="frow" style="margin-top:12px"><div><label>Aviso para todos en la app</label>'+
+        '<input id="ctl_avisoApp" data-opt="avisoApp" maxlength="140" value="'+esc(v('avisoApp'))+'" placeholder="Ej.: Trabajar desde casa se pide con 48 horas de anticipación">'+
+        ayuda('Una línea pequeña que todos ven bajo su saludo, en la pantalla de marcar. Hasta 140 letras. Vacío: no se muestra nada. Se guarda con «Guardar controles».')+'</div></div>'+
       (viejo ? '<div class="alert alert-bad" style="margin:12px 0 0">El servidor tiene la versión '+esc(VERSIONES.servidor)+
                ' y estos controles necesitan la 35. Hasta que se publique, encenderlos puede no hacer nada.</div>' : '')+
       (sinVinculo.length
@@ -14256,6 +14270,8 @@ async function tabControles(b){
     CLAVES_CTL.forEach(k=>{ val[k] = ''; });
     b.querySelectorAll('[data-ctl]').forEach(s=>{ val[s.dataset.ctl] = s.value==='1' ? 'true' : ''; });
     b.querySelectorAll('[data-opt]').forEach(i=>{ val[i.dataset.opt] = String(i.value||'').trim(); });
+    val.avisoApp = String(val.avisoApp||'').replace(/\s+/g,' ').trim();
+    if(val.avisoApp.length > 140){ err('El aviso para todos tiene '+val.avisoApp.length+' letras: el máximo es 140.'); return; }
     ['manualUsuarios','casaAprobadores','aprobadoresSuplentes','llaveAprobadores','gestionAprobadores','evidenciaLectores'].forEach(k=>{ val[k] = listaUsuariosCtl(val[k]).join(','); });
     // Día de campo: mientras nunca se usó, no viaja (guardar manda lo mismo que la versión anterior)
     if(val.campoAprobadores) val.campoAprobadores = listaUsuariosCtl(val.campoAprobadores).join(',');

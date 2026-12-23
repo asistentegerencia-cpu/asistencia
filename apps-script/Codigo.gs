@@ -290,7 +290,7 @@ function enrutar(p) {
     // 32: 'resolver' acepta varios días de una vez (ids). Con un solo id, igual que antes.
     // 35: incidencias con evidencia, etapas 4 a 7 (evidencia, B4/B7, B5 y consola) y aviso de casa en horas.
     // 36: permiso «Día de campo» y «Llegué a la primera visita» (controlCampo, apagado de fábrica).
-    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 36, ultimoCalentar: ultimoCalentar(),
+    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 37, ultimoCalentar: ultimoCalentar(),
                                  hora: ahoraISO().hora, fecha: ahoraISO().fecha };
     case 'arranque':    rol = rolDe(p);
                         return arranque(rol === 'servicio' ? '' : rol, p);
@@ -4315,7 +4315,9 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       // Constancia de la gestión: '' (no se pide, de fábrica) u OBLIGATORIA
                       'gestionFoto',
                       // Día de campo: el interruptor, quiénes lo piden (ids de Personal) y quiénes lo aprueban
-                      'controlCampo', 'campoPersonas', 'campoAprobadores'];
+                      'controlCampo', 'campoPersonas', 'campoAprobadores',
+                      // Aviso para todos en la pantalla de marcar (texto corto; vacío = sin aviso). Viaja a los celulares
+                      'avisoApp'];
 // Las que nombran usuarios o correos: no viajan a los celulares
 var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia', 'llaveAprobadores',
                                'copiaSolicitudes', 'evidenciaLectores', 'gestionAprobadores', 'campoPersonas', 'campoAprobadores'];
@@ -4355,6 +4357,8 @@ function conservarControles(cfg, pares) {
     // los topes «olvidarían» lo ya usado.
     if (k === 'incidenciasDesde' && (v === undefined || v === null || String(v) === '')) v = previo[k];
     if (k === 'incidenciasDesde' && v) v = "'" + fechaTexto(v);
+    // El aviso para todos: una línea, hasta 140 letras
+    if (k === 'avisoApp' && v != null) v = String(v).replace(/\s+/g, ' ').trim().slice(0, 140);
     if (v !== undefined && v !== null && String(v) !== '') { pares.push([k, String(v)]); puestos[k] = String(v); }
   });
   // Primer encendido de controlIncidencias: desde hoy cuentan los topes (nada
@@ -8221,8 +8225,8 @@ function kioscoGuardarFoto_(dataUrl, emp, tipo, t, cfg) {
   // Los primeros bytes de todo JPEG (en Apps Script los bytes van de -128 a 127)
   if (!bytes || bytes.length < 500 || (bytes[0] & 255) !== 255 || (bytes[1] & 255) !== 216) return { estado: 'SIN_FOTO' };
   try {
-    // Sin nombre ni DNI en el archivo: solo el código interno de la persona
-    var nombre = t.fecha + ' ' + t.hora.replace(':', '') + ' ' + emp.id + ' ' + tipo + '.jpg';
+    // Nombre de la persona (nunca el DNI) primero: en la carpeta del día, ordenar por nombre junta las fotos de cada una
+    var nombre = nombreParaArchivo_(emp) + ' · ' + t.fecha + ' ' + t.hora.replace(':', '') + ' ' + tipo + ' (' + emp.id + ').jpg';
     var f = kioscoCarpetaDia_(t.fecha).createFile(Utilities.newBlob(bytes, 'image/jpeg', nombre));
     return { estado: 'OK', id: f.getId() };
   } catch (e) {
@@ -8287,6 +8291,11 @@ function kioscoCarpeta_() {
     pr.setProperty('KIOSCO_CARPETA', nueva.getId());
     return nueva;
   } finally { lock.releaseLock(); }
+}
+/* El nombre de la persona para el nombre de un archivo: sin tildes ni signos (ni / ni comillas), hasta 50 letras */
+function nombreParaArchivo_(emp) {
+  var n = sinTildes(String(emp && emp.nombre || '')).replace(/[^A-Za-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 50).trim();
+  return n || 'Sin nombre';
 }
 function kioscoPrivada_(c) { return String(c.getSharingAccess()) === String(DriveApp.Access.PRIVATE); }
 
@@ -8613,8 +8622,8 @@ function evidenciaSubir(p) {
   var archivoId = '';
   try {
     var ext = m[1] === 'image/png' ? 'png' : m[1] === 'image/webp' ? 'webp' : 'jpg';
-    // Sin nombre ni DNI en el archivo: fecha, id del pedido y código interno de la persona
-    var nombre = fechaTexto(x.f.fecha) + ' ' + id + ' ' + emp.id + '.' + ext;
+    // Nombre de la persona (pedido de Sistemas del 2026-12-23, para buscarla en Drive), fecha, id del pedido y su código; nunca el DNI
+    var nombre = nombreParaArchivo_(emp) + ' · ' + fechaTexto(x.f.fecha) + ' ' + id + ' (' + emp.id + ').' + ext;
     archivoId = evidenciaCarpeta_().createFile(Utilities.newBlob(Utilities.base64Decode(m[2]), m[1], nombre)).getId();
   } catch (e) {
     evidenciaAvisoFallo_(cfg, emp, String((e && e.message) || e).slice(0, 160));
