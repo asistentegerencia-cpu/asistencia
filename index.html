@@ -4590,7 +4590,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-23.1';
+const APP_VERSION = '2026-12-23.2';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -14036,7 +14036,7 @@ async function tabControles(b){
         '(o Reparar), porque el servidor la recuerda hasta 15 minutos.</p>'+
       '<div class="frow" style="margin-top:12px"><div><label>Aviso para todos en la app</label>'+
         '<input id="ctl_avisoApp" data-opt="avisoApp" maxlength="140" value="'+esc(v('avisoApp'))+'" placeholder="Ej.: Trabajar desde casa se pide con 48 horas de anticipación">'+
-        ayuda('Una línea pequeña que todos ven bajo su saludo, en la pantalla de marcar. Hasta 140 letras. Vacío: no se muestra nada. Se guarda con «Guardar controles».')+'</div></div>'+
+        ayuda('Una línea pequeña que todos ven bajo su saludo, en la pantalla de marcar. Hasta 140 letras. Vacío: no se muestra nada. Lo puede leer cualquiera que abra la app: nunca pongas datos personales. Se guarda con «Guardar controles».')+'</div></div>'+
       (viejo ? '<div class="alert alert-bad" style="margin:12px 0 0">El servidor tiene la versión '+esc(VERSIONES.servidor)+
                ' y estos controles necesitan la 35. Hasta que se publique, encenderlos puede no hacer nada.</div>' : '')+
       (sinVinculo.length

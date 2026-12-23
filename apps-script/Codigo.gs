@@ -4358,7 +4358,8 @@ function conservarControles(cfg, pares) {
     if (k === 'incidenciasDesde' && (v === undefined || v === null || String(v) === '')) v = previo[k];
     if (k === 'incidenciasDesde' && v) v = "'" + fechaTexto(v);
     // El aviso para todos: una línea, hasta 140 letras
-    if (k === 'avisoApp' && v != null) v = String(v).replace(/\s+/g, ' ').trim().slice(0, 140);
+    // Siempre como texto (apóstrofo): ni fórmula (también un solo «=») ni fecha u hora que la hoja convierta
+    if (k === 'avisoApp' && v != null) { v = String(v).replace(/\s+/g, ' ').trim().slice(0, 140); if (v) v = "'" + v; }
     if (v !== undefined && v !== null && String(v) !== '') { pares.push([k, String(v)]); puestos[k] = String(v); }
   });
   // Primer encendido de controlIncidencias: desde hoy cuentan los topes (nada
@@ -8294,7 +8295,8 @@ function kioscoCarpeta_() {
 }
 /* El nombre de la persona para el nombre de un archivo: sin tildes ni signos (ni / ni comillas), hasta 50 letras */
 function nombreParaArchivo_(emp) {
-  var n = sinTildes(String(emp && emp.nombre || '')).replace(/[^A-Za-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 50).trim();
+  // Sin números largos: si alguien cargó el DNI dentro del nombre en Personal, no llega al archivo
+  var n = sinTildes(String(emp && emp.nombre || '')).replace(/[^A-Za-z0-9 ]+/g, ' ').replace(/\d{5,}/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 50).trim();
   return n || 'Sin nombre';
 }
 function kioscoPrivada_(c) { return String(c.getSharingAccess()) === String(DriveApp.Access.PRIVATE); }
