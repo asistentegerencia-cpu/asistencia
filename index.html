@@ -3312,6 +3312,12 @@ function campoEstado(p, ahoraISO){
   MAR.filter(m=>m.empId===p.empId && m.fecha===p.fecha && m.revision==='POR_REVISAR').forEach(m=>
     String(m.revisionMotivo||'').split(',').forEach(k=>{ const t = CAMPO_REV_TXT[k]; if(t && por.indexOf(t)<0) por.push(t); }));
   if(!campoPideLlegue()){
+    // Lo que quedó por revisar cuando se pedía «Llegué» (antes de pasar a No) se sigue mostrando
+    const viejo = {CAMPO_SIN_LLEGADA:'no marcó «Llegué» en la 1.ª visita', CAMPO_LLEGADA_TARDE:'llegó tarde a la 1.ª visita'};
+    MAR.filter(m=>m.empId===p.empId && m.fecha===p.fecha && m.revision==='POR_REVISAR').forEach(m=>
+      String(m.revisionMotivo||'').split(',').forEach(k=>{ const t = viejo[k]; if(t && por.indexOf(t)<0) por.push(t); }));
+    if(j.salida && !j.entrada) por.push('salida sin entrada');
+    if(j.entrada && !j.salida && p.fecha < (ahoraISO||hoyISO())) por.push('no marcó su salida');
     if(por.length) return {ok:false, txt:'Por revisar: '+por.join('; ')};
     if(j.salida) return {ok:true, txt:'Entrada y salida marcadas'};
     return j.entrada ? {ok:true, txt:'En campo'} : null;
@@ -4601,7 +4607,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-28.1';
+const APP_VERSION = '2026-12-28.2';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -14126,7 +14132,8 @@ async function tabControles(b){
         '<option value=""'+(ctlOn('campoPideLlegue')?'':' selected')+'>No</option>'+
         '<option value="SI"'+(ctlOn('campoPideLlegue')?' selected':'')+'>Sí</option></select>'+
         ayuda('No: ese día marca solo su entrada y su salida; la evidencia de las visitas la guarda su jefatura. '+
-              'Sí: además toca «Llegué» en la primera visita y, si no lo toca, su salida queda por revisar.')+'</div></div>'+
+              'Sí: además toca «Llegué» en la primera visita y, si no lo toca, su salida queda por revisar. '+
+              'Cámbialo fuera del horario de trabajo: el cambio vale para las marcas que vienen, también las de ese mismo día.')+'</div></div>'+
     '</div>'+
 
     '<div class="cfg" style="grid-column:1/-1"><h3>Marcas enviadas tarde'+estado('controlDiferidos')+'</h3>'+
