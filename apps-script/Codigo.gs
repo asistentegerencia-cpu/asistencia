@@ -290,7 +290,8 @@ function enrutar(p) {
     // 32: 'resolver' acepta varios días de una vez (ids). Con un solo id, igual que antes.
     // 35: incidencias con evidencia, etapas 4 a 7 (evidencia, B4/B7, B5 y consola) y aviso de casa en horas.
     // 36: permiso «Día de campo» y «Llegué a la primera visita» (controlCampo, apagado de fábrica).
-    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 37, ultimoCalentar: ultimoCalentar(),
+    // 38: campoPideLlegue (NO de fábrica): el día de campo es solo entrada y salida; SI, como en el 37.
+    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 38, ultimoCalentar: ultimoCalentar(),
                                  hora: ahoraISO().hora, fecha: ahoraISO().fecha };
     case 'arranque':    rol = rolDe(p);
                         return arranque(rol === 'servicio' ? '' : rol, p);
@@ -1008,7 +1009,7 @@ function calentar(p) {
   var purga = null;
   try { purga = evidenciaPurgar_(); } catch (e) { purga = null; }
   if (purga) r.evidencias = purga;
-  // Día de campo (controlCampo): los días ya cerrados sin «Llegué» dejan su entrada por revisar. Apagado, nada.
+  // Día de campo (controlCampo): los días ya cerrados sin «Llegué» dejan su entrada por revisar (solo con campoPideLlegue). Apagado, nada.
   var cierre = null;
   try { cierre = campoCerrarDias_(); } catch (e) { cierre = null; }
   if (cierre) r.campo = cierre;
@@ -2359,7 +2360,7 @@ function resolverPermiso(p) {
         if (String(p.sinCorreo) !== 'true') {
           avisado = avisarAlColaborador(String(datos[i][cEmp]), decision, String(datos[i][cTipo]),
             fechaTexto(datos[i][cFecha]), String(datos[i][cMot] || ''), String(p.comentario || ''),
-            String(p.resueltoPor || 'Administración'), ges ? ges.paraLaPersona : notaCampo_(tipoP, decision));
+            String(p.resueltoPor || 'Administración'), ges ? ges.paraLaPersona : notaCampo_(tipoP, decision, cfgR));
         }
         var resp = { ok: true, id: id, estado: decision, marcajesCreados: creados, avisado: avisado };
         if (ges) resp.aviso = ges.aviso;
@@ -4316,6 +4317,8 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       'gestionFoto',
                       // Día de campo: el interruptor, quiénes lo piden (ids de Personal) y quiénes lo aprueban
                       'controlCampo', 'campoPersonas', 'campoAprobadores',
+                      // Día de campo: pedir «Llegué a la primera visita» (SI); ausente o vacía, NO: solo entrada y salida. Viaja a los celulares
+                      'campoPideLlegue',
                       // Aviso para todos en la pantalla de marcar (texto corto; vacío = sin aviso). Viaja a los celulares
                       'avisoApp'];
 // Las que nombran usuarios o correos: no viajan a los celulares
@@ -4807,7 +4810,10 @@ function listaDeGestion(cfg) {
    la lista de la gestión externa, o quien aprueba permisos). Nadie aprueba lo suyo.
    Aprobado: ese día la entrada se marca desde donde esté, desde una hora antes del inicio
    (sin la regla de sede ni el equipo de recepción) y se guarda la ubicación como siempre.
-   «Llegué a la primera visita» (acción campollegue) guarda la hora del servidor y la
+   «Llegué a la primera visita» (campoPideLlegue = SI; ausente o vacía es NO y el día de campo es
+   solo entrada y salida: la evidencia de las visitas la guarda la jefatura fuera de la app, nada
+   queda por revisar por no tocarlo y un «Llegué» que llegue igual, de una app vieja, se guarda
+   sin dejar nada por revisar). Con SI, la acción campollegue guarda la hora del servidor y la
    ubicación en la PROPIA fila del permiso (campo_llegada, campo_ubic): no es una marca, así
    la tardanza, la jornada, los reportes y el Excel no cambian. Solo desde el celular que
    marcó la entrada de hoy o el vinculado a su nombre (la misma identidad que el marcaje; con
@@ -4818,7 +4824,8 @@ function listaDeGestion(cfg) {
    200 m de la entrada en casa, con la hora del celular a más de 10 min o sin la huella comprobada;
    la entrada sin ubicación (CAMPO_SIN_UBICACION); la salida sin «Llegué» (del celular, del equipo
    de recepción o de un olvido de salida aprobado); la entrada de un día ya cerrado sin «Llegué»
-   (calentar, que n8n llama cada pocos minutos: campo_cierre); y lo marcado fuera de la sede si el
+   (calentar, que n8n llama cada pocos minutos: campo_cierre) (estas, de «Llegué», solo con SI;
+   con NO el cierre igual anota campo_cierre, sin marcar nada); y lo marcado fuera de la sede si el
    día de campo se rechaza o se borra después de aprobado (CAMPO_ANULADO).
    La ubicación de la casa no se juzga y nada de esto bloquea una marca. Todo lo que lee Permisos
    por esto mira antes controlCampo y campoPersonas: nadie más paga esa lectura.
@@ -4901,8 +4908,9 @@ function validarCampo_(emp, fecha, p, hoy) {
   var plan = { inicio: inicio, act: act, actTxt: actTxt, vHora: vHora, vLugar: vLugar, fin: fin };
   return { hora: hora, plan: plan, json: JSON.stringify(plan), texto: '[Día de campo] ' + textoPlanCampo_(hora, plan),
            aviso: 'Si te lo aprueban, ese día marca tu entrada donde empieces, desde las ' + horaGestion(hora) +
-                  ', toca «Llegué» en tu primera visita y marca tu salida donde termines.',
-           efecto: 'Al aprobarlo no se escribe ninguna marca: ese día marca su entrada y su salida desde donde esté y toca «Llegué» en la primera visita.' };
+                  (campoPideLlegue_(cfg) ? ', toca «Llegué» en tu primera visita y marca tu salida donde termines.' : ', y tu salida donde termines.'),
+           efecto: 'Al aprobarlo no se escribe ninguna marca: ese día marca su entrada y su salida desde donde esté' +
+                   (campoPideLlegue_(cfg) ? ' y toca «Llegué» en la primera visita.' : '.') };
 }
 
 /* De quién es el celular con el que lo pidió. Nunca la ubicación del pedido. */
@@ -4937,10 +4945,16 @@ function campoEnPermiso_(o, f) {
 }
 
 /* La nota del correo a la persona cuando se lo aprueban ('' para todo lo demás). */
-function notaCampo_(tipo, decision) {
-  return tipo === 'CAMPO' && decision === 'APROBADO'
-    ? 'Ese día marca tu entrada donde empieces, toca «Llegué» en tu primera visita y marca tu salida donde termines.' : '';
+function notaCampo_(tipo, decision, cfg) {
+  if (tipo !== 'CAMPO' || decision !== 'APROBADO') return '';
+  return campoPideLlegue_(cfg || leerConfig())
+    ? 'Ese día marca tu entrada donde empieces, toca «Llegué» en tu primera visita y marca tu salida donde termines.'
+    : 'Ese día marca tu entrada donde empieces y tu salida donde termines.';
 }
+
+/* ¿Se pide «Llegué a la primera visita»? Solo con campoPideLlegue = SI (como cualquier interruptor: SI, sí, true o 1).
+   Ausente o vacía: NO, el día de campo es solo entrada y salida. */
+function campoPideLlegue_(cfg) { return controlActivo(cfg, 'campoPideLlegue'); }
 
 /* El día de campo aprobado de esa persona y fecha, leído de la hoja (lo recién aprobado vale al instante).
    Solo con el interruptor encendido y para quien está en campoPersonas: nadie más paga esta lectura. */
@@ -4958,8 +4972,9 @@ function campoParaMarcar_(cfg, emp, fecha, hora) {
   return { motivo: '[Día de campo]', id: x.id, inicio: String((x.campo || {}).inicio || '') };
 }
 
-/* ¿Día de campo aprobado sin «Llegué»? (para la salida) */
+/* ¿Día de campo aprobado sin «Llegué»? (para la salida). Sin campoPideLlegue, nunca (y sin leer Permisos). */
 function campoSinLlegada_(cfg, empId, fecha) {
+  if (!campoPideLlegue_(cfg)) return false;
   var x = campoAprobado_(cfg, empId, fecha);
   return !!x && !x.campoLlego;
 }
@@ -5007,6 +5022,7 @@ function campoSalidaEscrita_(cfg, empId, fecha) {
 
 /* Al cerrar el día (desde calentar, que n8n llama cada pocos minutos): el día de campo aprobado de los últimos 7 días,
    ya pasado y sin «Llegué», deja su entrada POR_REVISAR (CAMPO_SIN_LLEGADA). Una vez por permiso (campo_cierre).
+   Sin campoPideLlegue no marca nada, pero cierra igual el día: encender SI después no juzga días ya trabajados sin pedirlo.
    Apagado o sin ninguno pendiente: null, sin leer nada más que la memoria. */
 function campoCerrarDias_() {
   var cfg = leerConfig();
@@ -5020,14 +5036,15 @@ function campoCerrarDias_() {
   if (!lock.tryLock(10000)) return null;
   try {
     asegurarColumnas(HOJA.per, colsCampo('per'));
-    var marcas = filasUltimas(HOJA.mar, COLS.mar, 3000), n = 0;
+    var pide = campoPideLlegue_(cfg);
+    var marcas = pide ? filasUltimas(HOJA.mar, COLS.mar, 3000) : [], n = 0;
     pend.forEach(function (x) {
       var y = permisoPorId_(x.id);
       if (!y || String(y.f.estado) !== 'APROBADO' || String(y.f.campo_llegada || '') || String(y.f.campo_cierre || '')) return;
       var ent = marcas.filter(function (m) {
         return String(m.emp_id) === String(x.empId) && fechaTexto(m.fecha) === x.fecha && String(m.tipo) === 'ENTRADA';
       }).sort(function (a, b) { return aMin(horaTexto(a.hora)) - aMin(horaTexto(b.hora)); })[0];
-      if (ent && campoMarcarRevision_(ent.id, 'CAMPO_SIN_LLEGADA', 'no tocó «Llegué» en la primera visita', 3000)) n++;
+      if (pide && ent && campoMarcarRevision_(ent.id, 'CAMPO_SIN_LLEGADA', 'no tocó «Llegué» en la primera visita', 3000)) n++;
       escribirCeldas_(y, { campo_cierre: "'" + hoy });
     });
     olvidar();
@@ -5041,6 +5058,8 @@ function campoCerrarDias_() {
  * la hora del servidor y la ubicación en la fila del permiso. Repetida (doble toque o reintento),
  * devuelve la ya guardada. Si llegó más de 60 min después de la hora de la visita, la entrada
  * del día queda POR_REVISAR (CAMPO_LLEGADA_TARDE). Apagado: acción desconocida, como antes.
+ * Sin campoPideLlegue (una app vieja en caché todavía muestra el botón): las mismas comprobaciones de identidad y se
+ * guarda, pero no se juzga (ni tarde, ni mismo sitio, ni hora del celular, ni huella sin comprobar).
  */
 function campoLlegue(p) {
   var cfg = leerConfig();
@@ -5092,6 +5111,10 @@ function campoLlegue(p) {
     escribirCeldas_(y, { campo_llegada: "'" + t.hora, campo_hora_cel: horaCel ? "'" + horaCel : '',
       campo_ubic: "'" + lat.toFixed(5) + ',' + lng.toFixed(5) + (prec !== null && isFinite(prec) && prec >= 0 ? ',' + Math.round(prec) : ',') +
                   (u.dist === null ? '' : ',' + u.dist) });
+    if (!campoPideLlegue_(cfg)) {
+      olvidar();
+      return llaveRespuesta(llave, emp, p, { ok: true, llegada: { hora: t.hora, tarde: false }, aviso: 'Llegada registrada a las ' + t.hora + '.' });
+    }
     var tarde = /^\d{2}:\d{2}$/.test(String(plan.vHora || '')) && aMin(t.hora) > aMin(plan.vHora) + CAMPO_TARDE_MIN;
     if (tarde) campoMarcarRevision_(entrada.id, 'CAMPO_LLEGADA_TARDE', 'llegó a la primera visita a las ' + t.hora + ' (era a las ' + plan.vHora + ')');
     // «Llegué» a menos de 200 m de la entrada (la casa misma no se juzga). Con cualquier inicio salvo la primera visita,
