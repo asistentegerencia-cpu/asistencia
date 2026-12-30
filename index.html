@@ -3274,6 +3274,83 @@ const campoPideLlegue = ()=>ctlOn('campoPideLlegue');
 function campoDelDia(empId, fechaISO){
   return (ctlOn('controlCampo') && PERMISOS.find(x=>x.empId===empId && x.tipo==='CAMPO' && x.estado==='APROBADO' && x.fecha===fechaISO)) || null;
 }
+/* Horas del día de campo (campoHoras). Basta un permiso CAMPO aprobado ese día (solo existe si el día de campo estuvo encendido):
+   apagarlo después no cambia los días ya trabajados. Las horas son la suma de lo marcado (cada entrada con su salida) que cae
+   dentro de la ventana: vacía (de fábrica, «Solo su horario») = los tramos de su horario de ese día; SALIDA = desde el inicio de su
+   horario, sin límite al final; MARCA = sin ventana, como antes. El refrigerio, como siempre, sobre lo que queda (el hueco se mide
+   entre los tramos contados). Sin horario, con turno nocturno o con la entrada de la noche anterior: como antes. La marca guardada,
+   la tardanza y la salida anticipada no cambian. Cambiar el selector o el horario recalcula también los días pasados.
+   Mismas reglas que el servidor (campoVentana_ y jornadaResumen en Codigo.gs). */
+const CAMPO_HORAS_OP = [['','Solo su horario'],['SALIDA','Desde su horario, hasta su salida real'],['MARCA','Desde que marca, como antes']];
+function campoHorasModo(){
+  const v = String(CTL.campoHoras == null ? '' : CTL.campoHoras).trim().toUpperCase();
+  return (v==='SALIDA' || v==='MARCA') ? v : '';
+}
+/* La ventana de ese día: {modo, ini, fin, desde, hasta, seg: [[ini, fin], …]} en minutos, o null si no aplica */
+function campoVentana(emp, fechaISO, j){
+  if(!emp || !j || !j.entrada || !campoPermisoDe(emp.id, fechaISO)) return null;
+  const modo = campoHorasModo();
+  if(modo==='MARCA') return null;
+  const h = horarioDe(emp, fechaISO);
+  if(!h || !h.in || !h.out || cruzaMedianoche(h) || minEntrada(j, fechaISO) < 0) return null;
+  const tr = ((h.tramos||[]).filter(t=>t && t.entrada && t.salida).length ? h.tramos.filter(t=>t && t.entrada && t.salida).map(t=>[toMin(t.entrada), toMin(t.salida)])
+            : [[toMin(h.in), toMin(h.out)]]).sort((a, b)=>a[0]-b[0]);
+  const ini = tr[0][0], fin = Math.max.apply(null, tr.map(t=>t[1]));
+  return {modo, ini, fin, desde: min2hhmm(ini), hasta: min2hhmm(fin), seg: modo ? [[ini, Infinity]] : tr};
+}
+/* Lo marcado como intervalos [desde, hasta] (cada entrada con su salida; la última abierta hoy, hasta ahora). abierta: la última
+   abierta, sin fin (solo para decidir qué se muestra). */
+function campoMarcado(j, fechaISO, ahora, abierta){
+  const pares = (j.pares && j.pares.length) ? j.pares : [{entrada: j.entrada, salida: j.salida}];
+  const esHoy = fechaISO === hoyISO(ahora), ya = ahora.getHours()*60 + ahora.getMinutes(), out = [];
+  let enCurso = false;
+  pares.forEach((p, i)=>{
+    if(!p.entrada) return;
+    const a = i===0 ? minEntrada(j, fechaISO) : toMin(p.entrada.hora);
+    if(p.salida){ out.push([a, toMin(p.salida.hora)]); return; }
+    if(i!==pares.length-1) return;
+    if(abierta) out.push([a, Infinity]);
+    else if(esHoy){ out.push([a, ya]); enCurso = true; }
+  });
+  return {out, enCurso};
+}
+/* Las horas contadas: {min, hueco, enCurso, hay, c: los intervalos contados}, o null si no aplica */
+function campoContado(emp, fechaISO, j, ahora, abierta){
+  const v = campoVentana(emp, fechaISO, j);
+  if(!v) return null;
+  const m = campoMarcado(j, fechaISO, ahora, !!abierta), c = [];
+  m.out.forEach(([a, b])=>v.seg.forEach(([x, y])=>{ const i = Math.max(a, x), f = Math.min(b, y); if(f > i) c.push([i, f]); }));
+  c.sort((x, y)=>x[0]-y[0]);
+  let min = 0, hueco = 0, fin = null;
+  c.forEach(([i, f])=>{ if(fin !== null) hueco = Math.max(hueco, i - fin); min += f - i; fin = f; });
+  return {min, hueco, enCurso: m.enCurso, hay: min > 0, c};
+}
+/* A: el día de campo solo se aplica si da MENOS horas que lo marcado (nunca a favor; el umbral del refrigerio podía darle más).
+   Devuelve lo contado con su refrigerio (ref), o null: entonces vale el cálculo de siempre, con lo marcado a la vista. */
+function campoGana(emp, fechaISO, j, ahora){
+  const c = campoContado(emp, fechaISO, j, ahora);
+  if(!c) return null;
+  const t = jornadaTrabajadaBruta({j}, fechaISO, ahora), neto = t.hay ? t.min - refrigerioDe(t.min, t.hueco||0) : 0;
+  c.ref = c.hay ? refrigerioDe(c.min, c.hueco) : 0;
+  return (!c.hay || c.min - c.ref < neto) ? c : null;
+}
+/* La entrada y la salida que muestra el PANEL (Hoy, Reportes y las columnas «contadas» del Excel): {ent, sal} con el inicio del
+   primer tramo contado y el fin del último, solo si recortan y si el día de campo se aplica (campoGana), o null. Nunca a favor: una entrada después del inicio o una salida antes del fin se
+   muestran tal cual. Si nada de lo marcado cae en la ventana, o hoy todavía no empieza su horario: lo marcado. El celular del
+   trabajador muestra siempre lo marcado. */
+function campoMostrar(emp, fechaISO, j, ahora){
+  const v = campoVentana(emp, fechaISO, j);
+  if(!v) return null;
+  ahora = ahora || new Date();
+  if(fechaISO === hoyISO(ahora) && ahora.getHours()*60 + ahora.getMinutes() < v.ini) return null;
+  if(!campoGana(emp, fechaISO, j, ahora)) return null;
+  const c = campoContado(emp, fechaISO, j, ahora, fechaISO === hoyISO(ahora)).c;   // la abierta solo cuenta hoy
+  if(!c.length) return null;
+  const a = c[0][0], z = c[c.length-1][1];
+  const ent = minEntrada(j, fechaISO) < a ? min2hhmm(a) : null;
+  const sal = j.salida && z < toMin(j.salida.hora) ? min2hhmm(z) : null;
+  return (ent || sal) ? {ent, sal} : null;
+}
 /* La misma regla que el servidor (campoParaMarcar_): desde una hora antes del inicio */
 function campoHabilita(empId, fechaISO, hora){
   const x = campoDelDia(empId, fechaISO);
@@ -4160,7 +4237,9 @@ const CLAVES_CTL = ['avisoApp','controlCelulares','controlManuales','controlCasa
   // Día de campo: el interruptor, quiénes lo piden (ids de Personal) y quiénes lo aprueban
   'controlCampo','campoPersonas','campoAprobadores',
   // Día de campo: pedir «Llegué a la primera visita» (SI); ausente o vacía, NO (solo entrada y salida)
-  'campoPideLlegue'];
+  'campoPideLlegue',
+  // Día de campo: cómo se cuentan sus horas (vacía, de fábrica: solo su horario; SALIDA o MARCA)
+  'campoHoras'];
 const EVID_CODIGOS = [['NO_PUDE_MARCAR','No pude marcar mi llegada'],['CASA_EMERGENCIA','Trabajo desde casa por emergencia']];
 const EVID_CODIGOS_DEF = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
 /* «Desde el cuarto…» */
@@ -4607,7 +4686,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-28.2';
+const APP_VERSION = '2026-12-30.1';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -5254,7 +5333,7 @@ function textoReportePersona(r, periodo){
   L.push('Hola '+nom+', revisa que tus marcas del '+ddmm(r.desde)+' al '+ddmm(r.hasta)+' estén correctas:');
   L.push('');
   L.push('_Asistencia '+(r.pa==null?'—':r.pa+'%')+' · Tardanzas '+a.tardanzas+' · Faltas '+a.faltas+' · Sin salida '+r.olvidos+'_');
-  if(a.diasConJornada) L.push('🕒 Horas trabajadas: *'+horasTexto(a.trabajados)+'*'+(a.refrigerio ? ' ('+horasTexto(a.enEmpresa)+' en la empresa − '+horasTexto(a.refrigerio)+' de refrigerio)' : ''));
+  if(a.diasConJornada) L.push('🕒 Horas trabajadas: *'+horasTexto(a.trabajados)+'*'+(a.refrigerio && !a.campoDias ? ' ('+horasTexto(a.enEmpresa)+' en la empresa − '+horasTexto(a.refrigerio)+' de refrigerio)' : ''));
   L.push('');
   r.dias.forEach(x=>L.push((x.mal?'⚠️ ':'▫️ ')+'*'+diaCorto(x.f)+'*  '+x.marcas+(x.obs && x.obs!=='A tiempo' ? '  ('+x.obs+')' : '')));
   L.push('');
@@ -5292,7 +5371,7 @@ function dibujarReportePersona(r, periodo){
   });
   y += 96;
   if(conHoras){
-    txt(corta('Horas trabajadas: '+horasTexto(a.trabajados)+(a.refrigerio ? '  ('+horasTexto(a.enEmpresa)+' en la empresa − '+horasTexto(a.refrigerio)+' de refrigerio)' : ''),
+    txt(corta('Horas trabajadas: '+horasTexto(a.trabajados)+(a.refrigerio && !a.campoDias ? '  ('+horasTexto(a.enEmpresa)+' en la empresa − '+horasTexto(a.refrigerio)+' de refrigerio)' : ''),
               W-P*2, 24, 700), P, y+26, 24, '#101828', 700);
     y += 44;
   }
@@ -5389,7 +5468,7 @@ async function verMisMarcas(emp){
       '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">'+
         stat('Asistencia', r.pa==null?'—':r.pa+'%')+stat('Tardanzas', a.tardanzas)+stat('Faltas', a.faltas)+stat('Sin salida', r.olvidos)+'</div>'+
       (a.diasConJornada ? '<div style="font-size:13px;margin:-4px 0 12px;line-height:1.45">🕒 Horas trabajadas: <b>'+esc(horasTexto(a.trabajados))+'</b>'+
-        (a.refrigerio ? '<br><span style="color:var(--muted);font-size:12px">'+esc(horasTexto(a.enEmpresa))+' en la empresa − '+esc(horasTexto(a.refrigerio))+' de refrigerio</span>' : '')+'</div>' : '')+
+        (a.refrigerio && !a.campoDias ? '<br><span style="color:var(--muted);font-size:12px">'+esc(horasTexto(a.enEmpresa))+' en la empresa − '+esc(horasTexto(a.refrigerio))+' de refrigerio</span>' : '')+'</div>' : '')+
       misIncidencias(emp, per)+
       (r.dias.length ? r.dias.slice().reverse().map(x=>
         '<div style="display:flex;gap:10px;align-items:flex-start;padding:9px 2px;border-top:1px solid var(--line)">'+
@@ -6137,10 +6216,14 @@ function refrigerioDe(bruto, huecoMax){
 }
 
 /* Lo trabajado ese día: el tiempo dentro (bruto) menos el refrigerio. */
-function jornadaTrabajada(d, fechaISO, ahora){
+function jornadaTrabajada(d, fechaISO, ahora, emp){
   const t = jornadaTrabajadaBruta(d, fechaISO, ahora);
   const refrigerio = t.hay ? refrigerioDe(t.min, t.hueco||0) : 0;
-  return {min: t.min - refrigerio, bruto: t.min, refrigerio, enCurso: t.enCurso, hay: t.hay};
+  const r = {min: t.min - refrigerio, bruto: t.min, refrigerio, enCurso: t.enCurso, hay: t.hay};
+  // Día de campo (campoHoras): lo trabajado es lo contado si da menos; bruto (el tiempo en la empresa) sigue siendo lo marcado
+  const c = emp && d && d.j && d.j.entrada ? campoGana(emp, fechaISO, d.j, ahora || new Date()) : null;
+  if(c) return {min: c.min - c.ref, bruto: t.min, refrigerio: c.ref, enCurso: c.enCurso, hay: c.hay, real: {hay: t.hay, enCurso: t.enCurso}, campo: true};
+  return r;
 }
 
 function jornadaTrabajadaBruta(d, fechaISO, ahora){
@@ -6205,8 +6288,10 @@ function acumuladosDe(emp, desde, hasta, ahora){
                      permisoAprobado(emp.id, f, 'SALIDA_OLVIDO'))) a.declaradas++;
       // Solo suma la jornada cerrada: un día sin salida marcada no tiene duración,
       // y estimarla haría que las horas del mes dependieran de quién se olvidó de marcar.
-      const t = jornadaTrabajada(d, f, ahora);
-      if(t.hay && !t.enCurso){ a.trabajados += t.min; a.enEmpresa += t.bruto; a.refrigerio += t.refrigerio; a.diasConJornada++; }
+      const t = jornadaTrabajada(d, f, ahora, emp), re = t.real || t;
+      if(t.hay && !t.enCurso){ a.trabajados += t.min; a.refrigerio += t.refrigerio; a.diasConJornada++; }
+      if(re.hay && !re.enCurso) a.enEmpresa += t.bruto;      // el tiempo en la empresa, siempre lo marcado
+      if(t.campo && re.hay && !re.enCurso) a.campoDias = (a.campoDias||0) + 1;   // con días de campo no se muestra el desglose
       return;
     }
     if(d.clase==='FALTA') a.faltas++;
@@ -10655,8 +10740,9 @@ function tabHoy(b){
   function titulo(t){ return String(t||'').toLowerCase().replace(/(^|\s)\S/g, c=>c.toUpperCase()); }
   function filaHoy(r){
       const j=r.j;
-      const t = jornadaTrabajada(r, f, ahora);
+      const t = jornadaTrabajada(r, f, ahora, r.e);
       const horas = !t.hay ? '—' : min2hhmm(t.min);
+      const cm = campoMostrar(r.e, f, j, ahora);
       const remoto = r.e.modalidad==='REMOTO';
       const iniciales = String(r.e.nombre||'').trim().split(/\s+/).slice(0,2).map(w=>w.charAt(0)).join('');
       // Estado en una sola etiqueta
@@ -10683,7 +10769,7 @@ function tabHoy(b){
           : !remoto && j.entrada && j.entrada.gps && j.entrada.gps!=='dentro' && j.entrada.gps!=='off' ? '<span class="tag tag-warn">S/GPS</span>'
           : j.entrada && j.entrada.sede && j.entrada.sede!=='PRINCIPAL' ? '<span class="tag tag-ok">'+esc(nombreSede(j.entrada.sede))+'</span>' : '')+
         (campoPermisoDe(r.e.id, f) ? (r.permiso && r.permiso.tipo==='CAMPO' ? '' : '<span class="tag tag-info">DÍA DE CAMPO</span>')+campoDiaHtml(campoPermisoDe(r.e.id, f)) : '');
-      const salHora = r.sal.hora!=='—' ? '<b>'+r.sal.hora+'</b>'
+      const salHora = r.sal.hora!=='—' ? (cm && cm.sal ? '<b title="Marcó '+esc(r.sal.hora)+'">'+esc(cm.sal)+'</b>' : '<b>'+r.sal.hora+'</b>')
                     : (r.sal.estado && r.sal.estado!=='EN JORNADA') ? '<span class="tag '+r.sal.cls+'">'+esc(r.sal.estado)+'</span>' : '<b>—</b>';
       const a = r.aus || {};
       const sub = esc(r.e.cargo||'')+' · '+esc(titulo(r.e.area))+
@@ -10696,7 +10782,7 @@ function tabHoy(b){
         '<div class="hwho"><span class="hav">'+esc(iniciales)+'</span><div class="hwt">'+
           '<b>'+esc(titulo(r.e.nombre))+(remoto?' <span class="hrem">🏠 remoto</span>':'')+'</b><small>'+sub+'</small></div></div>'+
         '<div class="htimes">'+
-          '<div class="ht hent'+(j.entrada?'':' vacio')+'"><span class="hl">Entrada</span><b>'+(j.entrada?j.entrada.hora:'—')+'</b>'+
+          '<div class="ht hent'+(j.entrada?'':' vacio')+'"><span class="hl">Entrada</span>'+(cm && cm.ent ? '<b title="Marcó '+esc(j.entrada.hora)+'">'+esc(cm.ent) : '<b>'+(j.entrada?j.entrada.hora:'—'))+'</b>'+
             (j.entrada&&!deApp(j.entrada)?' <span class="tag tag-warn" style="font-size:9px">'+esc(j.entrada.origen)+'</span>':'')+
             '<small>'+(r.hor&&r.hor.in?'debía '+esc(r.hor.in):'')+'</small></div>'+
           '<div class="ht'+(salHora==='<b>—</b>'?' vacio':'')+'"><span class="hl">Salida</span>'+salHora+'<small>'+(r.hor&&r.hor.out?'sale '+esc(r.hor.out):'')+'</small></div>'+
@@ -10820,8 +10906,8 @@ function reporteColaborador(emp, desde, hasta, ahora){
   const hoy = hoyISO(ahora);
   const dias = rangoFechas(desde, hasta).filter(x=>x <= hoy).map(fecha=>{
     const d = estadoDia(emp, fecha, ahora);
-    const t = jornadaTrabajada(d, fecha, ahora);
-    return {fecha, d, min: (t.hay && !t.enCurso) ? t.min : 0, enCurso: t.enCurso, minCurso: t.min};
+    const t = jornadaTrabajada(d, fecha, ahora, emp);
+    return {fecha, d, min: (t.hay && !t.enCurso) ? t.min : 0, enCurso: t.enCurso, minCurso: t.min, cm: campoMostrar(emp, fecha, d.j, ahora)};
   });
 
   const a = acumuladosDe(emp, desde, hasta, ahora);
@@ -10861,8 +10947,8 @@ function reporteColaborador(emp, desde, hasta, ahora){
     return '<tr>'+
       '<td class="num" style="white-space:nowrap">'+esc(nombreGrupo(x.fecha))+'</td>'+
       '<td class="num">'+(d.hor ? esc(d.hor.in+'–'+d.hor.out) : '—')+'</td>'+
-      '<td class="num">'+(j.entrada ? j.entrada.hora : '—')+'</td>'+
-      '<td class="num">'+(j.salida ? j.salida.hora : '—')+'</td>'+
+      '<td class="num">'+(x.cm && x.cm.ent ? '<span title="Marcó '+esc(j.entrada.hora)+'">'+esc(x.cm.ent)+'</span>' : j.entrada ? j.entrada.hora : '—')+'</td>'+
+      '<td class="num">'+(x.cm && x.cm.sal ? '<span title="Marcó '+esc(j.salida.hora)+'">'+esc(x.cm.sal)+'</span>' : j.salida ? j.salida.hora : '—')+'</td>'+
       '<td class="num">'+horas+'</td>'+
       '<td class="num">'+(d.tard ? d.tard+"'" : '—')+'</td>'+
       '<td><span class="tag '+d.cls+'">'+esc(d.etiqueta)+'</span></td>'+
@@ -10896,7 +10982,7 @@ function reporteColaborador(emp, desde, hasta, ahora){
 
   return cabecera +
     '<div class="kpis">'+
-      kpi('Horas trabajadas', a.trabajadoHHMM+(a.refrigerio?'<div style="font-size:11px;font-weight:600;color:var(--muted)">'+
+      kpi('Horas trabajadas', a.trabajadoHHMM+((a.refrigerio && !a.campoDias)?'<div style="font-size:11px;font-weight:600;color:var(--muted)">'+
             a.enEmpresaHHMM+' en la empresa − '+a.refrigerioHHMM+' de refrigerio</div>':''), 'k-ok')+
       kpi('Días con jornada', a.diasConJornada+' / '+a.programados, '')+
       kpi('Tardanzas', a.tardanzas, a.tardanzas?'k-warn':'k-ok')+
@@ -14134,6 +14220,15 @@ async function tabControles(b){
         ayuda('No: ese día marca solo su entrada y su salida; la evidencia de las visitas la guarda su jefatura. '+
               'Sí: además toca «Llegué» en la primera visita y, si no lo toca, su salida queda por revisar. '+
               'Cámbialo fuera del horario de trabajo: el cambio vale para las marcas que vienen, también las de ese mismo día.')+'</div></div>'+
+      '<div class="frow"><div><label>Horas del día de campo</label><select id="ctl_campoHoras" data-opt="campoHoras">'+
+        CAMPO_HORAS_OP.map(([k,t])=>'<option value="'+k+'"'+(campoHorasModo()===k?' selected':'')+'>'+t+'</option>').join('')+'</select>'+
+        '<details style="margin-top:4px"><summary style="cursor:pointer;font-size:13px;font-weight:700;color:var(--navy-dark)" aria-label="Cómo se cuentan las horas">?</summary>'+
+          ayuda('Solo para quien tiene ese día de campo aprobado. Su marca no cambia (hora, ubicación y estado), ni la tardanza ni la salida anticipada: '+
+                'cambian las horas y, en el panel, la entrada y salida que se ven. <b>Solo su horario</b>: si marcó 06:51 y su horario es de 09:00 a 18:00, '+
+                'se ve 09:00 y, si salió 20:10, 18:00. <b>Desde su horario, hasta su salida real</b>: igual, pero la salida y las horas llegan hasta '+
+                'lo marcado. <b>Desde que marca</b>: como antes. Nunca se cuenta a favor: si entró 09:20 o salió 17:30, se ve lo marcado. '+
+                'Su celular y el Excel muestran lo marcado (el Excel suma «Entrada contada» y «Salida contada» al final). '+
+                'Cambiar esta opción o su horario recalcula también los días pasados.')+'</details></div></div>'+
     '</div>'+
 
     '<div class="cfg" style="grid-column:1/-1"><h3>Marcas enviadas tarde'+estado('controlDiferidos')+'</h3>'+
@@ -14300,7 +14395,7 @@ async function tabControles(b){
     // Día de campo: mientras nunca se usó, no viaja (guardar manda lo mismo que la versión anterior)
     if(val.campoAprobadores) val.campoAprobadores = listaUsuariosCtl(val.campoAprobadores).join(',');
     if(val.campoPersonas) val.campoPersonas = String(val.campoPersonas).split(/[,;|\s]+/).filter(Boolean).filter((x,i,a)=>a.indexOf(x)===i).join(',');
-    ['controlCampo','campoPersonas','campoAprobadores','campoPideLlegue'].forEach(k=>{ if(val[k]==='' && CTL[k]==null) delete val[k]; });
+    ['controlCampo','campoPersonas','campoAprobadores','campoPideLlegue','campoHoras'].forEach(k=>{ if(val[k]==='' && CTL[k]==null) delete val[k]; });
     if(val.controlCampo==='true' && !val.campoPersonas) return err('Día de campo: marca al menos una persona que pueda pedirlo.');
     val.llaveModo = llaveNorm(val.llaveModo) === 'apagado' ? '' : llaveNorm(val.llaveModo);
     if(val.llaveModo==='obligatorio' && llaveNorm(CTL.llaveModo)!=='obligatorio' && !confirm(
@@ -16121,6 +16216,7 @@ async function exportar(desde, hasta, nombre){
     if(d.clase==='NO_LABORABLE' && !d.j.entrada) return;
     const sal = salidaDe(e, f, ahora);
     const es  = d.j.salida ? evaluarSalida(e,f,d.j.salida.hora) : null;
+    const cm  = d.j.entrada ? campoMostrar(e, f, d.j, ahora) : null;
     jor.push({
       'Fecha':fechaCorta(f), 'Día':DIAS[new Date(f+'T12:00:00').getDay()],
       'Colaborador':e.nombre, 'DNI':e.dni||'', 'Cargo':e.cargo, 'Área':e.area,
@@ -16133,14 +16229,17 @@ async function exportar(desde, hasta, nombre){
       'Min. tardanza':d.clase==='ASISTIO'?d.tard:'',
       'Min. salida anticipada':es?es.anticipada:'',
       'Permanencia':(d.j.entrada&&d.j.salida)?min2hhmm(toMin(d.j.salida.hora)-minEntrada(d.j, f)):'',
-      'Refrigerio':(()=>{ const t = jornadaTrabajada(d, f, ahora); return t.hay && !t.enCurso ? min2hhmm(t.refrigerio) : ''; })(),
-      'Horas trabajadas':(()=>{ const t = jornadaTrabajada(d, f, ahora); return t.hay && !t.enCurso ? min2hhmm(t.min) : ''; })(),
+      'Refrigerio':(()=>{ const t = jornadaTrabajada(d, f, ahora, e); return t.hay && !t.enCurso ? min2hhmm(t.refrigerio) : ''; })(),
+      'Horas trabajadas':(()=>{ const t = jornadaTrabajada(d, f, ahora, e); return t.hay && !t.enCurso ? min2hhmm(t.min) : ''; })(),
       'Origen entrada':d.j.entrada?(d.j.entrada.origen||'APP'):'',
       'Origen salida':d.j.salida?(d.j.salida.origen||'APP'):'',
       'Justificación':d.aus?tipoAus(d.aus.tipo).nombre:'',
       'Autorizado por':d.aus?(d.aus.autorizadoPor||''):'',
       'Fuera de zona':d.j.entrada?(fueraRelevante(d.j.entrada)?'SÍ':'NO'):'',
-      'Distancia (m)':d.j.entrada&&d.j.entrada.dist!=null?d.j.entrada.dist:''
+      'Distancia (m)':d.j.entrada&&d.j.entrada.dist!=null?d.j.entrada.dist:'',
+      // Día de campo: la entrada y la salida con las que se cuentan las horas; sin recorte, las mismas de arriba
+      'Entrada contada':d.j.entrada?((cm && cm.ent) || d.j.entrada.hora):'',
+      'Salida contada':d.j.salida?((cm && cm.sal) || d.j.salida.hora):(sal.estado==='NO REGISTRADA'?'NO REGISTRADA':'')
     });
   }));
 

@@ -291,7 +291,8 @@ function enrutar(p) {
     // 35: incidencias con evidencia, etapas 4 a 7 (evidencia, B4/B7, B5 y consola) y aviso de casa en horas.
     // 36: permiso «Día de campo» y «Llegué a la primera visita» (controlCampo, apagado de fábrica).
     // 38: campoPideLlegue (NO de fábrica): el día de campo es solo entrada y salida; SI, como en el 37.
-    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 38, ultimoCalentar: ultimoCalentar(),
+    // 39: campoHoras (horas del día de campo; vacía = solo su horario): se guarda y el resumen semanal la aplica.
+    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 39, ultimoCalentar: ultimoCalentar(),
                                  hora: ahoraISO().hora, fecha: ahoraISO().fecha };
     case 'arranque':    rol = rolDe(p);
                         return arranque(rol === 'servicio' ? '' : rol, p);
@@ -4319,6 +4320,9 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       'controlCampo', 'campoPersonas', 'campoAprobadores',
                       // Día de campo: pedir «Llegué a la primera visita» (SI); ausente o vacía, NO: solo entrada y salida. Viaja a los celulares
                       'campoPideLlegue',
+                      // Día de campo: cómo se cuentan sus horas (vacía: solo su horario; SALIDA: hasta su salida real;
+                      // MARCA: desde que marca). Solo la usan el panel y el resumen semanal. Viaja a los celulares
+                      'campoHoras',
                       // Aviso para todos en la pantalla de marcar (texto corto; vacío = sin aviso). Viaja a los celulares
                       'avisoApp'];
 // Las que nombran usuarios o correos: no viajan a los celulares
@@ -6502,7 +6506,12 @@ function resumenSemana(p) {
     return null;
   };
 
-  var jornada = function (emp, f) { return jornadaResumen(emp, f, porDia, cfg, prog); };
+  // Día de campo aprobado ese día: sus horas según campoHoras, como en el panel (no depende de que controlCampo siga encendido)
+  var campoModo = campoHorasModo_(cfg);
+  var jornada = function (emp, f, hor) {
+    var campo = (campoModo !== 'MARCA' && hor && aprob[emp.id + '|' + f + '|CAMPO']) ? { hor: hor, modo: campoModo } : null;
+    return jornadaResumen(emp, f, porDia, cfg, prog, campo);
+  };
 
   var acumular = function (d1, d2) {
     var tot = { programados: 0, asistidos: 0, faltas: 0, justificadas: 0, tardanzas: 0, minutos: 0,
@@ -6514,7 +6523,7 @@ function resumenSemana(p) {
       for (var f = d1; f <= d2; f = diaDespues(f, 1)) {
         var hor = horarioDe(emp, f, cfg, prog);
         if (!hor) continue;                                           // no laborable o feriado
-        var j = jornada(emp, f);
+        var j = jornada(emp, f, hor);
         if (cfg.inicioOperacion && f < fechaTexto(cfg.inicioOperacion) && !j.entrada) continue;
         if (aprob[emp.id + '|' + f + '|DIA'] && !j.entrada) { a.justificadas++; continue; }
         var au = ausDe(emp.id, f);
@@ -6602,7 +6611,7 @@ function resumenSemana(p) {
 /* La jornada de un día, como la arma el panel: la entrada de la noche anterior
    que abre un turno de madrugada es de este día; la de esta noche, del siguiente.
    porDia agrupa los marcajes por 'empId|fecha'. */
-function jornadaResumen(emp, f, porDia, cfg, prog) {
+function jornadaResumen(emp, f, porDia, cfg, prog, campo) {
   var ms = (porDia[emp.id + '|' + f] || []).filter(function (m) {
     return !(m.tipo === 'ENTRADA' && esEntradaNocturna(emp, f, m.hora, cfg, prog));
   }).sort(function (a, b) { return aMin(a.hora) - aMin(b.hora) || a.ts - b.ts; });
@@ -6631,7 +6640,44 @@ function jornadaResumen(emp, f, porDia, cfg, prog) {
     finPrevio = aMin(x.salida.hora);
   });
   var refri = refrigerioDe(min, hueco, cfg);
+  var v = campo ? campoVentana_(campo, pares) : null;
+  if (v) {
+    // Día de campo: lo marcado que cae dentro de la ventana; el hueco, entre los tramos contados. Solo si da menos que lo
+    // marcado (nunca a favor: el umbral del refrigerio podía darle más)
+    var c = [], cm = 0, ch = 0;
+    finPrevio = null;
+    pares.forEach(function (x) {
+      if (!(x.entrada && x.salida)) return;
+      var a = x.ini, b = aMin(x.salida.hora);
+      v.seg.forEach(function (w) { var i = Math.max(a, w[0]), z = Math.min(b, w[1]); if (z > i) c.push([i, z]); });
+    });
+    c.sort(function (x, y) { return x[0] - y[0]; });
+    c.forEach(function (x) { if (finPrevio !== null) ch = Math.max(ch, x[0] - finPrevio); cm += x[1] - x[0]; finPrevio = x[1]; });
+    var cr = refrigerioDe(cm, ch, cfg);
+    if (cm - cr < min - refri) { min = cm; refri = cr; }
+  }
   return { entrada: ent ? ent.entrada : null, salida: ult ? ult.salida : null, min: min - refri, bruto: min, refrigerio: refri };
+}
+
+/* Día de campo (campoHoras), igual que el panel (campoVentana y campoContado en index.html): con un permiso CAMPO aprobado ese
+   día (aunque controlCampo se haya apagado después), las horas son lo marcado que cae dentro de la ventana: vacía (de fábrica,
+   «solo su horario») = los tramos de su horario; SALIDA = desde el inicio de su horario, sin límite final; MARCA = como antes.
+   Sin horario, turno nocturno o entrada de la noche anterior: como antes. Las marcas no se tocan. campo = { hor, modo }. */
+function campoHorasModo_(cfg) {
+  var v = String(cfg && cfg.campoHoras != null ? cfg.campoHoras : '').trim().toUpperCase();
+  return (v === 'SALIDA' || v === 'MARCA') ? v : '';
+}
+function campoVentana_(campo, pares) {
+  var h = campo.hor;
+  if (campo.modo === 'MARCA' || !h || !h.in || !h.out || cruzaMedianoche(h)) return null;
+  var e = null;
+  for (var i = 0; i < pares.length; i++) if (pares[i].entrada) { e = pares[i]; break; }
+  if (!e || e.ini < 0) return null;
+  var tr = (h.tramos || []).filter(function (t) { return t && t.entrada && t.salida; })
+    .map(function (t) { return [aMin(t.entrada), aMin(t.salida)]; });
+  if (!tr.length) tr = [[aMin(h.in), aMin(h.out)]];
+  tr.sort(function (a, b) { return a[0] - b[0]; });
+  return { seg: campo.modo ? [[tr[0][0], Infinity]] : tr };
 }
 
 /* El refrigerio no es trabajo: en una jornada continua de más de
