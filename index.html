@@ -4125,9 +4125,31 @@ function limpiarFueraDeArea(){
   ALERTAS = ALERTAS.filter(a=>ids.has(a.empId));
 }
 
+/* Marca escrita al aprobar un permiso que escribe marcas («Trabajé y no marqué», «No pude marcar mi entrada», «Olvidé marcar
+   mi entrada», «Olvidé marcar mi salida» y la jornada de casa por emergencia): origen PERMISO desde el servidor 39. Las de
+   antes siguen MANUAL o CORREGIDO en la hoja y en lo que manda el servidor: aquí se reconocen por el texto fijo con que empieza
+   su motivo (el mismo criterio del servidor). Se ve «POR PERMISO», con el permiso en el title, y en Reportes → Marcas manuales
+   va aparte de las cargadas a mano. Ninguna regla cambia: donde se preguntaba por MANUAL o CORREGIDO se pregunta por
+   origenAntes, el origen que tenía hasta el 38 (solo cambia el de la nueva, PERMISO: la de antes ya trae el suyo). */
+const RE_NOTA_PERMISO = /^(Jornada declarada y aprobada|Llegada registrada sin poder marcar, aprobada|Salida olvidada, corrección aprobada|Entrada olvidada(?: \(marcó [^)]*\))?, corrección aprobada)(?::| · |$)/;
+// Una MANUAL de antes escrita por la aprobación no tiene cid ni dispositivo; una cargada a mano (panel o API) siempre trae ambos
+const esDePermiso = m=> !!m && (m.origen==='PERMISO' || (((m.origen==='MANUAL' && !m.cid && !m.dispositivo) || m.origen==='CORREGIDO') && RE_NOTA_PERMISO.test(String(m.motivo||''))));
+const origenDe = m=> esDePermiso(m) ? 'PERMISO' : m.origen;                     // como dato (Excel)
+const origenAntes = m=> m.origen!=='PERMISO' ? m.origen : (/^Entrada olvidada \(marcó /.test(String(m.motivo||'')) ? 'CORREGIDO' : 'MANUAL');
+const permisoDeMarca = m=>{ const t = String(m && m.motivo || '');
+  return /^(Jornada declarada y aprobada|Llegada registrada sin poder marcar, aprobada): Trabajo desde casa por emergencia/.test(t) ? 'Trabajar desde casa (emergencia)'
+       : /^Jornada declarada/.test(t) ? 'Trabajé y no marqué' : /^Llegada registrada/.test(t) ? 'No pude marcar mi entrada'
+       : /^Entrada olvidada/.test(t) ? 'Olvidé marcar mi entrada' : /^Salida olvidada/.test(t) ? 'Olvidé marcar mi salida' : ''; };
+// La etiqueta de origen de una marca que no es de la app: la de siempre, salvo la de un permiso
+const etiquetaOrigen = (m, clase)=> '<span class="tag '+(clase||'tag-warn')+'" style="font-size:9px"'+(esDePermiso(m)
+  ? ' title="'+esc('Escrita al aprobar «'+(permisoDeMarca(m)||'un permiso')+'»'+(m.registradoPor ? ', aprobó '+m.registradoPor : ''))+'">POR PERMISO'
+  : '>'+esc(m.origen))+'</span>';
+
 /* La marcó la propia persona en el momento: en la app o en el equipo de recepción */
 const deApp = m=> !m.origen || m.origen==='APP' || m.origen==='KIOSCO';
 const tagKiosco = m=> m.origen==='KIOSCO' ? '<span class="tag tag-neutral" style="font-size:9px">RECEPCIÓN</span>' : '';
+/* Marca que no hizo la persona (cargada a mano, corregida, declarada…): su origen junto a la hora, en entrada y salida */
+const tagOrigen = m=> m && !deApp(m) ? ' '+etiquetaOrigen(m) : '';   // la de un permiso, «POR PERMISO» (como la entrada)
 
 /* ---- Controles de marcas (servidor v27) ----
    Cada control tiene su interruptor en la hoja Config y viene apagado. El panel
@@ -4160,7 +4182,9 @@ const CLAVES_CTL = ['avisoApp','controlCelulares','controlManuales','controlCasa
   // Día de campo: el interruptor, quiénes lo piden (ids de Personal) y quiénes lo aprueban
   'controlCampo','campoPersonas','campoAprobadores',
   // Día de campo: pedir «Llegué a la primera visita» (SI); ausente o vacía, NO (solo entrada y salida)
-  'campoPideLlegue'];
+  'campoPideLlegue',
+  // Punto fijo: la salida también en el equipo (SI); ausente o vacía, NO (servidor 39)
+  'kioscoSalida'];
 const EVID_CODIGOS = [['NO_PUDE_MARCAR','No pude marcar mi llegada'],['CASA_EMERGENCIA','Trabajo desde casa por emergencia']];
 const EVID_CODIGOS_DEF = 'NO_PUDE_MARCAR,CASA_EMERGENCIA';
 /* «Desde el cuarto…» */
@@ -4286,7 +4310,9 @@ const RAZON_REVISION = {
   KIOSCO_DIFERIDO:'Entrada desde su celular, enviada con retraso: le tocaba el equipo de recepción'
 };
 function razonesRevision(m){
-  return String(m.revisionMotivo||'').split(',').filter(Boolean).map(c=>RAZON_REVISION[c] || c);
+  return String(m.revisionMotivo||'').split(',').filter(Boolean).map(c=>
+    c==='KIOSCO_DIFERIDO' && m.tipo==='SALIDA' ? (m.origen==='DECLARADO' ? 'Salida declarada después desde su celular: le tocaba el equipo de recepción'
+                                                : 'Salida desde su celular, enviada con retraso: le tocaba el equipo de recepción') : RAZON_REVISION[c] || c);
 }
 /* Alertas que no son señales de suplantación: avisos de los controles */
 const ALERTAS_INFORMATIVAS = ['CELULAR NUEVO POR APROBAR','CELULAR APROBADO','CELULAR RECHAZADO','CELULAR LIBERADO',
@@ -4304,6 +4330,8 @@ const K_KIO_APP = 'ca_kioapp';
 let KIO_APP = load(K_KIO_APP, null);
 function guardarKioApp(k){
   const s = k && Array.isArray(k.sedes) ? {sedes:k.sedes, libre:!!k.libre, fecha:hoyISO()} : null;
+  // kioscoSalida: se recuerda aquí (solo si está en Sí), porque al abrir sin señal todavía no llegaron los controles
+  if(s && ctlOn('kioscoSalida')) s.salida = true;
   if(!s && !KIO_APP) return;
   KIO_APP = s;
   if(s) save(K_KIO_APP, s); else localStorage.removeItem(K_KIO_APP);
@@ -4312,33 +4340,63 @@ const kioLibreHoy = ()=> !!(KIO_APP && KIO_APP.libre && KIO_APP.fecha === hoyISO
 /* ¿La entrada de esta persona va en el equipo de recepción? La misma regla del servidor
    (kioscoDebe_ y kioscoExento_). No usa debiaEstarEnOficina: esa da por buena una gestión
    externa aprobada aunque su control esté apagado, y el servidor no. */
-function kioscoExige(emp){
+/* salida: la salida de hoy (con kioscoSalida = SI). Además de lo de la entrada, no se exige si la
+   entrada que cierra se marcó con el celular por una excepción que ya terminó (kioscoEntradaExenta_). */
+function kioscoExige(emp, salida){
   if(!KIO_APP || !KIO_APP.sedes.length || kioLibreHoy() || CFG.modoRecepcion || !hayServidor()) return false;
+  if(salida && !kioscoSalidaOn()) return false;
   // El equipo no lo reconocería (sin DNI, repetido o mal escrito): lo dice el servidor en
   // «mios». Mientras no lo haya dicho, se mira el DNI que este celular guardó.
   if(emp.sinKiosco === undefined ? !/^\d{7,9}$/.test(String(emp.dni||'')) : emp.sinKiosco) return false;
-  const hoy = hoyISO(), tramo = segmentoEn(emp.id, hoy, hhmm(), true);
-  if(emp.modalidad !== 'PRESENCIAL' || (tramo && tramo.modalidad === 'REMOTO')) return false;
-  if(permisoAprobado(emp.id, hoy, 'CASA')) return false;
-  if(casaEmergenciaAbre(emp.id, hoy)) return false;
-  if(ctlOn('controlGestion') && permisoAprobado(emp.id, hoy, 'GESTION')) return false;
-  if(campoDelDia(emp.id, hoy)) return false;                    // día de campo aprobado
-  if(AUS.some(a=>a.empId===emp.id && a.tipo==='COMISION' && a.desde<=hoy && a.hasta>=hoy)) return false;
+  if(emp.modalidad !== 'PRESENCIAL' || kioscoExento(emp, hoyISO(), hhmm())) return false;
+  if(salida){
+    const e = entradaQueCierra(emp);
+    if(!e || (e.origen !== 'KIOSCO' && kioscoExento(emp, e.fecha || hoyISO(), e.hora))) return false;
+  }
   const suyas = sedesDe(emp).map(s=>s.id), con = suyas.filter(s=>KIO_APP.sedes.includes(s));
   if(!con.length) return false;
   if(con.length === suyas.length) return true;
   // Va a varias sedes y alguna no tiene equipo: depende de dónde está
   return !!GEO.sede && GEO.estado !== 'pendiente' && con.includes(GEO.sede);
 }
-function avisoKiosco(emp, al){
-  al.insertAdjacentHTML('beforeend', '<div class="alert alert-info" id="kioAviso" style="text-align:left"><b>Tu entrada se marca en el equipo de recepción.</b> '+
-    'Escribe ahí tu DNI y mira a la cámara. Tu salida la puedes marcar ahí o aquí.<br>Si el equipo no funciona, avisa a Administración y luego toca «Volver a comprobar».</div>'+
+/* La entrada que cerraría una salida marcada ahora: la última marca de hoy hasta esta hora (o, si hoy no hay
+   ninguna, la última de ayer), si es una ENTRADA. La misma que mira el servidor (kioscoEntradaExenta_): en una
+   jornada partida es la segunda entrada, no la primera. */
+function entradaQueCierra(emp){
+  const hoy = hoyISO(), ya = toMin(hhmm());
+  const orden = ms=>ms.slice().sort((a,b)=>toMin(a.hora)-toMin(b.hora) || (a.ts||0)-(b.ts||0));
+  let ms = orden(marcajesDe(emp.id, hoy)).filter(m=>toMin(m.hora) <= ya);
+  if(!ms.length) ms = orden(marcajesDe(emp.id, diaISO(hoy, -1)));
+  const u = ms[ms.length-1];
+  return u && u.tipo==='ENTRADA' ? u : null;
+}
+/* ¿La salida también va al equipo? Solo con kioscoSalida = SI (lo dice el servidor 39); ausente o vacía, NO */
+const kioscoSalidaOn = ()=>CTL_LEIDO ? ctlOn('kioscoSalida') : !!(KIO_APP && KIO_APP.salida);
+/* Eximido del equipo a esa fecha y hora: la misma regla que kioscoExento_ del servidor */
+function kioscoExento(emp, f, h){
+  const tramo = segmentoEn(emp.id, f, h, true);
+  if(tramo && tramo.modalidad === 'REMOTO') return true;
+  if(permisoAprobado(emp.id, f, 'CASA')) return true;
+  if(casaEmergenciaAbre(emp.id, f)) return true;
+  if(ctlOn('controlGestion') && permisoAprobado(emp.id, f, 'GESTION')) return true;
+  if(campoDelDia(emp.id, f)) return true;                       // día de campo aprobado
+  return AUS.some(a=>a.empId===emp.id && a.tipo==='COMISION' && a.desde<=f && a.hasta>=f);
+}
+function avisoKiosco(emp, al, salida){
+  al.insertAdjacentHTML('beforeend', '<div class="alert alert-info" id="kioAviso" style="text-align:left">'+(salida
+    ? '<b>Tu salida se marca en el equipo de recepción.</b> Escribe ahí tu DNI y mira a la cámara.'
+    : '<b>Tu entrada se marca en el equipo de recepción.</b> Escribe ahí tu DNI y mira a la cámara. '+(kioscoSalidaOn() ? 'Tu salida también.' : 'Tu salida la puedes marcar ahí o aquí.'))+
+    '<br>Si el equipo no funciona, avisa a Administración y luego toca «Volver a comprobar».</div>'+
     (ctlOn('controlGestion') ? '<div class="alert alert-info" style="text-align:left">¿Estás en una notaría, un banco o un trámite del trabajo? '+
       '<a href="#" id="gesPedir" style="font-weight:700">Pide el permiso «Gestión externa»</a>.</div>' : '')+
+    // Ya se fue sin pasar por el equipo: la salida se pide y la aprueba su jefe o Administración
+    (salida ? '<div class="alert alert-info" style="text-align:left">¿Ya saliste y no puedes volver? '+
+      '<a href="#" id="kioOlvido" style="font-weight:700">Pide «Olvidé marcar mi salida»</a>.</div>' : '')+
     '<button class="btn btn-line" id="kioOtra" style="margin-bottom:14px">Volver a comprobar</button>'+
-    avisoKioSinRed(emp));
-  const x = al.querySelector('#kioOtra'), gp = al.querySelector('#gesPedir'), sr = al.querySelector('#kioSalida');
+    avisoKioSinRed(emp, salida));
+  const x = al.querySelector('#kioOtra'), gp = al.querySelector('#gesPedir'), sr = al.querySelector('#kioSalida'), ol = al.querySelector('#kioOlvido');
   if(gp) gp.onclick = e=>{ e.preventDefault(); solicitarPermiso(emp, 'GESTION'); };
+  if(ol) ol.onclick = e=>{ e.preventDefault(); solicitarPermiso(emp, 'SALIDA_OLVIDO', {fecha:(entradaQueCierra(emp)||{}).fecha || hoyISO()}); };
   // El servidor comprueba que exista la entrada: sin ella, la salida no se registra
   if(sr) sr.onclick = async ()=>{
     if(KIO_MARCANDO) return;
@@ -4349,6 +4407,7 @@ function avisoKiosco(emp, al){
   };
   x.onclick = async ()=>{
     x.disabled = true; x.textContent = 'Comprobando…';
+    KIO_RECHAZO = null;                    // vuelve a ofrecer la salida: decide otra vez el servidor
     let ok = false;
     try{ ok = await sincronizarArranque(); await sincronizarMios(emp, null, null, true); }catch(e){}
     if(!ok) toast('Sin conexión con el servidor: no se pudo comprobar');
@@ -4358,11 +4417,19 @@ function avisoKiosco(emp, al){
 /* Sin señal este celular no sabe que la entrada ya se marcó en recepción, y la salida no
    puede perderse: se deja marcar y va a la cola, como siempre que no hay conexión. */
 let KIO_MARCANDO = false;                   // la ubicación que llega repinta el aviso a media marca
-function avisoKioSinRed(emp){
+/* kioscoSalida: el servidor rechazó la salida de este celular (usa_kiosco) en un caso que el celular no bloquea solo
+   (el tramo de anoche, una llegada por permiso). Hasta «Volver a comprobar» o 10 minutos, la pantalla sigue en «MARCA EN
+   RECEPCIÓN» con su aviso; si no, el siguiente repintado lo borraba. */
+let KIO_RECHAZO = null;
+/* salida (kioscoSalida = SI): la salida va al equipo, pero sin señal tampoco puede perderse: se deja marcar
+   aquí, va a la cola y el servidor la guarda por revisar (KIOSCO_DIFERIDO). */
+function avisoKioSinRed(emp, salida){
   const s = jornadaDe(emp.id, hoyISO()).salida, guardada = s && COLA.some(x=>x.cid===s.cid);
   if(!guardada && (s || (navigator.onLine !== false && MIOS_ULT[emp.id] !== 0))) return '';      // en 0: el último pedido no llegó
   return guardada ? '<div class="alert alert-info" style="text-align:left">Tu salida de las <b>'+esc(s.hora)+'</b> está guardada en este celular y se envía sola cuando vuelva la conexión.</div>'
-    : '<div class="alert alert-warn" style="text-align:left">No hay conexión. Si hoy <b>ya marcaste tu entrada en recepción</b> y te estás yendo, marca tu salida aquí: se envía sola cuando vuelva la señal.'+
+    : '<div class="alert alert-warn" style="text-align:left">'+(salida
+      ? 'No hay conexión. Si el equipo de recepción tampoco puede marcar, marca tu salida aquí: se envía sola cuando vuelva la señal y queda por revisar.'
+      : 'No hay conexión. Si hoy <b>ya marcaste tu entrada en recepción</b> y te estás yendo, marca tu salida aquí: se envía sola cuando vuelva la señal.'+(kioscoSalidaOn() ? ' Queda por revisar.' : ''))+
       '<button class="btn btn-line" id="kioSalida"'+(KIO_MARCANDO?' disabled':'')+' style="margin-top:10px">Marcar mi salida</button></div>';
 }
 /* «MARCA EN RECEPCIÓN» a la vista: la persona marca en el equipo y vuelve a esta misma
@@ -4607,7 +4674,7 @@ function rangoSync(){
    de Codigo.gs que esta app necesita: si el servidor tiene una anterior, alguien
    no pegó el código nuevo o no publicó la «Nueva versión», y las funciones nuevas
    fallan con errores que no dicen por qué. El panel lo avisa en rojo. */
-const APP_VERSION = '2026-12-28.2';
+const APP_VERSION = '2026-12-30.2';
 const SERVIDOR_MINIMO = 12;
 const VERSIONES = {servidor:null, revisado:0};
 
@@ -7243,7 +7310,7 @@ function diagnosticoMarcaje(emp){
       consejo: (m==='otro_dispositivo'||m==='sin_dispositivo') ? 'Tu asistencia está amarrada a otro celular o a otro navegador. Abre la app desde el ícono instalado (no desde un enlace de WhatsApp). Si ya lo hiciste, pide a Administración que libere tu celular.'
              : m==='fuera_zona' ? 'El sistema te ubicó fuera de tu sede. Acércate a la entrada y vuelve a intentar.'
              : m==='sin_ubicacion' ? 'No llegó tu ubicación. Actívala y vuelve a intentar.'
-             : m==='usa_kiosco' ? 'Tu entrada se marca en el equipo de recepción. Si no funciona, avisa a Administración.'
+             : m==='usa_kiosco' ? (ULTIMO_PROBLEMA.tipo==='SALIDA' ? 'Tu salida' : 'Tu entrada')+' se marca en el equipo de recepción. Si no funciona, avisa a Administración.'
              : m==='sin_entrada' ? 'No hay una entrada registrada hoy. Si te olvidaste de marcarla, pide el permiso "Trabajé y no marqué".'
              : 'Escríbele a soporte con este diagnóstico.'});
   }
@@ -8045,13 +8112,17 @@ function pintarBoton(emp){
     al.innerHTML = '<div class="alert alert-warn">Hoy no figura como día laborable en tu turno. Si marcas, quedará registrado como día adicional.</div>';
   }
 
-  // Con el punto fijo encendido, la entrada en oficina va en el equipo de recepción
-  if(!esSalida && kioscoExige(emp)){
+  // Con el punto fijo encendido, la entrada en oficina va en el equipo de recepción; con kioscoSalida,
+  // también la salida de una entrada de hoy. La del tramo de anoche, la del turno que entró ayer o la de una llegada
+  // por permiso no se bloquean aquí: decide el servidor (usa_kiosco solo si el equipo le ofrece la salida).
+  const kioSalida = esSalida && !anoche && !!j.entrada && !(j.entrada.fecha && j.entrada.fecha < hoyISO());
+  const rechazada = esSalida && !!KIO_RECHAZO && KIO_RECHAZO.empId===emp.id && KIO_RECHAZO.fecha===hoyISO() && Date.now() < KIO_RECHAZO.hasta;
+  if(esSalida ? (kioSalida && kioscoExige(emp, true)) || rechazada : kioscoExige(emp)){
     btn.disabled = true; btn.className = 'markbtn mb-wait';
     if(icn) icn.innerHTML = ico('pin');
     lab.textContent = 'MARCA EN RECEPCIÓN';
     hint.textContent = 'Escribe tu DNI en el equipo de la empresa';
-    return avisoKiosco(emp, al);
+    return avisoKiosco(emp, al, esSalida);
   }
 
   if(GEO.estado==='pendiente'){
@@ -8699,9 +8770,10 @@ async function marcar(){
         }
         if(r.motivo==='usa_kiosco'){
           // Este celular no estaba al día: se trae la regla y la pantalla queda explicada
+          if(tipo==='SALIDA') KIO_RECHAZO = {empId: emp.id, fecha: hoyISO(), hasta: Date.now() + 600000};
           await sincronizarArranque().catch(()=>{});
           renderMark();
-          if(!$('#kioAviso')) avisoKiosco(emp, $('#mkAlert'));
+          if(!$('#kioAviso')) avisoKiosco(emp, $('#mkAlert'), tipo==='SALIDA');
           return;
         }
         if(r.motivo==='llave_invalida'){
@@ -10295,7 +10367,7 @@ function anomalias(desde, hasta){
   //    caída del 3 al 7 de octubre, la computadora de administración apareció
   //    "marcando" por siete personas. Esos registros ya se ven aparte, en
   //    «Marcajes cargados a mano», con su motivo y quién los hizo.
-  const regsCel = regs.filter(m=>m.origen!=='MANUAL');
+  const regsCel = regs.filter(m=>origenAntes(m)!=='MANUAL');
   const porDisp = {};
   regsCel.forEach(m=>{
     if(!m.dispositivo) return;
@@ -10357,7 +10429,7 @@ function anomalias(desde, hasta){
   }
 
   // 4) Marcajes cargados a mano: legítimos, pero conviene tenerlos a la vista
-  const manuales = regs.filter(m=>m.origen==='MANUAL');
+  const manuales = regs.filter(m=>origenAntes(m)==='MANUAL');
   if(manuales.length){
     out.push({nivel:'info', tipo:'Marcajes cargados a mano',
       detalle: manuales.length+' registro'+(manuales.length===1?'':'s')+' que no hizo el propio colaborador',
@@ -10680,10 +10752,13 @@ function tabHoy(b){
                : !permisoAprobado(r.e.id, j.entrada.fecha, 'GESTION') || permisoAprobado(r.e.id, j.entrada.fecha, 'CASA') ? '<span class="tag tag-ok">CASA</span>'
                : r.permiso && r.permiso.tipo==='GESTION' ? '' : '<span class="tag tag-ok">GESTIÓN EXTERNA</span>')
           : !remoto && j.entrada && j.entrada.fueraZona ? '<span class="tag tag-bad">FUERA</span>'
+          // El equipo de recepción no lee GPS: su marca es en la sede (con su nombre si no es la principal)
+          : !remoto && j.entrada && j.entrada.origen==='KIOSCO' ? '<span class="tag tag-ok">RECEPCIÓN</span>'+
+            (j.entrada.sede && j.entrada.sede!=='PRINCIPAL' ? '<span class="tag tag-ok">'+esc(nombreSede(j.entrada.sede))+'</span>' : '')
           : !remoto && j.entrada && j.entrada.gps && j.entrada.gps!=='dentro' && j.entrada.gps!=='off' ? '<span class="tag tag-warn">S/GPS</span>'
           : j.entrada && j.entrada.sede && j.entrada.sede!=='PRINCIPAL' ? '<span class="tag tag-ok">'+esc(nombreSede(j.entrada.sede))+'</span>' : '')+
         (campoPermisoDe(r.e.id, f) ? (r.permiso && r.permiso.tipo==='CAMPO' ? '' : '<span class="tag tag-info">DÍA DE CAMPO</span>')+campoDiaHtml(campoPermisoDe(r.e.id, f)) : '');
-      const salHora = r.sal.hora!=='—' ? '<b>'+r.sal.hora+'</b>'
+      const salHora = r.sal.hora!=='—' ? '<b>'+r.sal.hora+'</b>'+tagOrigen(r.sal.reg)
                     : (r.sal.estado && r.sal.estado!=='EN JORNADA') ? '<span class="tag '+r.sal.cls+'">'+esc(r.sal.estado)+'</span>' : '<b>—</b>';
       const a = r.aus || {};
       const sub = esc(r.e.cargo||'')+' · '+esc(titulo(r.e.area))+
@@ -10697,7 +10772,7 @@ function tabHoy(b){
           '<b>'+esc(titulo(r.e.nombre))+(remoto?' <span class="hrem">🏠 remoto</span>':'')+'</b><small>'+sub+'</small></div></div>'+
         '<div class="htimes">'+
           '<div class="ht hent'+(j.entrada?'':' vacio')+'"><span class="hl">Entrada</span><b>'+(j.entrada?j.entrada.hora:'—')+'</b>'+
-            (j.entrada&&!deApp(j.entrada)?' <span class="tag tag-warn" style="font-size:9px">'+esc(j.entrada.origen)+'</span>':'')+
+            (j.entrada&&!deApp(j.entrada)?' '+etiquetaOrigen(j.entrada):'')+
             '<small>'+(r.hor&&r.hor.in?'debía '+esc(r.hor.in):'')+'</small></div>'+
           '<div class="ht'+(salHora==='<b>—</b>'?' vacio':'')+'"><span class="hl">Salida</span>'+salHora+'<small>'+(r.hor&&r.hor.out?'sale '+esc(r.hor.out):'')+'</small></div>'+
           '<div class="ht'+(horas==='—'?' vacio':'')+'"><span class="hl">Horas</span><b>'+horas+'</b><small>'+(t.hay&&t.enCurso?'en curso':'')+'</small></div>'+
@@ -10861,8 +10936,8 @@ function reporteColaborador(emp, desde, hasta, ahora){
     return '<tr>'+
       '<td class="num" style="white-space:nowrap">'+esc(nombreGrupo(x.fecha))+'</td>'+
       '<td class="num">'+(d.hor ? esc(d.hor.in+'–'+d.hor.out) : '—')+'</td>'+
-      '<td class="num">'+(j.entrada ? j.entrada.hora : '—')+'</td>'+
-      '<td class="num">'+(j.salida ? j.salida.hora : '—')+'</td>'+
+      '<td class="num">'+(j.entrada ? j.entrada.hora+tagOrigen(j.entrada) : '—')+'</td>'+
+      '<td class="num">'+(j.salida ? j.salida.hora+tagOrigen(j.salida) : '—')+'</td>'+
       '<td class="num">'+horas+'</td>'+
       '<td class="num">'+(d.tard ? d.tard+"'" : '—')+'</td>'+
       '<td><span class="tag '+d.cls+'">'+esc(d.etiqueta)+'</span></td>'+
@@ -11380,7 +11455,7 @@ function situacionDe(m){
   }
   if(m.origen==='KIOSCO') partes.push(tagKiosco(m)+(m.motivo?' '+esc(m.motivo):'')+' '+botonFotoKiosco(m));
   else if(!deApp(m))
-    partes.push('<span class="tag tag-warn" style="font-size:9px">'+esc(m.origen)+'</span>'+(m.motivo?' '+esc(m.motivo):'')+(m.foto ? ' '+botonFotoKiosco(m) : ''));
+    partes.push(etiquetaOrigen(m)+(m.motivo?' '+esc(m.motivo):'')+(m.foto ? ' '+botonFotoKiosco(m) : ''));
   // v27: el servidor la dejó por revisar (llegó tarde, celular sin aprobar, motivo fuera de lista)
   if(m.revision==='POR_REVISAR')
     partes.push('<span class="tag tag-bad" style="font-size:9px">POR REVISAR</span> '+esc(razonesRevision(m).join('; ')));
@@ -13068,7 +13143,7 @@ function corregirMarcajes(empId, fecha){
           '<div><span class="tag '+(x.tipo==='ENTRADA'?'tag-ok':'tag-warn')+'">'+esc(x.tipo)+'</span> '+
             '<b style="font-variant-numeric:tabular-nums">'+esc(x.hora)+'</b>'+
             (x.pendiente?' <span class="tag tag-warn" style="font-size:9px">SIN ENVIAR</span>':'')+
-            '<small>'+esc(x.estado||'—')+' · '+esc(x.origen||'APP')+'</small></div>'+
+            '<small>'+esc(x.estado||'—')+' · '+esc(esDePermiso(x) ? 'POR PERMISO' : x.origen||'APP')+'</small></div>'+
           '<button class="btn btn-sm btn-line" data-q="'+i+'" style="color:var(--danger);border-color:var(--danger)">Borrar</button>'+
         '</div>').join('')+'</div>'
         : '<div class="empty">Esta persona no tiene marcajes ese día.</div>')+
@@ -13502,7 +13577,7 @@ async function pintarPorRevisar(cont, recargar){
               (llegada && !isNaN(llegada.getTime()) ? '<div style="font-size:11px;color:var(--muted)">llegó '+
                 (hoyISO(llegada)===m.fecha ? 'a las '+hhmm(llegada) : 'el '+fechaCorta(hoyISO(llegada))+' '+hhmm(llegada))+'</div>' : '')+'</td>'+
             '<td data-l="Tipo"><span class="tag '+(m.tipo==='ENTRADA'?'tag-ok':'tag-warn')+'">'+esc(m.tipo)+'</span>'+
-              (deApp(m) ? (m.origen==='KIOSCO' ? ' '+tagKiosco(m) : '') : ' <span class="tag tag-neutral" style="font-size:9px">'+esc(m.origen)+'</span>')+'</td>'+
+              (deApp(m) ? (m.origen==='KIOSCO' ? ' '+tagKiosco(m) : '') : ' '+etiquetaOrigen(m, 'tag-neutral'))+'</td>'+
             '<td class="tc-wide" data-l="Por qué" style="white-space:normal;min-width:220px">'+
               razonesRevision(m).map(t=>'<div>'+esc(t)+'</div>').join('')+
               (!deApp(m) && m.motivo ? '<div style="font-size:12px;color:var(--muted)">Motivo: '+esc(String(m.motivo).split(' · ').filter(x=>!/^Por revisar:/.test(x)).join(' · '))+'</div>' : '')+
@@ -13653,6 +13728,13 @@ function quienCargo(m){
   return m.registradoPor || '';
 }
 
+/* El resumen por autor del servidor, con cuántas de las suyas escribió al aprobar un permiso (39: van aparte) */
+function conPermisos(r){
+  const de = {};
+  (r.marcajes||[]).filter(esDePermiso).forEach(m=>{ const k = m.autorUsuario || m.registradoPor || '(sin autor)'; de[k] = (de[k]||0) + 1; });
+  return (r.porAutor||[]).map(a=>Object.assign({}, a, {permisos: Math.min(a.total, de[a.autor]||0)}));
+}
+
 function senalesManual(m){
   return (m.autorregistro ? '<span class="tag tag-bad" style="font-size:9px">SE LA CARGÓ A SÍ MISMO</span> ' : '')+
     (m.sinAutor ? '<span class="tag tag-warn" style="font-size:9px">SIN AUTOR</span> ' : '')+
@@ -13670,44 +13752,51 @@ async function pintarManuales(cont, desde, hasta, empId){
   if(!cont.isConnected) return;
   const ms = (r.marcajes||[]).filter(m=>!empId || m.empId===empId)
     .sort((a,b)=>(b.fecha+' '+b.hora).localeCompare(a.fecha+' '+a.hora));
-  const cargadas = ms.filter(m=>!deApp(m));
-  const n = {total:cargadas.length, auto:ms.filter(m=>m.autorregistro).length, sin:ms.filter(m=>m.sinAutor).length,
+  // 39: las escritas al aprobar un permiso van aparte (antes contaban como cargadas a mano por quien aprobó)
+  const porPermiso = ms.filter(esDePermiso), aMano = ms.filter(m=>!esDePermiso(m));
+  const cargadas = aMano.filter(m=>!deApp(m));
+  const n = {total:cargadas.length, permiso:porPermiso.length, auto:ms.filter(m=>m.autorregistro).length, sin:ms.filter(m=>m.sinAutor).length,
              casa:ms.filter(m=>m.homeOffice).length, rev:ms.filter(m=>m.revision==='POR_REVISAR').length};
-  const porAutor = (r.porAutor||[]).slice().sort((a,b)=>b.total-a.total);
+  const porAutor = conPermisos(r).sort((a,b)=>b.total-a.total);
   const borradas = r.borradas || [];
   const MAX = 300;
+  const tabla = (lista, quien, vacio)=> lista.length
+    ? '<div class="tblwrap"><div class="tblscroll"><table class="tcards"><thead><tr><th>Colaborador</th><th>Día</th><th>Hora</th><th>Tipo</th><th>'+(quien==='Aprobó'?'Permiso':'Origen')+'</th><th>Motivo</th><th>'+quien+'</th><th>Señales</th></tr></thead><tbody>'+
+      lista.slice(0, MAX).map(m=>'<tr>'+
+        '<td class="name">'+esc(nombrePropio(m.nombre))+'</td>'+
+        '<td class="num" data-l="Día">'+esc(fechaCorta(m.fecha))+'</td>'+
+        '<td class="num" data-l="Hora">'+esc(m.hora)+'</td>'+
+        '<td data-l="Tipo">'+esc(m.tipo)+'</td>'+
+        (quien==='Aprobó' ? '<td data-l="Permiso">'+etiquetaOrigen(m)+' '+esc(permisoDeMarca(m))+'</td>'
+                          : '<td data-l="Origen">'+etiquetaOrigen(m)+'</td>')+
+        '<td class="tc-wide" data-l="Motivo" style="white-space:normal;min-width:180px">'+esc(m.motivo||'')+'</td>'+
+        '<td class="tc-wide" data-l="'+quien+'" style="white-space:normal">'+(quienCargo(m) ? esc(quienCargo(m)) : '<span style="color:var(--muted)">sin dato</span>')+'</td>'+
+        '<td class="tc-wide" data-l="Señales" style="white-space:normal">'+(senalesManual(m) || '<span style="color:var(--muted)">ninguna</span>')+'</td>'+
+      '</tr>').join('')+'</tbody></table></div></div>'+
+      (lista.length > MAX ? '<p style="font-size:12.5px;color:var(--muted)">Se muestran las '+MAX+' más recientes de '+lista.length+'. El Excel las trae todas.</p>' : '')
+    : '<div class="tblwrap"><div class="empty">'+vacio+'</div></div>';
   cont.innerHTML =
     '<p class="hint" style="margin:0 0 12px">Las marcas que no hizo la persona en el momento (manuales, corregidas, declaradas) y las que quedaron por revisar, '+
-      'con quién las cargó. Sirve también para mirar lo de antes de este control. Se descarga con <b>Descargar Excel</b>.</p>'+
+      'con quién las cargó. Las que escribió la aprobación de un permiso van aparte, con quién lo aprobó. Se descarga con <b>Descargar Excel</b>.</p>'+
     '<div class="alert '+(n.auto||n.sin||n.casa ? 'alert-warn' : 'alert-ok')+'" style="margin-bottom:16px;text-align:left">'+
       '<b>'+n.total+' marca'+(n.total===1?'':'s')+' cargada'+(n.total===1?'':'s')+' a mano</b> en el periodo'+
+      ' · <b>'+n.permiso+'</b> escrita'+(n.permiso===1?'':'s')+' por permiso aprobado'+
       (n.auto ? ' · <b>'+n.auto+'</b> se la'+(n.auto===1?'':'s')+' cargó la misma persona' : '')+
       (n.sin ? ' · <b>'+n.sin+'</b> sin autor' : '')+
       (n.casa ? ' · <b>'+n.casa+'</b> hablan de trabajo desde casa' : '')+
       (n.rev ? ' · <b>'+n.rev+'</b> por revisar' : '')+
       (borradas.length ? ' · <b>'+borradas.length+'</b> borrado'+(borradas.length===1?'':'s')+' con rastro' : '')+'.</div>'+
     (porAutor.length
-      ? '<h3 style="margin:0 0 8px;font-size:15px">Quién las cargó</h3>'+
-        '<div class="tblwrap" style="margin-bottom:22px"><div class="tblscroll"><table><thead><tr><th>Cargó</th><th>Marcas</th><th>A sí mismo</th><th>Hablan de casa</th></tr></thead><tbody>'+
-        porAutor.map(a=>'<tr><td class="name">'+esc(a.autor)+'</td><td class="num">'+a.total+'</td>'+
+      ? '<h3 style="margin:0 0 8px;font-size:15px">Quién las cargó o aprobó</h3>'+
+        '<div class="tblwrap" style="margin-bottom:22px"><div class="tblscroll"><table><thead><tr><th>Quién</th><th>A mano</th><th>Por permiso aprobado</th><th>A sí mismo</th><th>Hablan de casa</th></tr></thead><tbody>'+
+        porAutor.map(a=>'<tr><td class="name">'+esc(a.autor)+'</td><td class="num">'+(a.total-a.permisos)+'</td><td class="num">'+a.permisos+'</td>'+
           '<td class="num">'+(a.autorregistros ? '<span class="tag tag-bad">'+a.autorregistros+'</span>' : '0')+'</td>'+
           '<td class="num">'+(a.homeOffice ? '<span class="tag tag-warn">'+a.homeOffice+'</span>' : '0')+'</td></tr>').join('')+
         '</tbody></table></div></div>' : '')+
-    '<h3 style="margin:0 0 8px;font-size:15px">Marcas</h3>'+
-    (ms.length
-      ? '<div class="tblwrap"><div class="tblscroll"><table class="tcards"><thead><tr><th>Colaborador</th><th>Día</th><th>Hora</th><th>Tipo</th><th>Origen</th><th>Motivo</th><th>Cargó</th><th>Señales</th></tr></thead><tbody>'+
-        ms.slice(0, MAX).map(m=>'<tr>'+
-          '<td class="name">'+esc(nombrePropio(m.nombre))+'</td>'+
-          '<td class="num" data-l="Día">'+esc(fechaCorta(m.fecha))+'</td>'+
-          '<td class="num" data-l="Hora">'+esc(m.hora)+'</td>'+
-          '<td data-l="Tipo">'+esc(m.tipo)+'</td>'+
-          '<td data-l="Origen"><span class="tag tag-warn" style="font-size:9px">'+esc(m.origen)+'</span></td>'+
-          '<td class="tc-wide" data-l="Motivo" style="white-space:normal;min-width:180px">'+esc(m.motivo||'')+'</td>'+
-          '<td class="tc-wide" data-l="Cargó" style="white-space:normal">'+(quienCargo(m) ? esc(quienCargo(m)) : '<span style="color:var(--muted)">sin dato</span>')+'</td>'+
-          '<td class="tc-wide" data-l="Señales" style="white-space:normal">'+(senalesManual(m) || '<span style="color:var(--muted)">ninguna</span>')+'</td>'+
-        '</tr>').join('')+'</tbody></table></div></div>'+
-        (ms.length > MAX ? '<p style="font-size:12.5px;color:var(--muted)">Se muestran las '+MAX+' más recientes de '+ms.length+'. El Excel las trae todas.</p>' : '')
-      : '<div class="tblwrap"><div class="empty">No hay marcas manuales en el periodo.</div></div>')+
+    '<h3 style="margin:0 0 8px;font-size:15px">Cargadas a mano'+(aMano.some(deApp) ? ' y por revisar' : '')+'</h3>'+
+    tabla(aMano, 'Cargó', 'No hay marcas manuales en el periodo.')+
+    '<h3 style="margin:22px 0 8px;font-size:15px">Escritas por permiso aprobado</h3>'+
+    tabla(porPermiso, 'Aprobó', 'No hay marcas escritas por permiso aprobado en el periodo.')+
     (borradas.length
       ? '<h3 style="margin:22px 0 8px;font-size:15px">Marcas borradas</h3>'+
         '<div class="tblwrap"><div class="tblscroll"><table><thead><tr><th>Día</th><th>Hora</th><th>Qué se borró</th></tr></thead><tbody>'+
@@ -13725,12 +13814,12 @@ async function exportarManuales(desde, hasta, empId){
   const si = v=>v ? 'SÍ' : '';
   const marcas = ms.map(m=>({
     'Fecha':fechaCorta(m.fecha), 'Hora':m.hora, 'Tipo':m.tipo, 'Colaborador':m.nombre, 'Área':m.area||'',
-    'Origen':m.origen, 'Motivo':m.motivo||'', 'Código de motivo':m.motivoCodigo||'',
+    'Origen':origenDe(m), 'Permiso aprobado':esDePermiso(m) ? permisoDeMarca(m) : '', 'Motivo':m.motivo||'', 'Código de motivo':m.motivoCodigo||'',
     'Cargó (nombre)':m.registradoPor||'', 'Cargó (usuario)':m.autorUsuario||'',
     'Se la cargó a sí mismo':si(m.autorregistro), 'Sin autor':si(m.sinAutor), 'Habla de casa':si(m.homeOffice),
     'Revisión':m.revision||'', 'Por qué quedó por revisar':razonesRevision(m).join('; ')
   }));
-  const autores = (r.porAutor||[]).map(a=>({'Cargó':a.autor, 'Marcas':a.total, 'A sí mismo':a.autorregistros, 'Hablan de casa':a.homeOffice}));
+  const autores = conPermisos(r).map(a=>({'Cargó o aprobó':a.autor, 'A mano':a.total-a.permisos, 'Por permiso aprobado':a.permisos, 'A sí mismo':a.autorregistros, 'Hablan de casa':a.homeOffice}));
   const borradas = (r.borradas||[]).map(a=>({'Fecha':fechaCorta(a.fecha), 'Hora':a.hora, 'Qué se borró':a.detalle}));
   const nombre = 'Marcas_manuales_'+desde+'_a_'+hasta;
   if(!marcas.length && !borradas.length){ toast('No hay marcas manuales en el rango'); return; }
@@ -13755,9 +13844,17 @@ const KIO_LISTA = {datos:null};
 function seccionKiosco(estado, sw){
   return '<div class="cfg" style="grid-column:1/-1"><h3>Punto fijo de recepción'+estado+'</h3>'+
     '<p class="hint">Un equipo de la empresa en la entrada: la persona escribe su DNI, se toma una foto y marca. Encendido, y con un equipo activo, '+
-      'el personal presencial de esa sede <b>ya no marca su entrada desde el celular</b>. Siguen con el celular las salidas, el trabajo remoto, '+
+      'el personal presencial de esa sede <b>ya no marca su entrada '+(ctlOn('kioscoSalida') ? 'ni su salida ' : '')+'desde el celular</b>. Siguen con el celular '+(ctlOn('kioscoSalida') ? '' : 'las salidas, ')+'el trabajo remoto, '+
       '«Trabajar desde casa» aprobado, la «Gestión externa» aprobada (si ese control está encendido), las comisiones de servicio y las sedes sin equipo. La foto la ve solo Administración y se borra a los 90 días.</p>'+
     sw('controlKiosco')+
+    '<div class="frow"><div><label for="ctl_kioscoSalida">Salida también en recepción</label><select id="ctl_kioscoSalida" data-opt="kioscoSalida">'+
+      '<option value=""'+(ctlOn('kioscoSalida')?'':' selected')+'>No</option>'+
+      '<option value="SI"'+(ctlOn('kioscoSalida')?' selected':'')+'>Sí</option></select>'+
+      '<details style="margin-top:4px"><summary style="cursor:pointer;font-size:13px;font-weight:700;color:var(--navy-dark)" aria-label="Qué cambia con la salida en recepción">?</summary>'+
+        '<p class="hint" style="margin:6px 0 0">No: la salida se marca en el equipo o desde el celular. '+
+        'Sí: la salida también va al equipo, con las mismas excepciones de la entrada (remoto, tramo desde casa, «Trabajar desde casa», gestión externa, día de campo, comisión, sedes sin equipo) '+
+        'y el botón «permitir celulares hoy». Quien entró con el celular por una de esas excepciones sale con el celular aunque ya haya terminado. '+
+        'Una salida guardada sin señal llega igual y queda por revisar. Quien se fue sin pasar por el equipo pide «Olvidé marcar mi salida».</p></details></div></div>'+
     '<div id="kioCaja"><p style="color:var(--muted);font-size:13px">Cargando los equipos…</p></div></div>';
 }
 async function pintarKioscos(b){
@@ -13788,7 +13885,7 @@ async function pintarKioscos(b){
       '</tbody></table></div></div>' : '<p style="font-size:13px;color:var(--muted)">Todavía no hay ningún equipo. Puedes dejarlo listo antes de encender el control.</p>')+
     '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button class="btn btn-sm" id="kioAlta">+ Agregar equipo</button>'+
       (ctlOn('controlKiosco') ? botonEmergenciaKiosco(!!r.libre) : '')+'</div>'+
-    (r.libre ? '<div class="alert alert-warn" style="text-align:left;margin:12px 0 0"><b>Hoy se permite marcar la entrada desde el celular.</b> Lo permitió '+esc(r.libre.por)+
+    (r.libre ? '<div class="alert alert-warn" style="text-align:left;margin:12px 0 0"><b>Hoy se permite '+(ctlOn('kioscoSalida') ? 'marcar la entrada y la salida' : 'marcar la entrada')+' desde el celular.</b> Lo permitió '+esc(r.libre.por)+
       ' a las '+esc(r.libre.hora)+': '+esc(r.libre.motivo)+'. Vence solo al terminar el día.</div>' : '')+
     '<p style="font-size:12.5px;color:var(--muted);margin:12px 0 0;line-height:1.55">'+
       (r.disparador ? 'Borrado automático de fotos a los '+esc(r.dias)+' días: activo'+(r.purga ? ' (última revisión: '+esc(fechaCorta(r.purga.el.slice(0,10)))+' '+esc(r.purga.el.slice(11))+')' : '')+'.'
@@ -13842,7 +13939,7 @@ function tiraKiosco(){
   const libre = kioLibreHoy(), hay = KIO_APP.sedes.length;
   return '<div class="alert '+(libre || !hay ? 'alert-warn' : 'alert-info')+'" id="tiraKio" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;text-align:left">'+
     '<span style="flex:1 1 240px">'+(!hay ? 'El punto fijo está encendido pero no hay ningún equipo activo: todos marcan con su celular.'
-      : libre ? 'Hoy se permite marcar la entrada desde el celular.' : 'Las entradas se marcan en el equipo de recepción.')+'</span>'+
+      : libre ? 'Hoy se permite '+(ctlOn('kioscoSalida') ? 'marcar la entrada y la salida' : 'marcar la entrada')+' desde el celular.' : ctlOn('kioscoSalida') ? 'Las entradas y salidas se marcan en el equipo de recepción.' : 'Las entradas se marcan en el equipo de recepción.')+'</span>'+
     (hay ? botonEmergenciaKiosco(libre) : '')+'</div>';
 }
 function emergenciaKiosco(permitir, boton){
@@ -13854,17 +13951,17 @@ function emergenciaKiosco(permitir, boton){
     if(!r || !r.ok) return rechazo(r, 'No se cambió nada.');
     if(m) m.remove();
     if(KIO_APP) guardarKioApp({sedes:KIO_APP.sedes, libre:!!r.libre});
-    toast(permitir ? 'Listo: hoy se puede marcar la entrada desde el celular' : 'La entrada vuelve al equipo de recepción', 5000);
+    toast(permitir ? 'Listo: hoy se puede '+(ctlOn('kioscoSalida') ? 'marcar la entrada y la salida' : 'marcar la entrada')+' desde el celular' : ctlOn('kioscoSalida') ? 'La entrada y la salida vuelven al equipo de recepción' : 'La entrada vuelve al equipo de recepción', 5000);
     const caja = $('#kioCaja');
     if(caja) pintarKioscos(caja.closest('.apanel') || document); else repintar();
   }, {clave:'kiosco'});
   if(!permitir){
-    if(!confirm('Desde ahora la entrada en oficina se marca otra vez solo en el equipo de recepción.\n\nLo que ya se marcó desde el celular hoy sigue valiendo. ¿Continuar?')) return;
+    if(!confirm('Desde ahora '+(ctlOn('kioscoSalida') ? 'la entrada y la salida en oficina se marcan' : 'la entrada en oficina se marca')+' otra vez solo en el equipo de recepción.\n\nLo que ya se marcó desde el celular hoy sigue valiendo. ¿Continuar?')) return;
     return enviar(boton, '');
   }
   m = document.createElement('div'); m.className = 'modal';
   m.innerHTML = '<div class="box"><h2>Permitir celulares hoy</h2>'+
-    '<p style="font-size:14.5px;line-height:1.55;margin:0 0 14px">Todos podrán marcar su entrada desde su celular <b>solo por hoy</b>, con la ubicación de siempre. '+
+    '<p style="font-size:14.5px;line-height:1.55;margin:0 0 14px">Todos podrán marcar su entrada'+(ctlOn('kioscoSalida') ? ' y su salida' : '')+' desde su celular <b>solo por hoy</b>, con la ubicación de siempre. '+
     'Queda registrado que lo permitiste tú y se avisa por correo. Quien tenga la app abierta debe tocar «Volver a comprobar».</p>'+
     '<div class="field"><label for="keM">¿Qué pasó con el equipo?</label><input class="input" id="keM" maxlength="200" placeholder="No hay internet en recepción"></div>'+
     '<div id="keErr"></div><button class="btn" id="keOk">Permitir celulares hoy</button><button class="btn btn-line" id="keX" style="margin-top:10px">Cancelar</button></div>';
@@ -14300,7 +14397,7 @@ async function tabControles(b){
     // Día de campo: mientras nunca se usó, no viaja (guardar manda lo mismo que la versión anterior)
     if(val.campoAprobadores) val.campoAprobadores = listaUsuariosCtl(val.campoAprobadores).join(',');
     if(val.campoPersonas) val.campoPersonas = String(val.campoPersonas).split(/[,;|\s]+/).filter(Boolean).filter((x,i,a)=>a.indexOf(x)===i).join(',');
-    ['controlCampo','campoPersonas','campoAprobadores','campoPideLlegue'].forEach(k=>{ if(val[k]==='' && CTL[k]==null) delete val[k]; });
+    ['controlCampo','campoPersonas','campoAprobadores','campoPideLlegue','kioscoSalida'].forEach(k=>{ if(val[k]==='' && CTL[k]==null) delete val[k]; });
     if(val.controlCampo==='true' && !val.campoPersonas) return err('Día de campo: marca al menos una persona que pueda pedirlo.');
     val.llaveModo = llaveNorm(val.llaveModo) === 'apagado' ? '' : llaveNorm(val.llaveModo);
     if(val.llaveModo==='obligatorio' && llaveNorm(CTL.llaveModo)!=='obligatorio' && !confirm(
@@ -16135,8 +16232,8 @@ async function exportar(desde, hasta, nombre){
       'Permanencia':(d.j.entrada&&d.j.salida)?min2hhmm(toMin(d.j.salida.hora)-minEntrada(d.j, f)):'',
       'Refrigerio':(()=>{ const t = jornadaTrabajada(d, f, ahora); return t.hay && !t.enCurso ? min2hhmm(t.refrigerio) : ''; })(),
       'Horas trabajadas':(()=>{ const t = jornadaTrabajada(d, f, ahora); return t.hay && !t.enCurso ? min2hhmm(t.min) : ''; })(),
-      'Origen entrada':d.j.entrada?(d.j.entrada.origen||'APP'):'',
-      'Origen salida':d.j.salida?(d.j.salida.origen||'APP'):'',
+      'Origen entrada':d.j.entrada?(origenDe(d.j.entrada)||'APP'):'',
+      'Origen salida':d.j.salida?(origenDe(d.j.salida)||'APP'):'',
       'Justificación':d.aus?tipoAus(d.aus.tipo).nombre:'',
       'Autorizado por':d.aus?(d.aus.autorizadoPor||''):'',
       'Fuera de zona':d.j.entrada?(fueraRelevante(d.j.entrada)?'SÍ':'NO'):'',
@@ -16148,11 +16245,12 @@ async function exportar(desde, hasta, nombre){
   const raw = MAR.filter(m=>m.fecha>=desde && m.fecha<=hasta).sort((a,b)=>a.ts-b.ts).map(m=>({
     'Fecha':fechaCorta(m.fecha), 'Hora':m.hora, 'Colaborador':m.nombre, 'DNI':m.dni||'', 'Área':m.area,
     'Tipo':m.tipo,
-    'Origen':m.origen||'APP', 'Dato de prueba':m.demo?'SÍ':'NO',
+    'Origen':origenDe(m)||'APP', 'Dato de prueba':m.demo?'SÍ':'NO',
     'Motivo':m.motivo||'', 'Registrado por':m.registradoPor||'',
     'Estado':m.estado, 'Min. tardanza':m.tardanza||0, 'Min. anticipada':m.anticipada||0,
     'Latitud':m.lat==null?'':m.lat, 'Longitud':m.lng==null?'':m.lng,
-    'Distancia (m)':m.dist==null?'':m.dist, 'GPS':m.gps||'', 'Fuera de zona':fueraRelevante(m)?'SÍ':(m.fueraZona?'NO (remoto)':'NO')
+    'Distancia (m)':m.dist==null?'':m.dist, 'GPS':m.gps||'', 'Fuera de zona':fueraRelevante(m)?'SÍ':(m.fueraZona?'NO (remoto)':'NO'),
+    'Permiso aprobado':esDePermiso(m) ? permisoDeMarca(m) : ''
   }));
 
   // Hoja 4: ausencias y comisiones que tocan el periodo
