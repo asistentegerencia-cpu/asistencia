@@ -291,7 +291,9 @@ function enrutar(p) {
     // 35: incidencias con evidencia, etapas 4 a 7 (evidencia, B4/B7, B5 y consola) y aviso de casa en horas.
     // 36: permiso «Día de campo» y «Llegué a la primera visita» (controlCampo, apagado de fábrica).
     // 38: campoPideLlegue (NO de fábrica): el día de campo es solo entrada y salida; SI, como en el 37.
-    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 38, ultimoCalentar: ultimoCalentar(),
+    // 39: kioscoSalida (NO de fábrica): con SI, la salida también se marca en el equipo de recepción.
+    // 39 (también): las marcas que escribe la aprobación de un permiso llevan origen PERMISO (antes MANUAL o CORREGIDO).
+    case 'ping':        return { ok: true, servidor: 'asistencia-grupo-robles', version: 39, ultimoCalentar: ultimoCalentar(),
                                  hora: ahoraISO().hora, fecha: ahoraISO().fecha };
     case 'arranque':    rol = rolDe(p);
                         return arranque(rol === 'servicio' ? '' : rol, p);
@@ -2011,12 +2013,53 @@ function constanciaCelular(emp, p) {
   return partes.join(' · ');
 }
 
+/* ── Marcas escritas por un permiso aprobado (servidor 39) ──
+   Aprobar «Trabajé y no marqué», «No pude marcar mi entrada», «Olvidé marcar mi entrada» u «Olvidé marcar mi salida»
+   (TIPOS_CON_MARCA) escribe la marca con origen PERMISO: hasta el 38 quedaba MANUAL (o CORREGIDO, la entrada corregida en
+   su misma fila) y en Reportes parecía cargada a mano por quien aprobó. Un solo origen para las dos: la entrada corregida
+   se sigue distinguiendo por su motivo, que dice qué hora había marcado («Entrada olvidada (marcó 08:40), …»).
+   Las de antes NO se reescriben y el servidor las devuelve tal cual: el panel muestra como PERMISO una MANUAL o CORREGIDO
+   cuyo motivo EMPIEZA con uno de los textos fijos que escribe la aprobación (seguido de «:», de « · », lo que agrega una revisión, o de nada), con este mismo
+   criterio (aquí, solo para el rastro de una marca borrada). Una carga a mano tendría que empezar a propósito con ese
+   mismo texto (con controlManuales, un motivo fuera de la lista además queda por revisar); se acepta ese riesgo.
+   También la jornada de casa por emergencia con los intentos (jornadaIntentos): la escribe la aprobación del pedido y su
+   motivo siempre empezó con «Jornada declarada y aprobada: Trabajo desde casa por emergencia», así que las de antes ya se
+   muestran como PERMISO; las nuevas se escriben igual para no mezclar. Quién puede hacerlo no cambia (manualUsuarios). */
+var ORIGEN_PERMISO = 'PERMISO';
+var RE_NOTA_PERMISO = /^(Jornada declarada y aprobada|Llegada registrada sin poder marcar, aprobada|Salida olvidada, corrección aprobada|Entrada olvidada(?: \(marcó [^)]*\))?, corrección aprobada)(?::| · |$)/;
+
+/* ¿La escribió la aprobación de un permiso? (la nueva por su origen; la de antes, por el texto del motivo) */
+function esMarcaDePermiso_(origen, motivo, cid, dispositivo) {
+  origen = String(origen || '');
+  // Una MANUAL de antes escrita por la aprobación no tiene cid ni dispositivo; una cargada a mano (panel o API) siempre trae ambos
+  var deServidor = !String(cid || '') && !String(dispositivo || '');
+  return origen === ORIGEN_PERMISO || (((origen === 'MANUAL' && deServidor) || origen === 'CORREGIDO') && RE_NOTA_PERMISO.test(String(motivo || '')));
+}
+
+/* El origen que se muestra (el rastro de una marca borrada): PERMISO para las de permiso, nuevas o de antes; el resto, tal cual */
+function origenMostrado_(origen, motivo, cid, dispositivo) {
+  return esMarcaDePermiso_(origen, motivo, cid, dispositivo) ? ORIGEN_PERMISO : origen;
+}
+
+/* El origen que habría tenido hasta el 38 (para que cada regla siga igual): la entrada corregida en su fila era CORREGIDO, el
+   resto MANUAL. Solo cambia la nueva (PERMISO); la de antes ya tiene el suyo. */
+function origenAntes_(origen, motivo) {
+  if (origen !== ORIGEN_PERMISO) return origen;
+  return /^Entrada olvidada \(marcó /.test(String(motivo || '')) ? 'CORREGIDO' : 'MANUAL';
+}
+
+/* Un origen que el celular no puede mandar: solo lo escribe el servidor al aprobar (con cualquier mayúscula, tilde o guion bajo) */
+function esOrigenPermiso_(o) {
+  return typeof o === 'string' && sinTildes(o).toUpperCase().replace(/[_\s]/g, '') === ORIGEN_PERMISO;
+}
+
 /**
  * Escribe la entrada y la salida de una jornada declarada y aprobada.
  *
- * Quedan como MANUAL y con el motivo del permiso, para que en el reporte se
- * distinga de un marcaje hecho por la persona en el momento. No se pisa lo que
- * ya exista: si ese día ya tenía entrada, se respeta la que hay.
+ * Quedan con el origen que se pase (PERMISO al aprobar un permiso; MANUAL si no
+ * se pasa) y con el motivo del permiso, para que en el reporte se distinga de un
+ * marcaje hecho por la persona en el momento. No se pisa lo que ya exista: si ese
+ * día ya tenía entrada, se respeta la que hay.
  */
 function registrarJornada(empId, fecha, entrada, salida, motivo, quien, notaFija, usuario, origen) {
   if (!empId || !fecha || (!entrada && !salida)) return 0;
@@ -2134,7 +2177,8 @@ function validarEntradaOlvido(emp, fecha, hora, hoy) {
  * Si ese día ya hay entrada (la que se marcó tarde), se cambia su hora y se vuelve
  * a medir la tardanza; la hora que se marcó queda escrita en el motivo, para que
  * se sepa qué se corrigió. Si no hay, se escribe una entrada nueva. El origen
- * queda CORREGIDO, así el reporte la distingue de una marcada en el momento.
+ * queda PERMISO (hasta el 38, CORREGIDO), así el reporte la distingue de una
+ * marcada en el momento; la de la gestión externa, GESTION.
  */
 function corregirEntrada(empId, fecha, hora, motivo, quien, usuario, gestion) {
   if (!empId || !fecha || !hora) return 0;
@@ -2143,7 +2187,7 @@ function corregirEntrada(empId, fecha, hora, motivo, quien, usuario, gestion) {
   var obs = motivo ? ': ' + motivo : '';
   if (!d.filas.length) {
     return registrarJornada(empId, fecha, hora, '', motivo, quien,
-                            'Entrada olvidada, corrección aprobada' + obs, usuario);
+                            'Entrada olvidada, corrección aprobada' + obs, usuario, gestion ? '' : ORIGEN_PERMISO);
   }
   var emp = null, emps = leerPersonal();
   for (var i = 0; i < emps.length; i++) if (emps[i].id === String(empId)) emp = emps[i];
@@ -2154,7 +2198,7 @@ function corregirEntrada(empId, fecha, hora, motivo, quien, usuario, gestion) {
   poner('hora', "'" + hora);
   poner('estado', ev.estado);
   poner('tardanza', ev.tardanza || 0);
-  poner('origen', gestion ? 'GESTION' : 'CORREGIDO');
+  poner('origen', gestion ? 'GESTION' : ORIGEN_PERMISO);
   poner('motivo', gestion ? notaGestion(motivo, f.hora) : 'Entrada olvidada (marcó ' + f.hora + '), corrección aprobada' + obs);
   poner('registrado_por', quien);
   if (usuario) poner('autor_usuario', usuario);
@@ -2320,14 +2364,14 @@ function resolverPermiso(p) {
           creados = registrarJornada(
             String(datos[i][cEmp]), fechaTexto(datos[i][cFecha]),
             horaTexto(datos[i][cHora]), horaTexto(datos[i][cFin]),
-            String(datos[i][cMot] || ''), String(p.resueltoPor || 'Administración'), '', usu);
+            String(datos[i][cMot] || ''), String(p.resueltoPor || 'Administración'), '', usu, ORIGEN_PERMISO);
         }
         // La llegada que no se pudo marcar: al aprobarla se escribe la entrada
         if (decision === 'APROBADO' && String(datos[i][cTipo]) === 'ENTRADA_FALLIDA') {
           creados = registrarJornada(
             String(datos[i][cEmp]), fechaTexto(datos[i][cFecha]),
             horaTexto(datos[i][cHora]), '',
-            String(datos[i][cMot] || ''), String(p.resueltoPor || 'Administración'), '', usu);
+            String(datos[i][cMot] || ''), String(p.resueltoPor || 'Administración'), '', usu, ORIGEN_PERMISO);
         }
         // La entrada olvidada: al aprobarla se corrige la hora de la entrada de ese día
         if (decision === 'APROBADO' && String(datos[i][cTipo]) === 'ENTRADA_OLVIDO') {
@@ -2340,7 +2384,7 @@ function resolverPermiso(p) {
           creados = registrarJornada(
             String(datos[i][cEmp]), fechaTexto(datos[i][cFecha]),
             '', horaTexto(datos[i][cHora]),
-            String(datos[i][cMot] || ''), String(p.resueltoPor || 'Administración'), '', usu);
+            String(datos[i][cMot] || ''), String(p.resueltoPor || 'Administración'), '', usu, ORIGEN_PERMISO);
         }
         // Día de campo sin «Llegué»: la salida que se acaba de escribir queda por revisar (apagado, nada)
         if (creados && decision === 'APROBADO' && (tipoP === 'SALIDA_OLVIDO' || tipoP === 'JORNADA')) {
@@ -2391,7 +2435,7 @@ function resolverPermiso(p) {
           } else if (pideJornada) {
             resp.marcajesCreados = registrarJornada(empC.id, fechaC, ints[0], ints.length > 1 ? ints[ints.length - 1] : '',
               'Trabajo desde casa por emergencia: jornada con el primer y el último intento de marcar',
-              String(p.resueltoPor || 'Administración'), '', usu);
+              String(p.resueltoPor || 'Administración'), '', usu, ORIGEN_PERMISO);
           }
         }
         return resp;
@@ -3400,7 +3444,7 @@ function marcar(p, kio) {
     }
     // --- Punto fijo de recepción ---
     // Con controlKiosco apagado devuelve null. Va antes del celular y del GPS.
-    var reglaKio = (kio || manualAdmin) ? null : kioscoRegla_(emp, p, cfg);
+    var reglaKio = (kio || manualAdmin) ? null : kioscoRegla_(emp, p, cfg, marTodos);
     if (reglaKio && reglaKio.rechazo) return reglaKio.rechazo;
     // --- Huella (llave de acceso) ---
     // Con llaveModo apagado devuelve null y nada de lo que sigue cambia. Va antes del
@@ -3565,6 +3609,8 @@ function marcar(p, kio) {
       p.origen = 'APP';
     }
     if (p.origen === 'GESTION') p.origen = 'APP';                 // ese origen solo lo escribe el servidor al aprobar
+    if (String(p.origen || '').toUpperCase() === 'CORREGIDO') p.origen = 'APP';   // CORREGIDO tampoco (39): ningún cliente lo manda
+    if (esOrigenPermiso_(p.origen)) p.origen = 'APP';             // PERMISO tampoco (39): la de un pedido es una marca normal
     var conFechaPropia = (p.origen === 'MANUAL' || p.origen === 'DECLARADO' || diferido);
     if (!conFechaPropia) { fecha = t.fecha; hora = t.hora; }
     if (conFechaPropia && fecha > t.fecha) {                                        // nunca al futuro
@@ -3897,7 +3943,7 @@ function marcar(p, kio) {
       // El texto del cierre de la noche (motivoDeFila) va también en la marca que
       // queda por revisar: sin él, un segundo toque de esa salida no se reconocería.
       motivo: conGestion(gestion || campoMar, autorManual ? autorManual.motivo
-            : revision.length ? (function (base) { return (base ? base + ' · ' : '') + textoRevision(revision, retrasoMin); })
+            : revision.length ? (function (base) { return (base ? base + ' · ' : '') + textoRevision(revision, retrasoMin, tipo, p.origen); })
                                 (motivoDeFila(String(p.motivo || ''), motivoCierre, false))
             : motivoDeFila(String(p.motivo || ''), motivoCierre, diferido)),
       registrado_por: autorManual ? autorManual.nombre : (p.registradoPor || ''),
@@ -4131,7 +4177,7 @@ function borrarMarcajes(p, amb) {
       if (coincide) {
         detalle.push(f + ' ' + String(datos[i][cab.indexOf('nombre')]) + ' ' + String(datos[i][cab.indexOf('tipo')]));
         if (ctlBorrar) rastro.push(f + ' ' + horaTexto(datos[i][cab.indexOf('hora')]) + ' ' + String(datos[i][cab.indexOf('tipo')]) +
-                                   ' de ' + String(datos[i][cab.indexOf('nombre')]) + ' (' + String(datos[i][cab.indexOf('origen')] || 'APP') +
+                                   ' de ' + String(datos[i][cab.indexOf('nombre')]) + ' (' + origenMostrado_(String(datos[i][cab.indexOf('origen')] || 'APP'), datos[i][cab.indexOf('motivo')], datos[i][cab.indexOf('cid')], datos[i][cab.indexOf('dispositivo')]) +
                                    ', id ' + id + ')');
         h.deleteRow(i + 1);
         borrados++;
@@ -4274,6 +4320,10 @@ function guardarConfig(p) {
     if (pares.some(function (x) { return x[0] === 'controlKiosco' && controlActivo({ controlKiosco: x[1] }, 'controlKiosco'); })) {
       kioscoTrasConfig_(controlActivo(previo, 'controlKiosco'));
     }
+    // Salida en el equipo recién encendida: lo que sale después de la cola con hora anterior es de las de siempre
+    if (!controlActivo(previo, 'kioscoSalida') && pares.some(function (x) { return x[0] === 'kioscoSalida' && controlActivo({ kioscoSalida: x[1] }, 'kioscoSalida'); })) {
+      try { var tS = ahoraISO(); PropertiesService.getScriptProperties().setProperty('KIOSCO_SALIDA_DESDE', tS.fecha + ' ' + tS.hora); } catch (e) { }
+    }
     return { ok: true, config: pares.length, feriados: nFer };
   } finally { lock.releaseLock(); }
 }
@@ -4320,7 +4370,9 @@ var CLAVES_CONTROL = ['controlCelulares', 'controlManuales', 'controlCasa', 'con
                       // Día de campo: pedir «Llegué a la primera visita» (SI); ausente o vacía, NO: solo entrada y salida. Viaja a los celulares
                       'campoPideLlegue',
                       // Aviso para todos en la pantalla de marcar (texto corto; vacío = sin aviso). Viaja a los celulares
-                      'avisoApp'];
+                      'avisoApp',
+                      // Punto fijo: la salida también en el equipo (SI); ausente o vacía, NO (la salida, desde el celular). Viaja a los celulares
+                      'kioscoSalida'];
 // Las que nombran usuarios o correos: no viajan a los celulares
 var CLAVES_CONTROL_PRIVADAS = ['manualUsuarios', 'aprobadoresSuplentes', 'casaAprobadores', 'correoGerencia', 'llaveAprobadores',
                                'copiaSolicitudes', 'evidenciaLectores', 'gestionAprobadores', 'campoPersonas', 'campoAprobadores'];
@@ -5936,6 +5988,8 @@ function minutosDeRetraso(fecha, hora, t) {
   return isNaN(r) ? '' : Math.max(0, r);
 }
 
+var KIOSCO_DIFERIDO_SALIDA = 'salida desde el celular enviada con retraso, cuando tocaba el equipo de recepción';
+var KIOSCO_DECLARADA_SALIDA = 'salida declarada después desde el celular, cuando tocaba el equipo de recepción';
 var TEXTO_REVISION = {
   CELULAR_NUEVO: 'celular nuevo, pendiente de aprobación',
   DIFERIDO_TARDE: 'enviado con {h} h de retraso, vale la hora del celular',
@@ -5972,10 +6026,11 @@ var TEXTO_REVISION = {
   CAMPO_INICIO_FUERA: 'día de campo: dijo que empezaba en la oficina y marcó su entrada lejos de la sede'
 };
 
-function textoRevision(rev, retrasoMin) {
+function textoRevision(rev, retrasoMin, tipo, origen) {
   var h = String(Math.round((Number(retrasoMin) || 0) / 6) / 10).replace('.', ',');
   return 'Por revisar: ' + rev.map(function (k) {
-    return (TEXTO_REVISION[k] || k).replace('{h}', h).replace('{m}', String(retrasoMin));
+    // La salida de la cola con kioscoSalida lleva el mismo código; el texto dice «salida»
+    return (k === 'KIOSCO_DIFERIDO' && tipo === 'SALIDA' ? (origen === 'DECLARADO' ? KIOSCO_DECLARADA_SALIDA : KIOSCO_DIFERIDO_SALIDA) : TEXTO_REVISION[k] || k).replace('{h}', h).replace('{m}', String(retrasoMin));
   }).join('; ');
 }
 
@@ -6092,7 +6147,9 @@ function revisarMarcas(p) {
 
 /**
  * Para Gerencia: las marcas que no hizo la persona en el momento (MANUAL,
- * CORREGIDO, DECLARADO) y las que quedaron por revisar, con su autor, más las
+ * CORREGIDO, DECLARADO y, desde el 39, PERMISO: las escritas al aprobar un
+ * permiso, que el panel separa de las cargadas a mano; su autor es quien aprobó)
+ * y las que quedaron por revisar, con su autor, más las
  * borradas (rastro en Alertas). Sirve también para la historia de antes de v27:
  *   autorregistro → quien la cargó es la misma persona (por usuario o por nombre)
  *   sinAutor      → no dice quién la cargó
@@ -6105,12 +6162,14 @@ function reporteManuales(p, amb) {
   var out = r.marcajes.filter(function (m) { return (m.origen !== 'APP' && m.origen !== 'KIOSCO') || !!m.revision; }).map(function (m) {
     var emp = { id: m.empId, nombre: m.nombre };
     var autor = m.autorUsuario ? porUsuario[m.autorUsuario] : null;
-    m.sinAutor = (m.origen === 'MANUAL' || m.origen === 'CORREGIDO') && !m.registradoPor && !m.autorUsuario;
+    // 39: la de un permiso aprobado (origen PERMISO) se juzga como el origen que tenía hasta el 38: mismas señales
+    var antes = origenAntes_(m.origen, m.motivo);
+    m.sinAutor = (antes === 'MANUAL' || antes === 'CORREGIDO') && !m.registradoPor && !m.autorUsuario;
     m.autorregistro = autor ? mismaPersona(autor, emp)
                             : (!!m.registradoPor && mismaPersona({ nombre: m.registradoPor.replace(/\s*\([^)]*\)\s*$/, '') }, emp));
-    var cod = (m.origen === 'MANUAL') ? codigoDeMotivo(m.motivo) : null;
+    var cod = (antes === 'MANUAL') ? codigoDeMotivo(m.motivo) : null;
     m.motivoCodigo = cod ? cod.codigo : '';
-    m.homeOffice = m.origen === 'MANUAL' && RE_CASA.test(sinTildes(m.motivo));
+    m.homeOffice = antes === 'MANUAL' && RE_CASA.test(sinTildes(m.motivo));
     return m;
   });
   var resumen = {};
@@ -7690,6 +7749,21 @@ function llaveLlamar_(ruta, cuerpo, forzar) {
    casa» aprobado, una gestión externa aprobada ese día (con controlGestion encendido)
    o una comisión de servicio, y las sedes sin equipo.
 
+   Opción kioscoSalida (servidor 39; ausente o vacía = NO, exactamente lo de antes). Con
+   SI, la SALIDA también va al equipo, con las mismas excepciones que la entrada y dos más,
+   para que nadie se quede sin dónde marcarla:
+     · la entrada que esa salida cierra se marcó con el celular por una excepción (tramo
+       desde casa, casa, gestión, día de campo, comisión), aunque la excepción ya terminó
+       (turno de anoche con casa aprobada, tramo desde casa que acabó hace un rato);
+     · el equipo no le ofrecería la salida en este momento (kioscoToca_ distinto de SALIDA
+       o RECIEN): entonces decide marcar() como siempre (duplicado, sin entrada, etc.).
+   La salida de la cola (sin señal) nunca se pierde: queda POR_REVISAR (KIOSCO_DIFERIDO),
+   salvo la anterior a que se encendiera la opción (KIOSCO_SALIDA_DESDE). La salida
+   DECLARADA de un día pasado se mira con su fecha y hora: si le tocaba el equipo, queda
+   POR_REVISAR igual (KIOSCO_DIFERIDO); nunca se rechaza. La marca manual y las salidas que
+   escribe el servidor al aprobar un permiso («Olvidé marcar mi salida») no pasan por aquí. Quien ya se fue sin
+   pasar por el equipo pide «Olvidé marcar mi salida».
+
    Permisos de Google: usa los que el proyecto ya tenía (Drive, disparadores,
    propiedades, correo). No agrega ninguno.
 
@@ -7871,9 +7945,11 @@ function kioscoEmergencia(p) {
     Object.keys(dias).forEach(function (f) { if (f < corte) delete dias[f]; });
     PropertiesService.getScriptProperties().setProperty('KIOSCO_LIBRE', JSON.stringify(dias));
   } finally { lock.releaseLock(); }
-  var txt = abrir ? firmaDe(x) + ' permitió marcar la entrada desde el celular por hoy, ' + t.fecha + ', a las ' + t.hora + '. Motivo: ' + motivo
+  var ks = kioscoSalida_(cfg);
+  var txt = abrir ? firmaDe(x) + ' permitió marcar ' + (ks ? 'la entrada y la salida' : 'la entrada') + ' desde el celular por hoy, ' + t.fecha + ', a las ' + t.hora + '. Motivo: ' + motivo
                   : firmaDe(x) + ' volvió a exigir el equipo de recepción a las ' + t.hora + ' del ' + t.fecha + '.';
-  var envio = avisarPorCorreo(cfg, abrir ? 'Hoy se permite marcar la entrada desde el celular' : 'La entrada vuelve al equipo de recepción',
+  var envio = avisarPorCorreo(cfg, abrir ? (ks ? 'Hoy se permite marcar la entrada y la salida desde el celular' : 'Hoy se permite marcar la entrada desde el celular')
+                                         : (ks ? 'La entrada y la salida vuelven al equipo de recepción' : 'La entrada vuelve al equipo de recepción'),
     txt + (abrir ? '\n\nEl permiso vence solo al terminar el día. La ubicación se sigue exigiendo como siempre.' : ''));
   registrarAlerta(abrir ? 'KIOSCO · CELULARES PERMITIDOS' : 'KIOSCO · CELULARES CERRADOS', null, txt, {}, envio);
   return { ok: true, libre: kioscoLibreHoy_() };
@@ -8159,29 +8235,47 @@ function origenSinKiosco_(o) {
 }
 
 /**
- * ¿La entrada de esta persona va en el equipo de recepción? Se llama en marcar()
- * antes del celular y del GPS, para que un intento rechazado no vincule celulares
- * ni mande avisos. Devuelve null (sigue como siempre), {rechazo}, {codigo} (motivo
- * de revisión) o {nota} (día con permiso de emergencia).
+ * ¿La entrada (y, con kioscoSalida, la salida) de esta persona va en el equipo de
+ * recepción? Se llama en marcar() antes del celular y del GPS, para que un intento
+ * rechazado no vincule celulares ni mande avisos. Devuelve null (sigue como siempre),
+ * {rechazo}, {codigo} (motivo de revisión) o {nota} (día con permiso de emergencia).
+ * marTodos: las marcas recientes que marcar() ya lee (solo se piden para una salida).
  */
-function kioscoRegla_(emp, p, cfg) {
-  if (!controlActivo(cfg, 'controlKiosco') || String(p.tipo || '').toUpperCase() === 'SALIDA') return null;
-  if (!kioscoDebe_(emp, cfg, p)) return null;
+function kioscoRegla_(emp, p, cfg, marTodos) {
+  var salida = String(p.tipo || '').toUpperCase() === 'SALIDA';
+  if (!controlActivo(cfg, 'controlKiosco') || (salida && !kioscoSalida_(cfg))) return null;
 
   // La misma fecha y hora con las que marcar() la va a registrar
   var t = ahoraISO(), fecha = t.fecha, hora = t.hora;
+  // La salida de un día pasado que se declara después (DECLARADO, la misma condición con la que marcar() la acepta):
+  // el equipo ya no puede marcarla, así que no se rechaza; se mira con SU fecha y hora y, si le tocaba el equipo,
+  // queda por revisar como una de la cola (antes pasaba limpia, con la hora que la persona quisiera)
+  var declarada = salida && p.origen === 'DECLARADO' && !!p.fecha && String(p.fecha) < t.fecha;
+  if (!kioscoDebe_(emp, cfg, p)) return null;
   var diferido = (String(p.diferido) === 'true' || p.diferido === true) && !!p.fecha && !!p.hora;
-  if (diferido && String(p.fecha) <= t.fecha && String(p.fecha) >= diaDespues(t.fecha, -15)) {
+  if (declarada) {
+    var hm = String(p.hora || '').replace(/^'/, '').match(/^(\d{1,2}):(\d{2})/);
+    fecha = String(p.fecha); hora = hm ? ('0' + hm[1]).slice(-2) + ':' + hm[2] : '23:59';
+    diferido = true;
+  } else if (diferido && String(p.fecha) <= t.fecha && String(p.fecha) >= diaDespues(t.fecha, -15)) {
     fecha = String(p.fecha); hora = String(p.hora).slice(0, 5);
   }
   if (kioscoExento_(emp, fecha, hora, cfg, leerProgramacion(), leerPermisos())) return null;
 
   var libre = kioscoLibreEn_(fecha, hora);
   if (libre) return { nota: 'Celular permitido por ' + libre.por + ' (equipo de recepción: ' + libre.motivo + ')' };
+  var marcas = salida ? (marTodos ? marTodos() : filasUltimas(HOJA.mar, COLS.mar, 400)) : null;
+  // Salida que cierra una entrada marcada con el celular por una excepción, aunque ya terminó
+  if (salida && kioscoEntradaExenta_(emp, fecha, hora, cfg, marcas, leerProgramacion(), leerPermisos())) return null;
   if (diferido) {
     // De antes de que empezara la regla: es una marca de las de siempre
-    var desde = '';
-    try { desde = PropertiesService.getScriptProperties().getProperty('KIOSCO_DESDE') || ''; } catch (e) { desde = ''; }
+    var desde = '', desdeS = '';
+    try {
+      var pr = PropertiesService.getScriptProperties();
+      desde = pr.getProperty('KIOSCO_DESDE') || '';
+      if (salida) desdeS = pr.getProperty('KIOSCO_SALIDA_DESDE') || '';
+    } catch (e) { desde = ''; desdeS = ''; }
+    if (desdeS > desde) desde = desdeS;
     if (desde && fecha + ' ' + hora < desde) return null;
     // Una marca de la cola nunca se pierde (principio de v27): se guarda por revisar
     return { codigo: 'KIOSCO_DIFERIDO' };
@@ -8189,9 +8283,39 @@ function kioscoRegla_(emp, p, cfg) {
   // La programación y los permisos vienen de la memoria: antes de rechazar se releen las
   // hojas, por si la jefatura acaba de ponerle un tramo desde casa (lo mismo que con el
   // GPS) o de aprobarle la gestión externa.
-  try { if (kioscoExento_(emp, fecha, hora, cfg, leerProgramacionDeHoja(), leerPermisosDeHoja())) return null; } catch (e) { }
+  try {
+    var progH = leerProgramacionDeHoja(), permH = leerPermisosDeHoja();
+    if (kioscoExento_(emp, fecha, hora, cfg, progH, permH)) return null;
+    if (salida && kioscoEntradaExenta_(emp, fecha, hora, cfg, marcas, progH, permH)) return null;
+  } catch (e) { }
+  // Salida: solo se rechaza si el equipo se la ofrece ahora (o en minutos, tras marcar). Si no, decide
+  // marcar() como siempre: nadie queda con el celular cerrado y el equipo sin su botón.
+  if (salida) {
+    var toca = kioscoToca_(emp, cfg, marcas);
+    if (toca !== 'SALIDA' && toca !== 'RECIEN') return null;
+  }
   return { rechazo: { ok: false, motivo: 'usa_kiosco',
-                      error: 'Tu entrada se marca en el equipo de recepción. Si el equipo no funciona, avisa a Administración.' } };
+                      error: salida ? 'Tu salida se marca en el equipo de recepción. Si el equipo no funciona, avisa a Administración.'
+                                    : 'Tu entrada se marca en el equipo de recepción. Si el equipo no funciona, avisa a Administración.' } };
+}
+
+/* ¿La salida también va al equipo? Solo con kioscoSalida = SI (como cualquier interruptor). Ausente o vacía, NO. */
+function kioscoSalida_(cfg) { return controlActivo(cfg, 'kioscoSalida'); }
+
+/* La entrada que cierra esta salida (la última de hoy o de ayer sin una salida después, hasta esta
+   hora) se marcó con el celular y en su momento estaba eximida del equipo. Ejemplos: tramo desde
+   casa que ya terminó, turno de anoche con «Trabajar desde casa» aprobado para ayer. */
+function kioscoEntradaExenta_(emp, fecha, hora, cfg, todos, prog, permisos) {
+  var ayer = diaDespues(fecha, -1), hasta = fecha + ' ' + String(hora).slice(0, 5), suyas = [];
+  (todos || []).forEach(function (m, i) {
+    if (String(m.emp_id) !== emp.id) return;
+    var f = fechaTexto(m.fecha), h = horaTexto(m.hora), c = f + ' ' + h;
+    if ((f === fecha || f === ayer) && c <= hasta) suyas.push({ m: m, c: c, i: i, f: f, h: h });
+  });
+  suyas.sort(function (a, b) { return a.c < b.c ? -1 : a.c > b.c ? 1 : a.i - b.i; });
+  var u = suyas[suyas.length - 1];
+  if (!u || String(u.m.tipo) !== 'ENTRADA' || String(u.m.origen || 'APP') === 'KIOSCO') return false;
+  return kioscoExento_(emp, u.f, u.h, cfg, prog, permisos);
 }
 
 /* Presencial y con un equipo activo en su sede. Sin equipos activos no se exige a nadie. */
